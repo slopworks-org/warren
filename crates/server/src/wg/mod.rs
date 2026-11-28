@@ -258,9 +258,9 @@ mod tests {
     fn nft_ruleset_lists_pairs_and_ports() {
         let ip = |n| Ipv4Addr::new(10, 77, 0, n);
         let nodes = [
-            Node { device: 1, user: 1, ip: ip(2) },
-            Node { device: 2, user: 1, ip: ip(3) },
-            Node { device: 3, user: 2, ip: ip(4) },
+            Node { device: 1, user: 1, ip: ip(2), groups: [1].into() },
+            Node { device: 2, user: 1, ip: ip(3), groups: [1].into() },
+            Node { device: 3, user: 2, ip: ip(4), groups: [2].into() },
         ];
         let rules = [Rule {
             src: Subject::Device(3),
