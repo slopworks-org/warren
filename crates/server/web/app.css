@@ -160,6 +160,17 @@ textarea { min-height: 120px; }
 .badge.warn { color: var(--warn); }
 .badge.plain::before { display: none; }
 
+.chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.checklist {
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--bg);
+}
+.checklist label.check { margin: 4px 0; }
+
 .empty { padding: 34px 20px; text-align: center; color: var(--muted); }
 
 dialog {

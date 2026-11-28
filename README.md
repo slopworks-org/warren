@@ -166,9 +166,9 @@ Rerunning the installer preserves an existing server configuration.
 Two agents on the same LAN send traffic to each other directly, not
 through the VPS. The server pairs two agents when it sees them behind the
 same public address and they have addresses in one subnet. The two devices
-must be allowed to exchange all traffic. By default, this applies to the
-devices of one user. Port rules apply only on the server, so pairs that
-have only port rules always go through the VPS.
+must be allowed to exchange all traffic. By default, this applies to devices of
+one user that share a device group. Port rules apply only on the server, so
+pairs that have only port rules always go through the VPS.
 
 Blocking a user or disabling a device revokes access through the server.
 An established direct LAN connection can remain active if the agents can
@@ -197,8 +197,8 @@ off, set `lan_peers = false` in the `[wireguard]` section of `server.toml`.
 
 ## Also included
 
-Users and roles, two-factor login (TOTP), device ACLs, an audit log, and an
-HTTP API for all admin actions.
+Users and roles, two-factor login (TOTP), per-user device groups, device ACLs,
+an audit log, and an HTTP API for all admin actions.
 
 ## Limits
 
