@@ -121,6 +121,17 @@ function select(options, value) {
   return h('select', {}, options.map(([v, t]) => h('option', { value: v, text: t, selected: String(v) === String(value) })));
 }
 
+function checkList(items, selectedIds, emptyText) {
+  const set = new Set(selectedIds);
+  const inputs = items.map(([id, label]) => {
+    const input = h('input', { type: 'checkbox', value: id, checked: set.has(id) });
+    return { id, input, el: h('label', { class: 'check' }, input, label) };
+  });
+  const el = h('div', { class: 'checklist' },
+    inputs.length ? inputs.map((i) => i.el) : h('div', { class: 'hint', text: emptyText }));
+  return { el, values: () => inputs.filter((i) => i.input.checked).map((i) => i.id) };
+}
+
 // A modal with a form. `build(form)` fills it and returns an async submit
 // handler; returning `true` from it closes the dialog.
 function modal(title, build, submitText = 'Save') {
@@ -336,9 +347,19 @@ function ownerSelect(users) {
 
 async function devicesPage(el) {
   const list = h('div', { class: 'panel' });
-  el.append(h('div', { class: 'head' },
-    h('div', {}, h('h1', { text: 'Devices' }), h('p', { class: 'lead', text: 'Machines connected to your Warren network.' })),
-    h('button', { class: 'primary', text: 'Add device', onclick: () => addDeviceDialog(load) })), list);
+  const groupsPanel = h('div', { class: 'panel' });
+  let devices = [];
+  let groups = [];
+  el.append(
+    h('div', { class: 'head' },
+      h('div', {}, h('h1', { text: 'Devices' }), h('p', { class: 'lead', text: 'Machines connected to your Warren network.' })),
+      h('button', { class: 'primary', text: 'Add device', onclick: () => addDeviceDialog(load) })),
+    list,
+    h('div', { class: 'head' },
+      h('div', {}, h('h2', { text: 'Device groups' }),
+        h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. A device can belong to multiple groups.' })),
+      h('button', { text: 'Add group', onclick: () => addGroupDialog(devices, load) })),
+    groupsPanel);
 
   function updates(d) {
     if (d.kind !== 'agent') return h('td');
@@ -370,42 +391,144 @@ async function devicesPage(el) {
   }
 
   async function load() {
-    const devices = await attempt(() => api('GET', '/devices'));
-    if (!devices) return;
+    const [nextDevices, nextGroups] = await Promise.all([
+      attempt(() => api('GET', '/devices')),
+      attempt(() => api('GET', '/groups')),
+    ]);
+    if (!nextDevices) return;
+    devices = nextDevices;
+    groups = nextGroups || [];
+    const groupById = new Map(groups.map((g) => [g.id, g]));
+    const deviceById = new Map(devices.map((d) => [d.id, d]));
+    const showOwner = can('devices.all');
     if (!devices.length) {
       list.replaceChildren(h('div', { class: 'empty', text: 'No devices yet. Add one to get started.' }));
-      return;
+    } else {
+      list.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', { text: 'Device' }), h('th', { text: 'Groups' }), h('th', { text: 'Updates' }), h('th', { text: 'Status' }), h('th', { text: 'Address' }),
+          h('th', { class: 'hide-sm', text: 'Last handshake' }), h('th', { class: 'hide-sm', text: 'Traffic' }),
+          showOwner ? h('th', { class: 'hide-sm', text: 'Owner' }) : null, h('th'))),
+        h('tbody', {}, devices.map((d) => {
+          const names = (d.group_ids || []).map((id) => groupById.get(id)).filter(Boolean);
+          return h('tr', {},
+            h('td', {}, h('div', { text: d.name }), h('div', { class: 'sub', text: [d.kind === 'agent' ? 'agent' : 'WireGuard config', d.os].filter(Boolean).join(' · ') })),
+            h('td', {}, names.length
+              ? h('div', { class: 'chips' }, names.map((g) => h('span', { class: 'badge plain', text: g.name })))
+              : h('span', { class: 'sub', text: 'None (isolated)' })),
+            updates(d),
+            h('td', {}, !d.enabled ? h('span', { class: 'badge warn', text: 'Disabled' })
+              : d.online ? h('span', { class: 'badge ok', text: 'Online' }) : h('span', { class: 'badge bad', text: 'Offline' })),
+            h('td', { class: 'mono', text: d.address }),
+            h('td', { class: 'hide-sm', text: ago(d.last_handshake) }),
+            h('td', { class: 'hide-sm', text: d.last_handshake ? '↓ ' + bytes(d.rx_bytes) + '  ↑ ' + bytes(d.tx_bytes) : '—' }),
+            showOwner ? h('td', { class: 'hide-sm', text: d.owner }) : null,
+            h('td', {}, h('div', { class: 'actions' },
+              h('button', { class: 'small', text: 'Groups', onclick: () => editDeviceGroups(d, groups, load) }),
+              h('button', { class: 'small', text: 'Rename', onclick: () => renameDevice(d, load) }),
+              h('button', { class: 'small', text: d.enabled ? 'Disable' : 'Enable', onclick: async () => {
+                await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: !d.enabled }));
+                load();
+              } }),
+              d.kind === 'manual' ? h('button', { class: 'small', text: 'Config', onclick: () => showConfig(d) }) : null,
+              h('button', { class: 'small danger', text: 'Revoke', onclick: () => confirmDialog('Revoke ' + d.name + '?',
+                'The device is disconnected at once. This cannot be undone.', async () => {
+                  await api('DELETE', '/devices/' + d.id);
+                  toast('Device revoked');
+                  load();
+                }) }))));
+        })))));
     }
-    const showOwner = can('devices.all');
-    list.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', { text: 'Device' }), h('th', { text: 'Updates' }), h('th', { text: 'Status' }), h('th', { text: 'Address' }),
-        h('th', { class: 'hide-sm', text: 'Last handshake' }), h('th', { class: 'hide-sm', text: 'Traffic' }),
+    groupsPanel.replaceChildren(groups.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', { text: 'Group' }), h('th', { text: 'Devices' }),
         showOwner ? h('th', { class: 'hide-sm', text: 'Owner' }) : null, h('th'))),
-      h('tbody', {}, devices.map((d) => h('tr', {},
-        h('td', {}, h('div', { text: d.name }), h('div', { class: 'sub', text: [d.kind === 'agent' ? 'agent' : 'WireGuard config', d.os].filter(Boolean).join(' · ') })),
-        updates(d),
-        h('td', {}, !d.enabled ? h('span', { class: 'badge warn', text: 'Disabled' })
-          : d.online ? h('span', { class: 'badge ok', text: 'Online' }) : h('span', { class: 'badge bad', text: 'Offline' })),
-        h('td', { class: 'mono', text: d.address }),
-        h('td', { class: 'hide-sm', text: ago(d.last_handshake) }),
-        h('td', { class: 'hide-sm', text: d.last_handshake ? '↓ ' + bytes(d.rx_bytes) + '  ↑ ' + bytes(d.tx_bytes) : '—' }),
-        showOwner ? h('td', { class: 'hide-sm', text: d.owner }) : null,
-        h('td', {}, h('div', { class: 'actions' },
-          h('button', { class: 'small', text: 'Rename', onclick: () => renameDevice(d, load) }),
-          h('button', { class: 'small', text: d.enabled ? 'Disable' : 'Enable', onclick: async () => {
-            await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: !d.enabled }));
-            load();
-          } }),
-          d.kind === 'manual' ? h('button', { class: 'small', text: 'Config', onclick: () => showConfig(d) }) : null,
-          h('button', { class: 'small danger', text: 'Revoke', onclick: () => confirmDialog('Revoke ' + d.name + '?',
-            'The device is disconnected at once. This cannot be undone.', async () => {
-              await api('DELETE', '/devices/' + d.id);
-              toast('Device revoked');
-              load();
-            }) })))))))));
+      h('tbody', {}, groups.map((g) => {
+        const members = (g.device_ids || []).map((id) => deviceById.get(id)).filter(Boolean);
+        return h('tr', {},
+          h('td', {}, h('div', { class: 'chips' }, h('span', { text: g.name }),
+            g.is_default ? h('span', { class: 'badge plain', text: 'Default' }) : null)),
+          h('td', {}, members.length
+            ? h('div', { class: 'chips' }, members.map((d) => h('span', { class: 'badge plain', text: d.name })))
+            : h('span', { class: 'sub', text: 'No devices' })),
+          showOwner ? h('td', { class: 'hide-sm', text: g.owner }) : null,
+          h('td', {}, h('div', { class: 'actions' },
+            h('button', { class: 'small', text: 'Edit', onclick: () => editGroupDialog(g, devices, load) }),
+            h('button', { class: 'small danger', text: 'Delete', onclick: () => confirmDialog('Delete group ' + g.name + '?',
+              'Devices in this group will no longer reach each other through it.', async () => {
+                await api('DELETE', '/groups/' + g.id);
+                toast('Group deleted');
+                load();
+              }) }))));
+      })))) : h('div', { class: 'empty', text: 'No device groups yet. Create a group to let devices reach each other.' }));
   }
   await load();
   refreshTimer = setInterval(load, 10000);
+}
+
+function editDeviceGroups(d, allGroups, reload) {
+  modal('Groups for ' + d.name, (body) => {
+    const owned = allGroups.filter((g) => g.user_id === d.user_id);
+    const picker = checkList(
+      owned.map((g) => [g.id, g.name + (g.is_default ? ' (default)' : '')]),
+      d.group_ids || [],
+      'No groups available. Create a group first.');
+    body.append(field('Groups', picker.el, 'Devices sharing at least one group can reach each other.'));
+    return async () => {
+      await api('PATCH', '/devices/' + d.id, { group_ids: picker.values() });
+      reload();
+      return true;
+    };
+  });
+}
+
+async function addGroupDialog(allDevices, reload) {
+  const users = await attempt(usersForPicker) || [];
+  modal('Add device group', (body) => {
+    const name = h('input', { required: true, maxlength: 64, placeholder: 'e.g. home' });
+    const owner = ownerSelect(users);
+    const isDef = h('input', { type: 'checkbox' });
+    const deviceHost = h('div');
+    let picker = null;
+    function renderDevices() {
+      const uid = owner ? Number(owner.value) : me.user.id;
+      const owned = allDevices.filter((d) => d.user_id === uid);
+      picker = checkList(owned.map((d) => [d.id, d.name + ' (' + d.address + ')']), [], 'No devices for this user yet.');
+      deviceHost.replaceChildren(field('Devices', picker.el));
+    }
+    if (owner) owner.addEventListener('change', renderDevices);
+    renderDevices();
+    body.append(field('Name', name), owner ? field('Owner', owner) : null,
+      h('label', { class: 'check' }, isDef, 'Default group for new devices'), deviceHost);
+    return async () => {
+      const user_id = owner ? Number(owner.value) : undefined;
+      await api('POST', '/groups', {
+        name: name.value, user_id, is_default: isDef.checked, device_ids: picker ? picker.values() : [],
+      });
+      reload();
+      return true;
+    };
+  }, 'Create');
+}
+
+function editGroupDialog(g, allDevices, reload) {
+  modal('Edit group ' + g.name, (body) => {
+    const name = h('input', { value: g.name, required: true, maxlength: 64 });
+    const isDef = h('input', { type: 'checkbox', checked: g.is_default });
+    const owned = allDevices.filter((d) => d.user_id === g.user_id);
+    const picker = checkList(
+      owned.map((d) => [d.id, d.name + ' (' + d.address + ')']),
+      g.device_ids || [],
+      'No devices for this user yet.');
+    body.append(field('Name', name),
+      h('label', { class: 'check' }, isDef, 'Default group for new devices'),
+      field('Devices', picker.el));
+    return async () => {
+      await api('PATCH', '/groups/' + g.id, {
+        name: name.value, is_default: isDef.checked, device_ids: picker.values(),
+      });
+      reload();
+      return true;
+    };
+  });
 }
 
 function renameDevice(d, reload) {
@@ -432,13 +555,30 @@ function download(name, text) {
 }
 
 async function addDeviceDialog(reload) {
-  const users = await attempt(usersForPicker) || [];
+  const [users, allGroups] = await Promise.all([
+    attempt(usersForPicker).then((u) => u || []),
+    attempt(() => api('GET', '/groups')).then((g) => g || []),
+  ]);
   const dlg = modal('Add device', (body, ctl) => {
     let mode = 'agent';
     const tabs = h('div', { class: 'tabs' });
     const pane = h('div');
     const name = h('input', { maxlength: 64, placeholder: 'e.g. home-router' });
     const owner = ownerSelect(users);
+    const groupsHost = h('div');
+    let groupPicker = null;
+    function renderGroups() {
+      const uid = owner ? Number(owner.value) : me.user.id;
+      const owned = allGroups.filter((g) => g.user_id === uid);
+      const defaults = owned.filter((g) => g.is_default).map((g) => g.id);
+      groupPicker = checkList(
+        owned.map((g) => [g.id, g.name + (g.is_default ? ' (default)' : '')]),
+        defaults,
+        'No groups — this device will start isolated.');
+      groupsHost.replaceChildren(field('Groups', groupPicker.el));
+    }
+    if (owner) owner.addEventListener('change', renderGroups);
+    renderGroups();
     const ttl = select([[15, '15 minutes'], [60, '1 hour'], [1440, '24 hours']], 60);
     const pub = h('input', { class: 'mono', placeholder: 'optional: the device’s public key' });
     const result = h('div');
@@ -462,12 +602,12 @@ async function addDeviceDialog(reload) {
           h('p', { class: 'hint', text: android ? 'Create a one-time enrollment code to scan in the Warren Android app.'
             : 'Creates a one-time token. Run the shown command on the device; it keeps its private key to itself.' }),
           field('Name (optional)', name, 'Defaults to the device’s host name.'),
-          ...ownerField, field('Token valid for', ttl), result);
+          ...ownerField, groupsHost, field('Token valid for', ttl), result);
       } else {
         ctl.submit.textContent = 'Create config';
         pane.replaceChildren(
           h('p', { class: 'hint', text: 'For devices without the agent (phones, laptops with a WireGuard app). The configuration is static.' }),
-          field('Name', name), ...ownerField,
+          field('Name', name), ...ownerField, groupsHost,
           field('Public key', pub, 'Leave empty to generate a key pair; the private key is shown once and never stored.'), result);
       }
     }
@@ -476,10 +616,11 @@ async function addDeviceDialog(reload) {
     return async () => {
       if (ctl.submit.hidden) return false;
       const user_id = owner ? Number(owner.value) : undefined;
+      const group_ids = groupPicker ? groupPicker.values() : undefined;
       if (mode !== 'config') {
         const android = mode === 'android';
         const r = await api('POST', '/devices/tokens', {
-          name: name.value || null, user_id, ttl_minutes: Number(ttl.value), android_qr: android || undefined,
+          name: name.value || null, user_id, group_ids, ttl_minutes: Number(ttl.value), android_qr: android || undefined,
         });
         if (android) result.replaceChildren(
           qrImage(r.qr_svg, 'Warren Android enrollment QR code'),
@@ -489,7 +630,7 @@ async function addDeviceDialog(reload) {
           h('div', { class: 'hint', text: 'The token works once and expires ' + fmtTime(r.expires_at) + '. Then start the service: on OpenWrt /etc/init.d/warren enable && /etc/init.d/warren start, with systemd systemctl enable --now warren.' }));
       } else {
         if (!name.value.trim()) throw new Error('Give the device a name.');
-        const r = await api('POST', '/devices', { name: name.value, public_key: pub.value || null, user_id });
+        const r = await api('POST', '/devices', { name: name.value, public_key: pub.value || null, user_id, group_ids });
         result.replaceChildren(
           r.private_key_included ? h('div', { class: 'notice warn', text: 'This is the only time the private key is shown. Save the config now.' }) : null,
           r.qr_svg ? qrImage(r.qr_svg) : null, codeBlock(r.config),
@@ -648,20 +789,26 @@ async function settingsPage(el) {
 
   el.append(h('h1', { text: 'Settings' }), h('p', { class: 'lead', text: 'Server-wide policies.' }), form,
     h('div', { class: 'head' }, h('h2', { text: 'Device access rules' }), h('button', { text: 'Add rule', onclick: () => addRule() })),
-    h('p', { class: 'hint', text: 'Devices of the same user always reach each other. These rules let other devices open connections; replies are allowed automatically.' }),
+    h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. These rules allow additional connections; replies are allowed automatically.' }),
     acl, h('h2', { text: 'Server' }), info);
 
   let devices = [];
+  let groups = [];
   let users = [];
   const subjectName = (s) => {
     if (s === 'any') return 'any device';
     const [kind, id] = s.split(':');
     if (kind === 'user') return 'devices of ' + ((users.find((u) => String(u.id) === id) || {}).username || 'user #' + id);
+    if (kind === 'group') {
+      const g = groups.find((x) => String(x.id) === id);
+      return g ? 'group ' + g.name + ' (' + g.owner + ')' : 'group #' + id;
+    }
     return (devices.find((d) => String(d.id) === id) || {}).name || 'device #' + id;
   };
 
   async function load() {
     devices = await attempt(() => api('GET', '/devices')) || [];
+    groups = await attempt(() => api('GET', '/groups')) || [];
     users = await attempt(() => api('GET', '/users')) || [];
     const rules = await attempt(() => api('GET', '/acl')) || [];
     acl.replaceChildren(rules.length ? h('div', { class: 'table-wrap' }, h('table', {},
@@ -677,6 +824,7 @@ async function settingsPage(el) {
 
   function subjects() {
     return [['any', 'Any device'], ...users.map((u) => ['user:' + u.id, 'Devices of ' + u.username]),
+      ...groups.map((g) => ['group:' + g.id, 'Group ' + g.name + ' (' + g.owner + ')']),
       ...devices.map((d) => ['device:' + d.id, 'Device ' + d.name + ' (' + d.address + ')'])];
   }
 
