@@ -1,11 +1,11 @@
 //! Device-to-device access control.
 //!
-//! Devices of the same user reach each other freely; anything else needs an
-//! administrator rule. Rules are directional ("source may open connections to
-//! destination"); replies are allowed by connection tracking in both tunnel
-//! backends. The compiled [`Acl`] is what the backends enforce: the kernel
-//! backend turns it into an nftables ruleset, the userspace one checks it per
-//! packet.
+//! Devices of the same user reach each other when they share a device group;
+//! anything else needs an administrator rule. Rules are directional ("source
+//! may open connections to destination"); replies are allowed by connection
+//! tracking in both tunnel backends. The compiled [`Acl`] is what the backends
+//! enforce: the kernel backend turns it into an nftables ruleset, the userspace
+//! one checks it per packet.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,8 @@ pub enum Subject {
     Any,
     /// Every device of a user.
     User(i64),
+    /// Every device in a device group.
+    Group(i64),
     /// One device.
     Device(i64),
 }
@@ -33,8 +35,8 @@ pub enum Subject {
 /// A malformed subject or port specification.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AclParseError {
-    /// Not `any`, `user:<id>` or `device:<id>`.
-    #[error("invalid subject {0:?}: use any, user:<id> or device:<id>")]
+    /// Not `any`, `user:<id>`, `group:<id>` or `device:<id>`.
+    #[error("invalid subject {0:?}: use any, user:<id>, group:<id> or device:<id>")]
     Subject(String),
     /// Not `tcp:<port>[-<port>]`, `udp:…` or `any:…`.
     #[error("invalid port {0:?}: use tcp:22, udp:53 or tcp:8000-8100")]
@@ -49,6 +51,7 @@ impl FromStr for Subject {
         match s.split_once(':') {
             None if s == "any" => Ok(Subject::Any),
             Some(("user", id)) => id.parse().map(Subject::User).map_err(|_| bad()),
+            Some(("group", id)) => id.parse().map(Subject::Group).map_err(|_| bad()),
             Some(("device", id)) => id.parse().map(Subject::Device).map_err(|_| bad()),
             _ => Err(bad()),
         }
@@ -60,6 +63,7 @@ impl fmt::Display for Subject {
         match self {
             Subject::Any => f.write_str("any"),
             Subject::User(id) => write!(f, "user:{id}"),
+            Subject::Group(id) => write!(f, "group:{id}"),
             Subject::Device(id) => write!(f, "device:{id}"),
         }
     }
@@ -148,7 +152,7 @@ pub struct Rule {
 }
 
 /// A device as the ACL sees it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Node {
     /// Device id.
     pub device: i64,
@@ -156,6 +160,8 @@ pub struct Node {
     pub user: i64,
     /// Tunnel address.
     pub ip: Ipv4Addr,
+    /// Device groups this device belongs to.
+    pub groups: BTreeSet<i64>,
 }
 
 /// The compiled allow-list, keyed by (source, destination) address.
@@ -171,17 +177,21 @@ fn matches(s: Subject, n: &Node) -> bool {
     match s {
         Subject::Any => true,
         Subject::User(u) => n.user == u,
+        Subject::Group(g) => n.groups.contains(&g),
         Subject::Device(d) => n.device == d,
     }
 }
 
 impl Acl {
-    /// Expands the default same-user policy and `rules` over `nodes`.
+    /// Expands shared same-user device groups and `rules` over `nodes`.
     #[must_use]
     pub fn compile(nodes: &[Node], rules: &[Rule]) -> Acl {
         let mut acl = Acl::default();
         for a in nodes {
-            for b in nodes.iter().filter(|b| b.ip != a.ip && b.user == a.user) {
+            for b in nodes
+                .iter()
+                .filter(|b| b.ip != a.ip && b.user == a.user && a.groups.iter().any(|g| b.groups.contains(g)))
+            {
                 acl.all.insert((a.ip, b.ip));
             }
         }
@@ -223,10 +233,10 @@ mod tests {
 
     fn nodes() -> Vec<Node> {
         vec![
-            Node { device: 1, user: 1, ip: ip(2) },
-            Node { device: 2, user: 1, ip: ip(3) },
-            Node { device: 3, user: 2, ip: ip(4) },
-            Node { device: 4, user: 3, ip: ip(5) },
+            Node { device: 1, user: 1, ip: ip(2), groups: BTreeSet::from([1]) },
+            Node { device: 2, user: 1, ip: ip(3), groups: BTreeSet::from([1]) },
+            Node { device: 3, user: 2, ip: ip(4), groups: BTreeSet::from([2]) },
+            Node { device: 4, user: 3, ip: ip(5), groups: BTreeSet::from([3]) },
         ]
     }
 
@@ -238,6 +248,34 @@ mod tests {
         assert!(!acl.allows(ip(2), ip(4), PROTO_TCP, Some(80)));
         assert!(!acl.allows(ip(4), ip(2), PROTO_UDP, Some(53)));
         assert!(!acl.allows(ip(2), ip(2), PROTO_TCP, Some(1)), "no self pairs");
+    }
+
+    #[test]
+    fn overlapping_groups_allow_ab_and_ac_without_bc() {
+        let nodes = vec![
+            Node { device: 1, user: 1, ip: ip(2), groups: BTreeSet::from([10, 20]) },
+            Node { device: 2, user: 1, ip: ip(3), groups: BTreeSet::from([10]) },
+            Node { device: 3, user: 1, ip: ip(4), groups: BTreeSet::from([20]) },
+            Node { device: 4, user: 1, ip: ip(5), groups: BTreeSet::new() },
+        ];
+        let acl = Acl::compile(&nodes, &[]);
+        assert!(acl.allows(ip(2), ip(3), PROTO_TCP, Some(80)));
+        assert!(acl.allows(ip(3), ip(2), PROTO_TCP, Some(80)));
+        assert!(acl.allows(ip(2), ip(4), PROTO_TCP, Some(80)));
+        assert!(acl.allows(ip(4), ip(2), PROTO_TCP, Some(80)));
+        assert!(!acl.allows(ip(3), ip(4), PROTO_TCP, Some(80)), "B must not reach C");
+        assert!(!acl.allows(ip(4), ip(3), PROTO_TCP, Some(80)), "C must not reach B");
+        for peer in [2, 3, 4] {
+            assert!(!acl.allows(ip(5), ip(peer), PROTO_TCP, Some(80)), "ungrouped device is isolated");
+            assert!(!acl.allows(ip(peer), ip(5), PROTO_TCP, Some(80)), "ungrouped device is isolated");
+        }
+
+        let rules =
+            [Rule { src: Subject::Group(10), dst: Subject::Group(20), ports: PortSpec::parse_list("tcp:22").unwrap() }];
+        let acl = Acl::compile(&nodes, &rules);
+        assert!(acl.allows(ip(3), ip(4), PROTO_TCP, Some(22)));
+        assert!(!acl.allows(ip(3), ip(4), PROTO_TCP, Some(80)));
+        assert!(!acl.allows(ip(4), ip(3), PROTO_TCP, Some(22)));
     }
 
     #[test]
@@ -269,7 +307,9 @@ mod tests {
     fn parsing() {
         assert_eq!("any".parse(), Ok(Subject::Any));
         assert_eq!("user:7".parse(), Ok(Subject::User(7)));
+        assert_eq!("group:5".parse(), Ok(Subject::Group(5)));
         assert_eq!("device:9".parse(), Ok(Subject::Device(9)));
+        assert_eq!(Subject::Group(5).to_string(), "group:5");
         assert!("user:x".parse::<Subject>().is_err() && "all".parse::<Subject>().is_err());
         let p = PortSpec::parse_list(" tcp:22, any:8000-8100 ").unwrap();
         assert_eq!(p.len(), 3);

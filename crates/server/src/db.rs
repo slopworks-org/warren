@@ -15,6 +15,9 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 use warren_proto::UpdateChannel;
 
+/// Default name for the automatic group created for each user.
+pub const DEFAULT_GROUP_NAME: &str = "Default";
+
 /// A storage failure.
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -24,6 +27,9 @@ pub enum DbError {
     /// A uniqueness constraint was violated (the name is taken).
     #[error("already exists")]
     Conflict,
+    /// A referenced object does not exist or belongs to another user.
+    #[error("{0}")]
+    Invalid(&'static str),
     /// A stored value could not be decoded.
     #[error("corrupt value in column {0}")]
     Corrupt(&'static str),
@@ -105,11 +111,29 @@ CREATE TABLE IF NOT EXISTS device_updates (
     generation TEXT,
     channel TEXT NOT NULL DEFAULT 'release'
 );
+CREATE TABLE IF NOT EXISTS device_groups (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE(user_id, name COLLATE NOCASE)
+);
+CREATE INDEX IF NOT EXISTS device_groups_user ON device_groups(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS device_groups_user_default
+    ON device_groups(user_id) WHERE is_default = 1;
+CREATE TABLE IF NOT EXISTS device_group_members (
+    group_id INTEGER NOT NULL REFERENCES device_groups(id) ON DELETE CASCADE,
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS device_group_members_device ON device_group_members(device_id);
 CREATE TABLE IF NOT EXISTS reg_tokens (
     id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     secret BLOB NOT NULL,
     name TEXT NOT NULL DEFAULT '',
+    group_ids TEXT,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     used_at INTEGER
@@ -289,6 +313,21 @@ pub struct Device {
     pub last_seen_at: Option<i64>,
 }
 
+/// A named group of one user's devices. Devices sharing a group can reach each other.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceGroup {
+    /// Row id.
+    pub id: i64,
+    /// Owner.
+    pub user_id: i64,
+    /// Display name, unique per user case-insensitively.
+    pub name: String,
+    /// Whether newly created devices join this group automatically.
+    pub is_default: bool,
+    /// Creation time.
+    pub created_at: i64,
+}
+
 /// A one-time registration token.
 #[derive(Clone, Debug)]
 pub struct RegTokenRow {
@@ -300,6 +339,8 @@ pub struct RegTokenRow {
     pub secret: Vec<u8>,
     /// Suggested device name.
     pub name: String,
+    /// Explicit initial groups; `None` assigns the owner's default group.
+    pub group_ids: Option<Vec<i64>>,
     /// Expiry.
     pub expires_at: i64,
     /// Set once used.
@@ -472,6 +513,52 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
     })
 }
 
+const GROUP_COLS: &str = "id, user_id, name, is_default, created_at";
+
+fn group_row(r: &Row<'_>) -> rusqlite::Result<DeviceGroup> {
+    Ok(DeviceGroup { id: r.get(0)?, user_id: r.get(1)?, name: r.get(2)?, is_default: r.get(3)?, created_at: r.get(4)? })
+}
+
+fn parse_group_ids(raw: Option<String>) -> DbResult<Option<Vec<i64>>> {
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| DbError::Corrupt("reg_tokens.group_ids"))).transpose()
+}
+
+fn check_user_groups(tx: &Connection, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
+    for &gid in group_ids {
+        let ok: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id = ?1 AND user_id = ?2)",
+            params![gid, user_id],
+            |r| r.get(0),
+        )?;
+        if !ok {
+            return Err(DbError::Invalid("no such group"));
+        }
+    }
+    Ok(())
+}
+
+fn attach_device_groups(tx: &Connection, user_id: i64, device_id: i64, group_ids: Option<&[i64]>) -> DbResult<()> {
+    match group_ids {
+        None => {
+            tx.execute(
+                "INSERT OR IGNORE INTO device_group_members (group_id, device_id)
+                 SELECT id, ?2 FROM device_groups WHERE user_id = ?1 AND is_default = 1",
+                params![user_id, device_id],
+            )?;
+        }
+        Some(ids) => {
+            for &gid in ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO device_group_members (group_id, device_id)
+                     SELECT id, ?2 FROM device_groups WHERE user_id = ?1 AND id = ?3",
+                    params![user_id, device_id, gid],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Collects rows with a mapper that may fail with [`DbError`].
 fn collect<T>(
     stmt: &mut rusqlite::Statement<'_>,
@@ -512,6 +599,11 @@ impl Db {
         conn.pragma_update(None, "cache_size", -2000)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let had_device_groups: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'device_groups')",
+            [],
+            |row| row.get(0),
+        )?;
         tx.execute_batch(SCHEMA)?;
         let has_generation = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('device_updates') WHERE name = 'generation')",
@@ -528,6 +620,28 @@ impl Db {
         )?;
         if !has_channel {
             tx.execute("ALTER TABLE device_updates ADD COLUMN channel TEXT NOT NULL DEFAULT 'release'", [])?;
+        }
+        let has_reg_token_groups = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reg_tokens') WHERE name = 'group_ids')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_reg_token_groups {
+            tx.execute("ALTER TABLE reg_tokens ADD COLUMN group_ids TEXT", [])?;
+        }
+        if !had_device_groups {
+            let t = now();
+            tx.execute(
+                "INSERT INTO device_groups (user_id, name, is_default, created_at)
+                 SELECT id, ?1, 1, ?2 FROM users",
+                params![DEFAULT_GROUP_NAME, t],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO device_group_members (group_id, device_id)
+                 SELECT g.id, d.id FROM devices d
+                 JOIN device_groups g ON g.user_id = d.user_id AND g.is_default = 1",
+                [],
+            )?;
         }
         tx.execute_batch("DROP TABLE IF EXISTS resource_grants; DROP TABLE IF EXISTS resources;")?;
         let mut stmt = tx.prepare("SELECT id, permissions FROM roles")?;
@@ -587,19 +701,27 @@ impl Db {
         Ok(self.c().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
     }
 
-    /// Creates a user.
+    /// Creates a user and their editable default device group.
     ///
     /// # Errors
     /// [`DbError::Conflict`] if the name is taken.
     pub fn create_user(&self, username: &str, password_hash: &str, role: &str) -> DbResult<User> {
-        let c = self.c();
-        c.execute(
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let t = now();
+        tx.execute(
             "INSERT INTO users (username, password_hash, role_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![username, password_hash, role, now()],
+            params![username, password_hash, role, t],
         )
         .map_err(conflict)?;
-        let id = c.last_insert_rowid();
-        Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?)
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO device_groups (user_id, name, is_default, created_at) VALUES (?1, ?2, 1, ?3)",
+            params![id, DEFAULT_GROUP_NAME, t],
+        )?;
+        let user = tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?;
+        tx.commit()?;
+        Ok(user)
     }
 
     /// Looks a user up by id.
@@ -845,7 +967,7 @@ impl Db {
         Ok(collect(&mut s, [id], device_row)?.pop())
     }
 
-    /// Creates a device.
+    /// Creates a device and adds it to the owner's default group if one exists.
     ///
     /// # Errors
     /// [`DbError::Conflict`] if the key or address is taken.
@@ -857,13 +979,37 @@ impl Db {
         address: Ipv4Addr,
         kind: DeviceKind,
     ) -> DbResult<i64> {
-        let c = self.c();
-        c.execute(
+        self.create_device_in_groups(user, name, public_key, address, kind, None)
+    }
+
+    /// Creates a device in `group_ids` (or the owner's default group when `None`).
+    ///
+    /// # Errors
+    /// [`DbError::Conflict`] if the key or address is taken, or [`DbError::Invalid`]
+    /// if a group does not belong to `user`.
+    pub fn create_device_in_groups(
+        &self,
+        user: i64,
+        name: &str,
+        public_key: &str,
+        address: Ipv4Addr,
+        kind: DeviceKind,
+        group_ids: Option<&[i64]>,
+    ) -> DbResult<i64> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        if let Some(ids) = group_ids {
+            check_user_groups(&tx, user, ids)?;
+        }
+        tx.execute(
             "INSERT INTO devices (user_id, name, public_key, address, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![user, name, public_key, address.to_string(), kind.as_str(), now()],
         )
         .map_err(conflict)?;
-        Ok(c.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        attach_device_groups(&tx, user, id, group_ids)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Renames and/or enables/disables a device.
@@ -993,6 +1139,28 @@ impl Db {
         Ok(self.c().execute("DELETE FROM devices WHERE id = ?1", [id])? > 0)
     }
 
+    // ---- device groups ----
+
+    /// All device groups.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn device_groups(&self) -> DbResult<Vec<DeviceGroup>> {
+        let c = self.c();
+        let mut s = c.prepare(&format!("SELECT {GROUP_COLS} FROM device_groups ORDER BY id"))?;
+        collect(&mut s, [], |r| Ok(group_row(r)?))
+    }
+
+    /// All `(group_id, device_id)` memberships.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn device_group_members(&self) -> DbResult<Vec<(i64, i64)>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT group_id, device_id FROM device_group_members ORDER BY group_id, device_id")?;
+        collect(&mut s, [], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
     // ---- registration tokens ----
 
     /// Stores a registration token.
@@ -1000,9 +1168,15 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn create_reg_token(&self, t: &RegTokenRow) -> DbResult<()> {
+        let group_ids = t
+            .group_ids
+            .as_ref()
+            .map(|ids| serde_json::to_string(ids).map_err(|_| DbError::Corrupt("reg_tokens.group_ids")))
+            .transpose()?;
         self.c().execute(
-            "INSERT INTO reg_tokens (id, user_id, secret, name, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![t.id, t.user_id, t.secret, t.name, now(), t.expires_at],
+            "INSERT INTO reg_tokens (id, user_id, secret, name, group_ids, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![t.id, t.user_id, t.secret, t.name, group_ids, now(), t.expires_at],
         )?;
         Ok(())
     }
@@ -1012,23 +1186,28 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn reg_token(&self, id: &str) -> DbResult<Option<RegTokenRow>> {
-        Ok(self
+        let row = self
             .c()
             .query_row(
-                "SELECT id, user_id, secret, name, expires_at, used_at FROM reg_tokens WHERE id = ?1",
+                "SELECT id, user_id, secret, name, group_ids, expires_at, used_at FROM reg_tokens WHERE id = ?1",
                 [id],
                 |r| {
-                    Ok(RegTokenRow {
-                        id: r.get(0)?,
-                        user_id: r.get(1)?,
-                        secret: r.get(2)?,
-                        name: r.get(3)?,
-                        expires_at: r.get(4)?,
-                        used_at: r.get(5)?,
-                    })
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
                 },
             )
-            .optional()?)
+            .optional()?;
+        row.map(|(id, user_id, secret, name, group_ids, expires_at, used_at)| {
+            Ok(RegTokenRow { id, user_id, secret, name, group_ids: parse_group_ids(group_ids)?, expires_at, used_at })
+        })
+        .transpose()
     }
 
     /// Consumes a token and creates its device atomically. Returns `None`
@@ -1057,22 +1236,24 @@ impl Db {
         let mut c = self.c();
         let tx = c.transaction()?;
         let time = now();
-        let user: Option<i64> = tx
+        let token: Option<(i64, Option<String>)> = tx
             .query_row(
                 "UPDATE reg_tokens SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL AND expires_at > ?1
                  AND (NOT ?3 OR EXISTS (SELECT 1 FROM users WHERE id = user_id AND NOT disabled))
-                 RETURNING user_id",
+                 RETURNING user_id, group_ids",
                 params![time, token_id, receipt.is_some()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(user) = user else { return Ok(None) };
+        let Some((user, group_ids)) = token else { return Ok(None) };
+        let group_ids = parse_group_ids(group_ids)?;
         tx.execute(
             "INSERT INTO devices (user_id, name, public_key, address, kind, created_at) VALUES (?1, ?2, ?3, ?4, 'agent', ?5)",
             params![user, name, public_key, address.to_string(), time],
         )
         .map_err(conflict)?;
         let id = tx.last_insert_rowid();
+        attach_device_groups(&tx, user, id, group_ids.as_deref())?;
         if let Some(receipt) = receipt {
             let mut stmt = tx.prepare(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"))?;
             let device =
@@ -1266,13 +1447,18 @@ impl Db {
             )
             .optional()?;
         let Some(role) = role else { return Ok(None) };
+        let t = now();
         tx.execute(
             "INSERT INTO users (username, password_hash, role_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![username, password_hash, role, now()],
+            params![username, password_hash, role, t],
         )
         .map_err(conflict)?;
         let id = tx.last_insert_rowid();
-        tx.execute("UPDATE invites SET used_by = ?1, used_at = ?2 WHERE id = ?3", params![id, now(), hash])?;
+        tx.execute(
+            "INSERT INTO device_groups (user_id, name, is_default, created_at) VALUES (?1, ?2, 1, ?3)",
+            params![id, DEFAULT_GROUP_NAME, t],
+        )?;
+        tx.execute("UPDATE invites SET used_by = ?1, used_at = ?2 WHERE id = ?3", params![id, t, hash])?;
         let user = tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?;
         tx.commit()?;
         Ok(Some(user))
@@ -1349,6 +1535,7 @@ mod tests {
             user_id: u.id,
             secret: vec![1; 18],
             name: String::new(),
+            group_ids: None,
             expires_at: now() + 60,
             used_at: None,
         };
@@ -1369,6 +1556,7 @@ mod tests {
             user_id: u.id,
             secret: vec![],
             name: String::new(),
+            group_ids: None,
             expires_at: now() - 1,
             used_at: None,
         };
@@ -1384,6 +1572,7 @@ mod tests {
             user_id: user.id,
             secret: vec![1; 18],
             name: String::new(),
+            group_ids: None,
             expires_at: now() + 60,
             used_at: None,
         };
@@ -1495,5 +1684,43 @@ mod tests {
         let u = db.register_with_invite("h", "bob", "x").unwrap().unwrap();
         assert_eq!(u.role, "user");
         assert!(db.register_with_invite("h", "carol", "x").unwrap().is_none());
+        let groups = db.device_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            (groups[0].user_id, groups[0].name.as_str(), groups[0].is_default),
+            (u.id, DEFAULT_GROUP_NAME, true)
+        );
+    }
+
+    #[test]
+    fn device_groups_default_membership_and_legacy_migration() {
+        let (db, u) = db_with_user();
+        let def = db.device_groups().unwrap().into_iter().find(|g| g.user_id == u.id).unwrap();
+        assert!(def.is_default && def.name == DEFAULT_GROUP_NAME);
+
+        let a = db.create_device(u.id, "A", "k1", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Manual).unwrap();
+        let b = db
+            .create_device_in_groups(u.id, "B", "k2", Ipv4Addr::new(10, 77, 0, 3), DeviceKind::Manual, Some(&[]))
+            .unwrap();
+        assert!(db.device_group_members().unwrap().contains(&(def.id, a)));
+        assert!(!db.device_group_members().unwrap().contains(&(def.id, b)));
+        assert!(matches!(
+            db.create_device_in_groups(u.id, "C", "k3", Ipv4Addr::new(10, 77, 0, 4), DeviceKind::Manual, Some(&[999])),
+            Err(DbError::Invalid(_))
+        ));
+
+        // Removing the default group stays removed across re-init.
+        db.c().execute("DELETE FROM device_groups WHERE id = ?1", [def.id]).unwrap();
+        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        assert!(!db.device_groups().unwrap().iter().any(|g| g.user_id == u.id && g.is_default));
+
+        // Legacy migration creates default groups and migrates existing devices once.
+        let conn = db.conn.into_inner().unwrap();
+        conn.execute_batch("DROP TABLE device_group_members; DROP TABLE device_groups;").unwrap();
+        let db = Db::init(conn).unwrap();
+        let migrated_def = db.device_groups().unwrap().into_iter().find(|g| g.user_id == u.id && g.is_default).unwrap();
+        let members = db.device_group_members().unwrap();
+        assert!(members.contains(&(migrated_def.id, a)));
+        assert!(members.contains(&(migrated_def.id, b)));
     }
 }

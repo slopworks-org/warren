@@ -96,6 +96,7 @@ impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
         match e {
             DbError::Conflict => ApiError::Conflict("that name is already taken".into()),
+            DbError::Invalid(msg) => ApiError::BadRequest(msg.into()),
             other => ApiError::internal(other),
         }
     }

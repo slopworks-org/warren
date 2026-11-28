@@ -61,6 +61,7 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
             user_id: user.id,
             secret: token.secret.to_vec(),
             name: "Lab phone".into(),
+            group_ids: None,
             expires_at: now() + 600,
             used_at: None,
         })

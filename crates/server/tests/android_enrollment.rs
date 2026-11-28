@@ -117,6 +117,7 @@ async fn android_qr_uses_scoped_one_time_agent_tokens() {
             user_id: user.id,
             secret: expired.secret.to_vec(),
             name: String::new(),
+            group_ids: None,
             expires_at: now() - 1,
             used_at: None,
         })

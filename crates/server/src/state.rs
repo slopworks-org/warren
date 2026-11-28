@@ -8,13 +8,13 @@
 use crate::acl::{Acl, Node, Rule};
 use crate::auth::RateLimiter;
 use crate::config::{Config, Net4};
-use crate::db::{AuditEntry, Db, DbError, Device, Settings, User};
+use crate::db::{AuditEntry, Db, DbError, Device, DeviceGroup, Settings, User};
 use crate::lan::{self, LanReport, Seen};
 use crate::tls::CertStore;
 use crate::util::{fnv64, now};
 use crate::wg::{Backend, PeerSpec, PeerStats};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -37,6 +37,12 @@ pub struct Snapshot {
     pub roles: HashMap<String, Vec<String>>,
     /// Devices by id.
     pub devices: HashMap<i64, Device>,
+    /// Device groups by id.
+    pub groups: HashMap<i64, DeviceGroup>,
+    /// Sorted group ids per device.
+    pub device_groups: HashMap<i64, Vec<i64>>,
+    /// Sorted device ids per group.
+    pub group_devices: HashMap<i64, Vec<i64>>,
     /// Device id by tunnel address.
     pub device_by_ip: HashMap<Ipv4Addr, i64>,
     /// Enabled devices, for the hub.
@@ -132,6 +138,8 @@ pub struct DeviceView {
     pub agent_outdated: bool,
     /// Owner's user name.
     pub owner: String,
+    /// Device groups this device belongs to.
+    pub group_ids: Vec<i64>,
     /// Handshake within [`ONLINE_WINDOW`].
     pub online: bool,
     /// Unix time of the last handshake.
@@ -209,6 +217,13 @@ impl AppState {
         let users: HashMap<i64, User> = self.db.users()?.into_iter().map(|u| (u.id, u)).collect();
         let roles = self.db.roles()?.into_iter().map(|r| (r.id, r.permissions)).collect();
         let devices: HashMap<i64, Device> = self.db.devices()?.into_iter().map(|d| (d.id, d)).collect();
+        let groups: HashMap<i64, DeviceGroup> = self.db.device_groups()?.into_iter().map(|g| (g.id, g)).collect();
+        let mut device_groups: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut group_devices: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (group_id, device_id) in self.db.device_group_members()? {
+            device_groups.entry(device_id).or_default().push(group_id);
+            group_devices.entry(group_id).or_default().push(device_id);
+        }
 
         // Devices of blocked users drop off the hub along with disabled ones.
         let active = |d: &&Device| d.enabled && users.get(&d.user_id).is_some_and(|u| !u.disabled);
@@ -219,8 +234,16 @@ impl AppState {
             .collect();
         // A stable order lets the apply task recognize an unchanged peer set.
         peers.sort_by_key(|p| p.ip);
-        let nodes: Vec<Node> =
-            devices.values().filter(active).map(|d| Node { device: d.id, user: d.user_id, ip: d.address }).collect();
+        let nodes: Vec<Node> = devices
+            .values()
+            .filter(active)
+            .map(|d| Node {
+                device: d.id,
+                user: d.user_id,
+                ip: d.address,
+                groups: device_groups.get(&d.id).map_or_else(BTreeSet::new, |ids| ids.iter().copied().collect()),
+            })
+            .collect();
         let acl_rules: Vec<Rule> =
             self.db.acl_rules()?.into_iter().map(|r| Rule { src: r.src, dst: r.dst, ports: r.ports }).collect();
 
@@ -229,6 +252,9 @@ impl AppState {
             users,
             roles,
             devices,
+            groups,
+            device_groups,
+            group_devices,
             peers,
             acl: Acl::compile(&nodes, &acl_rules),
             route_revisions: Mutex::default(),
@@ -424,6 +450,7 @@ impl AppState {
             .is_some_and(|version| warren_proto::is_update_available(d.update_channel, version, &d.agent_version));
         DeviceView {
             owner: snap.users.get(&d.user_id).map(|u| u.username.clone()).unwrap_or_default(),
+            group_ids: snap.device_groups.get(&d.id).cloned().unwrap_or_default(),
             online: d.enabled && Self::recent(s),
             last_handshake: s.last_handshake,
             rx_bytes: s.rx_bytes,

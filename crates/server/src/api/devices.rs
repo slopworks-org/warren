@@ -139,6 +139,7 @@ pub async fn create_token(
         user_id: owner,
         secret: token.secret.to_vec(),
         name: name.clone(),
+        group_ids: None,
         expires_at,
         used_at: None,
     })?;
