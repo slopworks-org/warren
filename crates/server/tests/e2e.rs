@@ -444,17 +444,19 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     let (id, addr) = (device()["id"].as_i64().unwrap(), device()["address"].as_str().unwrap().to_string());
     assert_eq!(device()["name"], "router");
     let status = dev.exec(&agent_args(&common, &[agent_bin, "status"]));
+    assert!(status.status.success(), "privileged status: {}", String::from_utf8_lossy(&status.stderr));
     let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("Version:    v") && status.contains("Automatic and dashboard updates:"), "{status}");
     assert!(status.contains(&addr) && status.contains("Handshake:"), "status output: {status}");
     assert!(status.contains("Control:    connected"), "first poll is immediate: {status}");
     assert_eq!(fs::metadata(agent_dir.join("runtime")).unwrap().permissions().mode() & 0o777, 0o755);
     assert_status_permissions(&agent_dir.join("runtime/run"), 0o755);
     let unprivileged = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", agent_bin, "status"];
     let status = dev.exec(&agent_args(&common, &unprivileged));
-    assert!(status.status.success(), "unprivileged status: {}", String::from_utf8_lossy(&status.stderr));
-    let status = String::from_utf8_lossy(&status.stdout);
-    assert!(status.contains("Version:    v") && status.contains("Control:    connected, last contact"), "{status}");
-    assert!(status.contains("(config v") && !status.contains("Handshake:"), "{status}");
+    assert!(!status.status.success(), "unprivileged status must require root");
+    assert!(status.stdout.is_empty(), "unprivileged status stdout: {}", String::from_utf8_lossy(&status.stdout));
+    let stderr = String::from_utf8_lossy(&status.stderr);
+    assert!(stderr.contains("administrator privileges are required; requesting them through sudo"), "{stderr}");
     check_live_updates(dev, agent_bin, &installed, &cfg_dir, &daemon, &log);
     Agent { daemon, run_args, iface, id, addr }
 }
