@@ -22,9 +22,9 @@ fn visible(state: &AppState, auth: &Auth, id: i64) -> ApiResult<Device> {
     state.db.device(id)?.filter(|d| d.user_id == auth.user.id || auth.can(Perm::AllDevices)).ok_or(ApiError::NotFound)
 }
 
-/// Resolves the owner for a new device: the caller, or (with
+/// Resolves the owner for a new device or group: the caller, or (with
 /// `devices.all`) another active user.
-fn owner_for(state: &AppState, auth: &Auth, user_id: Option<i64>) -> ApiResult<i64> {
+pub(super) fn owner_for(state: &AppState, auth: &Auth, user_id: Option<i64>) -> ApiResult<i64> {
     match user_id {
         None => Ok(auth.user.id),
         Some(id) if id == auth.user.id => Ok(id),
@@ -105,6 +105,8 @@ pub struct TokenReq {
     ttl_minutes: Option<u32>,
     #[serde(default)]
     android_qr: bool,
+    #[serde(default)]
+    group_ids: Option<Vec<i64>>,
 }
 
 /// `POST /api/v1/devices/tokens`: a one-time agent token, optionally with an Android QR.
@@ -115,6 +117,9 @@ pub async fn create_token(
     Json(req): Json<TokenReq>,
 ) -> ApiResult<impl IntoResponse> {
     let owner = owner_for(&state, &auth, req.user_id)?;
+    if let Some(ids) = &req.group_ids {
+        state.db.validate_user_groups(owner, ids)?;
+    }
     let ttl = req.ttl_minutes.unwrap_or(state.snapshot().settings.token_ttl_minutes).clamp(5, 24 * 60);
     let token = RegToken { id: random::<TOKEN_ID_LEN>(), secret: random::<TOKEN_SECRET_LEN>() };
     let name = req.name.as_deref().and_then(clean_name).unwrap_or_default();
@@ -139,7 +144,7 @@ pub async fn create_token(
         user_id: owner,
         secret: token.secret.to_vec(),
         name: name.clone(),
-        group_ids: None,
+        group_ids: req.group_ids,
         expires_at,
         used_at: None,
     })?;
@@ -160,6 +165,8 @@ pub struct ManualReq {
     public_key: Option<String>,
     #[serde(default)]
     user_id: Option<i64>,
+    #[serde(default)]
+    group_ids: Option<Vec<i64>>,
 }
 
 /// `POST /api/v1/devices`: a device without the agent. Unless the caller
@@ -181,8 +188,16 @@ pub async fn create_manual(
         sk[31] = (sk[31] & 0x7f) | 0x40;
         (x25519_dalek::x25519(sk, x25519_dalek::X25519_BASEPOINT_BYTES), Some(codec::encode_key(&sk)))
     };
-    let id = state
-        .allocate(|addr| state.db.create_device(owner, &name, &codec::encode_key(&public), addr, DeviceKind::Manual))?;
+    let id = state.allocate(|addr| {
+        state.db.create_device_in_groups(
+            owner,
+            &name,
+            &codec::encode_key(&public),
+            addr,
+            DeviceKind::Manual,
+            req.group_ids.as_deref(),
+        )
+    })?;
     rebuild(&state)?;
     let device = state.db.device(id)?.ok_or(ApiError::Internal)?;
     state.audit(Some(&auth.user), &ip, "device.create", &format!("device:{id} {name}"), "manual WireGuard config");
@@ -208,9 +223,11 @@ pub struct UpdateReq {
     name: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    group_ids: Option<Vec<i64>>,
 }
 
-/// `PATCH /api/v1/devices/{id}`: rename, disable or enable.
+/// `PATCH /api/v1/devices/{id}`: rename, disable/enable, or update group memberships.
 pub async fn update(
     State(state): State<Arc<AppState>>,
     ip: Ip,
@@ -223,6 +240,9 @@ pub async fn update(
         Some(n) => Some(clean_name(n).ok_or_else(|| ApiError::bad("give the device a name"))?),
         None => None,
     };
+    if let Some(ids) = &req.group_ids {
+        state.db.set_device_groups(id, d.user_id, ids)?;
+    }
     state.db.update_device(id, name.as_deref(), req.enabled)?;
     rebuild(&state)?;
     let mut what = Vec::new();
@@ -231,6 +251,9 @@ pub async fn update(
     }
     if let Some(e) = req.enabled {
         what.push(if e { "enabled".into() } else { "disabled".into() });
+    }
+    if req.group_ids.is_some() {
+        what.push("groups updated".into());
     }
     state.audit(Some(&auth.user), &ip, "device.update", &format!("device:{id} {}", d.name), &what.join(", "));
     let d = state.db.device(id)?.ok_or(ApiError::NotFound)?;
