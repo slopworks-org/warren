@@ -1,7 +1,7 @@
 //! `warren status` and `warren down`.
 
 use crate::cli::Args;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::state::Saved;
 use crate::{log, tunnel};
 use std::time::Duration;
@@ -33,7 +33,12 @@ fn bytes(n: u64) -> String {
     if unit == 0 { format!("{n} B") } else { format!("{whole}.{tenths} {}", UNITS[unit]) }
 }
 
-pub fn status(args: &Args) {
+pub fn status(args: &Args) -> Result<()> {
+    let saved = match Saved::load(&args.paths.config()) {
+        Ok(saved) => Some(saved),
+        Err(Error::NotRegistered) => None,
+        Err(e) => return Err(e),
+    };
     let channel = crate::selfupdate::update_channel(&args.paths);
     let available = crate::selfupdate::latest(channel, Duration::from_secs(3))
         .ok()
@@ -41,14 +46,16 @@ pub fn status(args: &Args) {
         .map_or_else(String::new, |release| format!(" (v{} available)", release.version));
     println!("Version:    v{}{available}", warren_proto::VERSION);
     println!("Channel:    {channel}");
-    if let Ok(saved) = Saved::load(&args.paths.config()) {
-        println!(
-            "Automatic and dashboard updates: {}",
-            if crate::selfupdate::remote_enabled(&args.paths) { "on" } else { "off" }
-        );
-        tunnel_status(&saved);
+    println!(
+        "Automatic and dashboard updates: {}",
+        if crate::selfupdate::remote_enabled(&args.paths) { "on" } else { "off" }
+    );
+    match saved {
+        Some(saved) => tunnel_status(&saved),
+        None => println!("Device:     not registered"),
     }
     control_status(&args.paths.status());
+    Ok(())
 }
 
 fn tunnel_status(saved: &Saved) {
@@ -75,7 +82,7 @@ fn tunnel_status(saved: &Saved) {
             }
         }
         Err(e) if wg::link_index(&saved.interface).is_none() => println!("Tunnel:     down ({e})"),
-        Err(e) => println!("Tunnel:     unknown ({e}; run as root for details)"),
+        Err(e) => println!("Tunnel:     unknown ({e})"),
     }
 }
 
@@ -154,6 +161,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn status_fails_on_unreadable_or_malformed_config() {
+        let suffix = warren_proto::codec::hex_encode(&crate::state::random_bytes::<4>().unwrap());
+        let dir = std::env::temp_dir().join(format!("warren-status-cfg-{suffix}"));
+        std::fs::create_dir(&dir).unwrap();
+        let args =
+            Args::parse(["status", "--config-dir", dir.to_str().unwrap()].into_iter().map(str::to_owned)).unwrap();
+
+        std::fs::write(args.paths.config(), "not valid config\n").unwrap();
+        assert!(matches!(status(&args), Err(Error::Format { what: "agent.conf", .. })));
+
+        std::fs::remove_file(args.paths.config()).unwrap();
+        std::fs::create_dir(args.paths.config()).unwrap();
+        assert!(matches!(status(&args), Err(Error::Io { .. })));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn human_units() {

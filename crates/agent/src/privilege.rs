@@ -6,11 +6,7 @@ use std::os::unix::process::CommandExt;
 fn needs_root(command: &Command) -> bool {
     !matches!(
         command,
-        Command::ServiceHelp
-            | Command::Help
-            | Command::Version
-            | Command::Status
-            | Command::Update { check: true, remote: None, .. }
+        Command::ServiceHelp | Command::Help | Command::Version | Command::Update { check: true, remote: None, .. }
     )
 }
 
@@ -40,17 +36,21 @@ mod tests {
     #[test]
     fn only_operational_commands_require_root() {
         for command in [
+            Command::Service(crate::cli::Service::Install),
+            Command::Service(crate::cli::Service::Uninstall),
+            Command::Service(crate::cli::Service::Restart),
             Command::Up,
             Command::Run,
+            Command::Status,
             Command::Down,
             Command::Update { check: false, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(needs_root(&command));
         }
         for command in [
+            Command::ServiceHelp,
             Command::Help,
             Command::Version,
-            Command::Status,
             Command::Update { check: true, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(!needs_root(&command));

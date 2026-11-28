@@ -90,10 +90,7 @@ fn main() -> ExitCode {
         Command::Run => install_signal_handlers()
             .map_err(error::Error::io("installing signal handlers"))
             .and_then(|()| update_service::run(&args)),
-        Command::Status => {
-            status::status(&args);
-            Ok(())
-        }
+        Command::Status => status::status(&args),
         Command::Update { check, remote, channel } => selfupdate::run(&args.paths, check, remote, channel),
         Command::Down => status::down(&args),
         Command::Version => {
