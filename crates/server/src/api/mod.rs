@@ -7,6 +7,7 @@
 
 mod admin;
 mod devices;
+mod groups;
 mod profile;
 mod session;
 mod ui;
@@ -300,6 +301,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/devices/{id}/update", post(devices::request_update))
         .route("/devices/{id}", get(devices::get_one).patch(devices::update).delete(devices::remove))
         .route("/devices/{id}/config", get(devices::config))
+        .route("/groups", get(groups::list).post(groups::create))
+        .route("/groups/{id}", axum::routing::patch(groups::update).delete(groups::remove))
         .route("/users", get(admin::users).post(admin::create_user))
         .route("/users/{id}", axum::routing::patch(admin::update_user).delete(admin::delete_user))
         .route("/users/{id}/password", post(admin::reset_password))

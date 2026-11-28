@@ -537,6 +537,20 @@ fn check_user_groups(tx: &Connection, user_id: i64, group_ids: &[i64]) -> DbResu
     Ok(())
 }
 
+fn check_user_devices(tx: &Connection, user_id: i64, device_ids: &[i64]) -> DbResult<()> {
+    for &did in device_ids {
+        let ok: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1 AND user_id = ?2)",
+            params![did, user_id],
+            |r| r.get(0),
+        )?;
+        if !ok {
+            return Err(DbError::Invalid("no such device"));
+        }
+    }
+    Ok(())
+}
+
 fn attach_device_groups(tx: &Connection, user_id: i64, device_id: i64, group_ids: Option<&[i64]>) -> DbResult<()> {
     match group_ids {
         None => {
@@ -1141,6 +1155,14 @@ impl Db {
 
     // ---- device groups ----
 
+    /// Validates that every group id exists and belongs to `user_id`.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] if any group is missing or owned by another user.
+    pub fn validate_user_groups(&self, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
+        check_user_groups(&self.c(), user_id, group_ids)
+    }
+
     /// All device groups.
     ///
     /// # Errors
@@ -1151,6 +1173,17 @@ impl Db {
         collect(&mut s, [], |r| Ok(group_row(r)?))
     }
 
+    /// A device group by id.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn device_group(&self, id: i64) -> DbResult<Option<DeviceGroup>> {
+        Ok(self
+            .c()
+            .query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)
+            .optional()?)
+    }
+
     /// All `(group_id, device_id)` memberships.
     ///
     /// # Errors
@@ -1159,6 +1192,117 @@ impl Db {
         let c = self.c();
         let mut s = c.prepare("SELECT group_id, device_id FROM device_group_members ORDER BY group_id, device_id")?;
         collect(&mut s, [], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// Creates a device group for `user_id` with optional initial members.
+    ///
+    /// # Errors
+    /// [`DbError::Conflict`] if the user already has a group with that name,
+    /// or [`DbError::Invalid`] if any device does not belong to `user_id`.
+    pub fn create_device_group(
+        &self,
+        user_id: i64,
+        name: &str,
+        is_default: bool,
+        device_ids: &[i64],
+    ) -> DbResult<DeviceGroup> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        check_user_devices(&tx, user_id, device_ids)?;
+        if is_default {
+            tx.execute("UPDATE device_groups SET is_default = 0 WHERE user_id = ?1 AND is_default = 1", [user_id])?;
+        }
+        tx.execute(
+            "INSERT INTO device_groups (user_id, name, is_default, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, name, is_default, now()],
+        )
+        .map_err(conflict)?;
+        let id = tx.last_insert_rowid();
+        for &did in device_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
+                params![id, did],
+            )?;
+        }
+        let group = tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?;
+        tx.commit()?;
+        Ok(group)
+    }
+
+    /// Updates a device group's name, default flag, and/or member list.
+    ///
+    /// # Errors
+    /// [`DbError::Conflict`] on duplicate name, or [`DbError::Invalid`] if any
+    /// device does not belong to the group's owner.
+    pub fn update_device_group(
+        &self,
+        id: i64,
+        name: Option<&str>,
+        is_default: Option<bool>,
+        device_ids: Option<&[i64]>,
+    ) -> DbResult<Option<DeviceGroup>> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let Some(existing) = tx
+            .query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if let Some(ids) = device_ids {
+            check_user_devices(&tx, existing.user_id, ids)?;
+        }
+        if let Some(n) = name {
+            tx.execute("UPDATE device_groups SET name = ?1 WHERE id = ?2", params![n, id]).map_err(conflict)?;
+        }
+        if let Some(def) = is_default {
+            if def {
+                tx.execute(
+                    "UPDATE device_groups SET is_default = 0 WHERE user_id = ?1 AND is_default = 1 AND id != ?2",
+                    params![existing.user_id, id],
+                )?;
+            }
+            tx.execute("UPDATE device_groups SET is_default = ?1 WHERE id = ?2", params![def, id])?;
+        }
+        if let Some(ids) = device_ids {
+            tx.execute("DELETE FROM device_group_members WHERE group_id = ?1", [id])?;
+            for &did in ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
+                    params![id, did],
+                )?;
+            }
+        }
+        let group = tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?;
+        tx.commit()?;
+        Ok(Some(group))
+    }
+
+    /// Deletes a device group.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn delete_device_group(&self, id: i64) -> DbResult<bool> {
+        Ok(self.c().execute("DELETE FROM device_groups WHERE id = ?1", [id])? > 0)
+    }
+
+    /// Replaces the groups a device belongs to.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] if any group does not belong to `user_id`.
+    pub fn set_device_groups(&self, device_id: i64, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        check_user_groups(&tx, user_id, group_ids)?;
+        tx.execute("DELETE FROM device_group_members WHERE device_id = ?1", [device_id])?;
+        for &gid in group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
+                params![gid, device_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ---- registration tokens ----
