@@ -1635,6 +1635,34 @@ impl Db {
         )?;
         Ok(())
     }
+
+    /// Server update channel override stored in the database, if configured via the API/UI.
+    ///
+    /// # Errors
+    /// On database failure or a corrupt stored value.
+    pub fn server_update_channel(&self) -> DbResult<Option<UpdateChannel>> {
+        let v: Option<String> = self
+            .c()
+            .query_row("SELECT value FROM settings WHERE key = 'server_update_channel'", [], |r| r.get(0))
+            .optional()?;
+        match v {
+            Some(s) => UpdateChannel::parse(&s).map(Some).ok_or(DbError::Corrupt("settings")),
+            None => Ok(None),
+        }
+    }
+
+    /// Persists the server update channel chosen via the API/UI.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn set_server_update_channel(&self, channel: UpdateChannel) -> DbResult<()> {
+        self.c().execute(
+            "INSERT INTO settings (key, value) VALUES ('server_update_channel', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = ?1",
+            [channel.as_str()],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1816,9 +1844,17 @@ mod tests {
     fn settings_roundtrip() {
         let db = Db::memory().unwrap();
         assert_eq!(db.settings().unwrap(), Settings::default());
+        assert_eq!(db.server_update_channel().unwrap(), None);
         let s = Settings { require_2fa: true, registration: Registration::Invite, ..Settings::default() };
         db.set_settings(&s).unwrap();
         assert_eq!(db.settings().unwrap(), s);
+        db.set_server_update_channel(UpdateChannel::Main).unwrap();
+        assert_eq!(db.server_update_channel().unwrap(), Some(UpdateChannel::Main));
+        // Updating general settings preserves the server update channel override.
+        db.set_settings(&Settings::default()).unwrap();
+        assert_eq!(db.server_update_channel().unwrap(), Some(UpdateChannel::Main));
+        db.set_server_update_channel(UpdateChannel::Release).unwrap();
+        assert_eq!(db.server_update_channel().unwrap(), Some(UpdateChannel::Release));
     }
 
     #[test]

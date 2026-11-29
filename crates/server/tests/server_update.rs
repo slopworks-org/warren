@@ -4,7 +4,7 @@
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use http::header::AUTHORIZATION;
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
@@ -29,12 +29,29 @@ fn make_state(extra_toml: &str) -> Arc<AppState> {
 }
 
 async fn api_call(router: &Router, token: Option<&str>, method: Method, path: &str) -> (StatusCode, Value) {
+    api_json(router, token, method, path, None).await
+}
+
+async fn api_json(
+    router: &Router,
+    token: Option<&str>,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut builder =
         Request::builder().method(method).uri(format!("/api/v1{path}")).extension(ClientIp(Ipv4Addr::LOCALHOST.into()));
     if let Some(tok) = token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
     }
-    let resp = router.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+    let req_body = match body {
+        Some(v) => {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = router.clone().oneshot(builder.body(req_body).unwrap()).await.unwrap();
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
@@ -122,4 +139,77 @@ async fn server_update_endpoints_require_settings_permission_and_refuse_unready_
     let (status, body) = api_call(&app, Some("admin-tok"), Method::POST, "/server/update").await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], json!("conflict"));
+}
+
+#[tokio::test]
+async fn server_update_channel_endpoint_persists_validates_and_audits() {
+    let state = make_state("[update]\nchannel = 'main'\n");
+    let user = state.db.create_user("alice", "unused", "user").unwrap().id;
+    let admin = state.db.create_user("admin", "unused", "admin").unwrap().id;
+    state.db.create_api_token(user, "test", &sha256_hex(b"user-tok")).unwrap();
+    state.db.create_api_token(admin, "test", &sha256_hex(b"admin-tok")).unwrap();
+    state.rebuild().unwrap();
+    *state.latest_release.write().unwrap() = Some(Release {
+        version: "99.0.0".into(),
+        tag: "v99.0.0".into(),
+        url: "https://github.com/slopworks-org/warren/releases/tag/v99.0.0".into(),
+    });
+    *state.latest_main.write().unwrap() = Some(Release {
+        version: "99.0.0-main.5.g1234567".into(),
+        tag: "main-5-g1234567".into(),
+        url: "https://github.com/slopworks-org/warren/releases/tag/main-5-g1234567".into(),
+    });
+    let app = api::router(state.clone());
+
+    // Authz and validation.
+    let (status, _) =
+        api_json(&app, None, Method::PUT, "/server/update/channel", Some(json!({ "channel": "release" }))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) =
+        api_json(&app, Some("user-tok"), Method::PUT, "/server/update/channel", Some(json!({ "channel": "release" })))
+            .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) =
+        api_json(&app, Some("admin-tok"), Method::PUT, "/server/update/channel", Some(json!({ "channel": "nightly" })))
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], json!("bad_request"));
+
+    // Starts on `main` from config; switching to `release` overrides config and switches update metadata.
+    let (_, info) = api_call(&app, Some("admin-tok"), Method::GET, "/server").await;
+    assert_eq!(info["update_channel"], json!("main"));
+    assert_eq!(info["update"]["version"], json!("99.0.0-main.5.g1234567"));
+
+    let (status, reply) =
+        api_json(&app, Some("admin-tok"), Method::PUT, "/server/update/channel", Some(json!({ "channel": "release" })))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["update_channel"], json!("release"));
+    assert_eq!(reply["update"]["version"], json!("99.0.0"));
+
+    // Rebuilding from the database keeps the override even when server.toml says `main`.
+    state.rebuild().unwrap();
+    let (_, info) = api_call(&app, Some("admin-tok"), Method::GET, "/server").await;
+    assert_eq!(info["update_channel"], json!("release"));
+    assert_eq!(info["update"]["version"], json!("99.0.0"));
+
+    // Saving the same channel is a no-op in the audit log; switching back audits the transition.
+    let (status, _) =
+        api_json(&app, Some("admin-tok"), Method::PUT, "/server/update/channel", Some(json!({ "channel": "release" })))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reply) =
+        api_json(&app, Some("admin-tok"), Method::PUT, "/server/update/channel", Some(json!({ "channel": "main" })))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["update_channel"], json!("main"));
+    assert_eq!(reply["update"]["version"], json!("99.0.0-main.5.g1234567"));
+
+    let entries = state.db.audit_page(None, None, 10).unwrap();
+    let channel_audits: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| e.action == "server.update_channel")
+        .map(|e| (e.target.as_str(), e.details.as_str()))
+        .collect();
+    assert_eq!(channel_audits, vec![("server", "release → main"), ("server", "main → release")]);
 }

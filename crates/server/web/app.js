@@ -218,12 +218,12 @@ function shell(active, content) {
   root.replaceChildren(top, h('div', { class: 'layout' }, nav, h('main', {}, banner, updateBanner, content)));
 }
 
-function serverUpdateButton(className = 'small primary') {
+function serverUpdateButton(className = 'small primary', extraDisabled = false) {
   const text = serverUpdateState === 'downloading' ? 'Downloading…'
     : serverUpdateState === 'restarting' ? 'Restarting…'
     : serverUpdateState === 'failed' ? 'The server did not come back; check journalctl -u warren-server'
     : 'Update now';
-  return h('button', { class: className, text, disabled: !!serverUpdateState, onclick: () => updateServer() });
+  return h('button', { class: className, text, disabled: !!serverUpdateState || extraDisabled, onclick: () => updateServer() });
 }
 
 function renderUpdateNotice() {
@@ -849,6 +849,7 @@ async function settingsPage(el) {
   const serverHead = h('div', { class: 'head' });
   const info = h('div', { class: 'panel pad' });
   let checkingUpdate = false;
+  let savingChannel = null;
 
   function renderServerInfo() {
     if (!server) {
@@ -856,15 +857,17 @@ async function settingsPage(el) {
       info.replaceChildren();
       return;
     }
+    const busy = checkingUpdate || !!savingChannel || !!serverUpdateState;
     const checkBtn = h('button', {
       text: checkingUpdate ? 'Checking…' : 'Check for updates',
-      disabled: checkingUpdate || !!serverUpdateState,
+      disabled: busy,
       onclick: async () => {
         checkingUpdate = true;
         renderServerInfo();
         const r = await attempt(() => api('POST', '/server/update/check'));
         checkingUpdate = false;
         if (r) {
+          if (r.update_channel) server.update_channel = r.update_channel;
           server.update = r.update;
           toast(r.update ? 'Warren ' + r.update.version + ' is available' : 'Server is up to date');
           renderUpdateNotice();
@@ -872,7 +875,7 @@ async function settingsPage(el) {
         renderServerInfo();
       },
     });
-    const updateBtn = server.update && server.self_update ? serverUpdateButton('primary') : null;
+    const updateBtn = server.update && server.self_update ? serverUpdateButton('primary', !!savingChannel) : null;
     serverHead.replaceChildren(
       h('h2', { text: 'Server' }),
       h('div', { class: 'actions' }, checkBtn, updateBtn));
@@ -884,9 +887,31 @@ async function settingsPage(el) {
       server.update && !server.self_update
         ? h('div', { class: 'hint', text: 'To upgrade, rerun install.sh or pull a new container image.' })
         : null);
+    const channelSelect = select(
+      [['release', 'release — stable releases'], ['main', 'main — commit builds']],
+      savingChannel || server.update_channel,
+    );
+    channelSelect.className = 'inline';
+    channelSelect.setAttribute('aria-label', 'Update channel');
+    channelSelect.disabled = busy;
+    channelSelect.addEventListener('change', async () => {
+      const next = channelSelect.value;
+      savingChannel = next;
+      renderServerInfo();
+      const r = await attempt(() => api('PUT', '/server/update/channel', { channel: next }));
+      savingChannel = null;
+      if (r) {
+        server.update_channel = r.update_channel;
+        server.update = r.update;
+        toast('Update channel set to ' + r.update_channel);
+        renderUpdateNotice();
+      }
+      renderServerInfo();
+    });
     info.replaceChildren(h('dl', { class: 'kv' },
       h('dt', { text: 'Version' }), versionCell,
-      [['Update channel', server.update_channel], ['Admin URL', server.admin_url],
+      h('dt', { text: 'Update channel' }), h('dd', {}, channelSelect),
+      [['Admin URL', server.admin_url],
         ['WireGuard endpoint', server.wg_endpoint], ['Tunnel network', server.network + ' (server ' + server.server_ip + ')'],
         ['Server public key', server.public_key], ['Tunnel backend', server.backend], ['TLS', server.tls_mode]]
         .map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k.includes('key') ? 'mono' : null, text: v })])));

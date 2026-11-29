@@ -280,10 +280,16 @@ fn store_executable(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 static UPDATING: AtomicBool = AtomicBool::new(false);
 
+/// Whether a server self-update is currently downloading or staged for restart.
+#[must_use]
+pub fn is_updating() -> bool {
+    UPDATING.load(Ordering::SeqCst)
+}
+
 /// The available update on the server's configured channel, if newer than the running build.
 #[must_use]
 pub fn available(state: &AppState) -> Option<Release> {
-    let channel = state.config.update.channel;
+    let channel = state.update_channel();
     state.latest_for(channel).filter(|r| is_update_available(channel, &r.version, warren_proto::VERSION))
 }
 
@@ -292,7 +298,7 @@ pub fn available(state: &AppState) -> Option<Release> {
 /// # Errors
 /// When GitHub cannot be reached or answers with invalid metadata.
 pub async fn check(state: &AppState, fetcher: &Fetcher) -> Result<Option<Release>, UpdateError> {
-    let channel = state.config.update.channel;
+    let channel = state.update_channel();
     match fetcher.latest_for(channel).await {
         Ok(release) => {
             *state.channel_cache(channel).write().unwrap_or_else(PoisonError::into_inner) = Some(release);
@@ -393,7 +399,7 @@ async fn track(state: &AppState, fetcher: &Fetcher, channel: UpdateChannel) {
     loop {
         let wait = match fetcher.latest_for(channel).await {
             Ok(release) => {
-                let newer = channel == state.config.update.channel
+                let newer = channel == state.update_channel()
                     && is_update_available(channel, &release.version, warren_proto::VERSION);
                 if newer {
                     tracing::info!(version = %release.version, url = %release.url, "a new release is available");
