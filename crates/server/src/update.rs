@@ -280,21 +280,41 @@ fn store_executable(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 static UPDATING: AtomicBool = AtomicBool::new(false);
 
-/// Downloads the latest release, stages it and asks the server to restart.
+/// The available update on the server's configured channel, if newer than the running build.
+#[must_use]
+pub fn available(state: &AppState) -> Option<Release> {
+    let channel = state.config.update.channel;
+    state.latest_for(channel).filter(|r| is_update_available(channel, &r.version, warren_proto::VERSION))
+}
+
+/// Refreshes the configured update channel cache and returns an available update, if any.
+///
+/// # Errors
+/// When GitHub cannot be reached or answers with invalid metadata.
+pub async fn check(state: &AppState, fetcher: &Fetcher) -> Result<Option<Release>, UpdateError> {
+    let channel = state.config.update.channel;
+    match fetcher.latest_for(channel).await {
+        Ok(release) => {
+            *state.channel_cache(channel).write().unwrap_or_else(PoisonError::into_inner) = Some(release);
+            Ok(available(state))
+        }
+        Err(UpdateError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Downloads the latest available build on the configured channel and stages it
+/// for `apply-update`, leaving the caller to trigger `state.restart`.
 ///
 /// # Errors
 /// When there is nothing to install, the server cannot update itself, or
 /// the download fails.
-pub async fn install(state: &AppState, fetcher: &Fetcher) -> Result<Release, UpdateError> {
+pub async fn stage(state: &AppState, fetcher: &Fetcher) -> Result<Release, UpdateError> {
     if let Some(why) = self_update_blocker() {
         return Err(UpdateError::Unsupported(why.into()));
     }
     let asset = server_asset().ok_or_else(|| UpdateError::Unsupported("no server build".into()))?;
-    let channel = state.config.update.channel;
-    let release = state
-        .latest_for(channel)
-        .filter(|r| is_update_available(channel, &r.version, warren_proto::VERSION))
-        .ok_or(UpdateError::UpToDate)?;
+    let release = available(state).ok_or(UpdateError::UpToDate)?;
     if UPDATING.swap(true, Ordering::SeqCst) {
         return Err(UpdateError::Busy);
     }
@@ -308,6 +328,16 @@ pub async fn install(state: &AppState, fetcher: &Fetcher) -> Result<Release, Upd
         return Err(e);
     }
     tracing::info!(version = %release.version, "update downloaded; restarting");
+    Ok(release)
+}
+
+/// Downloads the latest release, stages it and asks the server to restart.
+///
+/// # Errors
+/// When there is nothing to install, the server cannot update itself, or
+/// the download fails.
+pub async fn install(state: &AppState, fetcher: &Fetcher) -> Result<Release, UpdateError> {
+    let release = stage(state, fetcher).await?;
     state.restart.notify_one();
     Ok(release)
 }
@@ -370,8 +400,11 @@ async fn track(state: &AppState, fetcher: &Fetcher, channel: UpdateChannel) {
                 }
                 *state.channel_cache(channel).write().unwrap_or_else(PoisonError::into_inner) = Some(release);
                 if newer && state.config.update.auto {
-                    match install(state, fetcher).await {
-                        Ok(r) => state.audit(None, &"", "server.update", "server", &format!("to {}", r.version)),
+                    match stage(state, fetcher).await {
+                        Ok(r) => {
+                            state.audit(None, &"", "server.update", "server", &format!("to {}", r.version));
+                            state.restart.notify_one();
+                        }
                         Err(e) => tracing::warn!(error = %e, "installing the new release"),
                     }
                 }
