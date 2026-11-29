@@ -155,14 +155,17 @@ rerunning the server installer or pulling a new container image, or set
 `[update]` → `auto = true` in `server.toml` for unattended systemd updates.
 Set `channel = "main"` in the same section to follow commit builds, or
 `channel = "release"` for stable releases. These settings apply to the server.
-For a fresh server on main, use the rolling installer:
+To install a server on `main` (or switch an existing server to `main`), use the
+rolling installer:
 
 ```sh
 curl -fsSL https://github.com/slopworks-org/warren/releases/download/channel-main/install.sh \
   | sudo sh -s -- server --channel main --domain warren.example.com --email you@example.com
 ```
 
-Rerunning the installer preserves an existing server configuration.
+Rerunning the installer preserves an existing server configuration; omit
+`--domain` and `--email` to upgrade, and pass `--channel <release|main>` (or
+`WARREN_CHANNEL`) to update the `[update]` channel in `/etc/warren/server.toml`.
 
 ## Devices on one LAN
 

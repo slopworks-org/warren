@@ -121,6 +121,114 @@ put() { # <mode> <from> <to>
 
 has_systemd() { [ -d /run/systemd/system ]; }
 
+rewrite_server_channel() { # <file> <channel|empty-to-remove>
+  LC_ALL=C awk -v ch="$2" '
+    function emit_channel() {
+      if (ch != "") printf "channel = \"%s\"\n", ch
+    }
+    BEGIN {
+      section = "root"
+      has_update = 0
+      handled = 0
+      lines = 0
+      trailing_blank = 0
+      blanks = ""
+    }
+    {
+      sub(/\r$/, "")
+      lines++
+      if ($0 ~ /^[ \t]*\[/) {
+        if (section == "update" && !handled) {
+          emit_channel()
+          handled = 1
+        }
+        if (blanks != "") {
+          printf "%s", blanks
+          blanks = ""
+        }
+        if ($0 ~ /^[ \t]*\[[ \t]*(update|"update"|'\''update'\'')[ \t]*\]([ \t]*(#.*)?)?$/) {
+          section = "update"
+          has_update = 1
+        } else {
+          section = "other"
+        }
+        print
+        trailing_blank = 0
+        next
+      }
+      if (section == "update" && $0 ~ /^[ \t]*$/) {
+        blanks = blanks $0 "\n"
+        next
+      }
+      if (section == "update" && $0 ~ /^[ \t]*(channel|"channel"|'\''channel'\'')[ \t]*=/) {
+        if (blanks != "") {
+          printf "%s", blanks
+          blanks = ""
+        }
+        emit_channel()
+        handled = 1
+        trailing_blank = 0
+        next
+      }
+      if (blanks != "") {
+        printf "%s", blanks
+        blanks = ""
+      }
+      if (section == "root" && $0 ~ /^[ \t]*(update|"update"|'\''update'\'')[ \t]*\.[ \t]*(channel|"channel"|'\''channel'\'')[ \t]*=/) {
+        if (ch != "") printf "update.channel = \"%s\"\n", ch
+        handled = 1
+        trailing_blank = 0
+        next
+      }
+      print
+      trailing_blank = ($0 ~ /^[ \t]*$/)
+    }
+    END {
+      if (section == "update" && !handled) {
+        emit_channel()
+      }
+      if (blanks != "") {
+        printf "%s", blanks
+      }
+      if (!has_update && !handled && ch != "") {
+        if (lines > 0 && !trailing_blank) print ""
+        print "[update]"
+        emit_channel()
+      }
+    }
+  ' "$1"
+}
+
+set_server_channel() { # <config> <channel>
+  cfg=$1 target=$2 tmp=$work/server.toml.new probe=$work/channel-probe.toml
+  printf 'domain = "example.com"\n[tls]\nmode = "self-signed"\n[update]\nchannel = "release"\n' > "$probe"
+  if /usr/local/bin/warren-server --config "$probe" check-config >/dev/null 2>&1; then
+    want=$target
+  elif [ "$target" = release ]; then
+    # Older stable releases (e.g. v0.4.0) do not accept [update] channel and default to release.
+    want=''
+  else
+    echo "warning: this warren-server build does not support update channels; leaving $cfg unchanged" >&2
+    return 0
+  fi
+  rewrite_server_channel "$cfg" "$want" > "$tmp"
+  if ! /usr/local/bin/warren-server --config "$tmp" check-config >/dev/null 2>&1; then
+    if [ -n "$want" ]; then
+      echo "warning: could not update $cfg; set [update] channel = \"$want\" manually" >&2
+    else
+      echo "warning: could not update $cfg; remove [update] channel manually" >&2
+    fi
+    return 0
+  fi
+  if [ "$(sha256 "$cfg")" != "$(sha256 "$tmp")" ]; then
+    cp -p "$cfg" "$cfg.new" && cat "$tmp" > "$cfg.new" && mv -f "$cfg.new" "$cfg" || {
+      rm -f "$cfg.new"
+      die "cannot update $cfg"
+    }
+    say "Updated $cfg (update channel: $target)"
+  fi
+}
+
 install_server() {
   case "$(uname -m)" in
     x86_64 | amd64) arch=amd64 ;;
@@ -153,6 +261,8 @@ install_server() {
       created=''
       echo "warning: $admin" >&2
     fi
+  elif [ -n "$channel_set" ]; then
+    set_server_channel /etc/warren/server.toml "$channel"
   fi
   systemctl daemon-reload
   systemctl enable warren-server >/dev/null 2>&1
