@@ -21,7 +21,7 @@ use axum::Router;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use http::header::{AUTHORIZATION, COOKIE, HeaderValue};
 use http::{Method, StatusCode};
 use serde_json::json;
@@ -298,6 +298,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/server", get(admin::server_info))
         .route("/server/update", post(admin::update_server))
         .route("/server/update/check", post(admin::check_server_update))
+        .route("/server/update/channel", put(admin::set_server_update_channel))
         .route("/devices", get(devices::list).post(devices::create_manual))
         .route("/devices/tokens", post(devices::create_token))
         .route("/devices/{id}/update", post(devices::request_update))

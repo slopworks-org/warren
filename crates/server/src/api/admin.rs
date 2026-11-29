@@ -12,6 +12,7 @@ use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use warren_proto::UpdateChannel;
 use warren_proto::codec::b64url_encode;
 
 /// `GET /api/v1/server`: facts about this server.
@@ -19,7 +20,7 @@ pub async fn server_info(State(state): State<Arc<AppState>>, _auth: PendingAuth)
     let c = &state.config;
     Json(json!({
         "version": warren_proto::VERSION,
-        "update_channel": c.update.channel.as_str(),
+        "update_channel": state.update_channel().as_str(),
         "update": crate::update::available(&state),
         "self_update": crate::update::self_update_blocker().is_none(),
         "domain": c.domain,
@@ -43,7 +44,40 @@ pub async fn check_server_update(State(state): State<Arc<AppState>>, auth: Auth)
         tracing::warn!(error = %e, "checking for a new release");
         ApiError::Conflict(format!("cannot check for updates: {e}"))
     })?;
-    Ok(Json(json!({ "update": update })))
+    Ok(Json(json!({
+        "update_channel": state.update_channel().as_str(),
+        "update": update,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateChannelReq {
+    channel: String,
+}
+
+/// `PUT /api/v1/server/update/channel`: switches the server's update channel.
+pub async fn set_server_update_channel(
+    State(state): State<Arc<AppState>>,
+    ip: Ip,
+    auth: Auth,
+    Json(req): Json<UpdateChannelReq>,
+) -> ApiResult<Json<Value>> {
+    auth.require(Perm::ManageSettings)?;
+    let channel = UpdateChannel::parse(&req.channel)
+        .ok_or_else(|| ApiError::bad("update channel must be \"release\" or \"main\""))?;
+    if crate::update::is_updating() {
+        return Err(ApiError::Conflict(crate::update::UpdateError::Busy.to_string()));
+    }
+    let old = state.update_channel();
+    state.db.set_server_update_channel(channel)?;
+    rebuild(&state)?;
+    if channel != old {
+        state.audit(Some(&auth.user), &ip, "server.update_channel", "server", &format!("{old} → {channel}"));
+    }
+    Ok(Json(json!({
+        "update_channel": channel.as_str(),
+        "update": crate::update::available(&state),
+    })))
 }
 
 /// `POST /api/v1/server/update`: downloads the latest build on the configured channel and restarts into it.

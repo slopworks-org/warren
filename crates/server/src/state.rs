@@ -53,6 +53,8 @@ pub struct Snapshot {
     pub(crate) route_revisions: Mutex<HashMap<Ipv4Addr, String>>,
     /// Admin-editable settings.
     pub settings: Settings,
+    /// Server update channel override chosen via the admin UI/API.
+    pub update_channel: Option<UpdateChannel>,
 }
 
 impl Snapshot {
@@ -259,6 +261,7 @@ impl AppState {
             acl: Acl::compile(&nodes, &acl_rules),
             route_revisions: Mutex::default(),
             settings: self.db.settings()?,
+            update_channel: self.db.server_update_channel()?,
         };
         *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snap);
         self.generation.send_modify(|g| *g += 1);
@@ -419,6 +422,12 @@ impl AppState {
             }
             Err(e) => tracing::warn!(error = %e, "recording agent details"),
         }
+    }
+
+    /// The active update channel for this server (UI/API override or `server.toml` default).
+    #[must_use]
+    pub fn update_channel(&self) -> UpdateChannel {
+        self.snapshot().update_channel.unwrap_or(self.config.update.channel)
     }
 
     pub(crate) fn channel_cache(&self, channel: UpdateChannel) -> &RwLock<Option<crate::update::Release>> {

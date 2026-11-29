@@ -148,13 +148,16 @@ are installed on the phone.
 
 The server checks GitHub for release metadata independently of its own
 version. When a newer build is available on the server's configured channel,
-administrators see an update notice in the web admin and can also check for or
-install updates from **Settings → Server** (**Check for updates** and
-**Update now**) when running the packaged systemd unit. You can also upgrade by
-rerunning the server installer or pulling a new container image, or set
-`[update]` → `auto = true` in `server.toml` for unattended systemd updates.
-Set `channel = "main"` in the same section to follow commit builds, or
-`channel = "release"` for stable releases. These settings apply to the server.
+administrators see an update notice in the web admin and can also switch the
+server's update channel (`release` or `main`), check for updates, or install
+them from **Settings → Server** (**Check for updates** and **Update now**) when
+running the packaged systemd unit. A channel selected in the web admin is stored
+in the server database and overrides `[update]` → `channel` in `server.toml`.
+You can also upgrade by rerunning the server installer or pulling a new
+container image, or set `[update]` → `auto = true` in `server.toml` for
+unattended systemd updates. Set `channel = "main"` in the same section to follow
+commit builds, or `channel = "release"` for stable releases. These settings
+apply to the server.
 To install a server on `main` (or switch an existing server to `main`), use the
 rolling installer:
 

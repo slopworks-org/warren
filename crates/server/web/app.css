@@ -120,7 +120,7 @@ button:hover { border-color: var(--muted); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 button.danger { color: var(--bad); }
 button.small { padding: 4px 9px; font-size: 13px; }
-button:disabled { opacity: .55; cursor: default; }
+button:disabled, select:disabled { opacity: .55; cursor: default; }
 
 label { display: block; font-weight: 600; font-size: 13px; margin: 14px 0 5px; }
 label.check { display: flex; gap: 8px; align-items: center; font-weight: 400; font-size: 15px; }
@@ -137,6 +137,7 @@ input, select, textarea {
 }
 
 input[type=checkbox] { width: auto; }
+select.inline { width: auto; max-width: 100%; padding: 4px 8px; }
 textarea { min-height: 120px; }
 
 .row { display: flex; gap: 12px; }
@@ -237,7 +238,7 @@ dialog h3 { margin: 0 0 6px; font-size: 18px; }
 #toast.show { opacity: 1; }
 
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: 14px; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: 14px; align-items: baseline; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 
