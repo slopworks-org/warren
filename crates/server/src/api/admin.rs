@@ -20,6 +20,8 @@ pub async fn server_info(State(state): State<Arc<AppState>>, _auth: PendingAuth)
     Json(json!({
         "version": warren_proto::VERSION,
         "update_channel": c.update.channel.as_str(),
+        "update": crate::update::available(&state),
+        "self_update": crate::update::self_update_blocker().is_none(),
         "domain": c.domain,
         "admin_host": c.admin_host(),
         "admin_url": c.https_origin(c.admin_host()),
@@ -30,6 +32,40 @@ pub async fn server_info(State(state): State<Arc<AppState>>, _auth: PendingAuth)
         "backend": state.backend.name(),
         "tls_mode": format!("{:?}", c.tls.mode).to_lowercase(),
     }))
+}
+
+/// `POST /api/v1/server/update/check`: refreshes the configured channel and returns any available update.
+pub async fn check_server_update(State(state): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+    use crate::update::{Fetcher, check};
+    auth.require(Perm::ManageSettings)?;
+    let fetcher = Fetcher::new().map_err(ApiError::internal)?;
+    let update = check(&state, &fetcher).await.map_err(|e| {
+        tracing::warn!(error = %e, "checking for a new release");
+        ApiError::Conflict(format!("cannot check for updates: {e}"))
+    })?;
+    Ok(Json(json!({ "update": update })))
+}
+
+/// `POST /api/v1/server/update`: downloads the latest build on the configured channel and restarts into it.
+pub async fn update_server(State(state): State<Arc<AppState>>, ip: Ip, auth: Auth) -> ApiResult<Json<Value>> {
+    use crate::update::{Fetcher, UpdateError, stage};
+    auth.require(Perm::ManageSettings)?;
+    let fetcher = Fetcher::new().map_err(ApiError::internal)?;
+    let release = stage(&state, &fetcher).await.map_err(|e| match e {
+        UpdateError::Unsupported(_) | UpdateError::UpToDate | UpdateError::Busy => ApiError::Conflict(e.to_string()),
+        other => {
+            tracing::warn!(error = %other, "installing the new release");
+            ApiError::Conflict(format!("cannot install the update: {other}"))
+        }
+    })?;
+    state.audit(Some(&auth.user), &ip, "server.update", "server", &format!("to {}", release.version));
+    // Give the HTTP response a moment to flush before the server exits into `apply-update`.
+    let restart = Arc::clone(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        restart.restart.notify_one();
+    });
+    Ok(Json(json!({ "version": release.version })))
 }
 
 /// `GET /api/v1/users`.

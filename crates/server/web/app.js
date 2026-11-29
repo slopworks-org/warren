@@ -6,6 +6,9 @@ const root = document.getElementById('app');
 let me = null;
 let server = null;
 let refreshTimer = null;
+let updateBanner = null;
+let serverUpdateState = null;
+let onServerUpdateChange = null;
 
 // ---------- helpers ----------
 
@@ -210,7 +213,60 @@ function shell(active, content) {
   const banner = me.must_setup_2fa
     ? h('div', { class: 'notice warn', text: 'The administrator requires two-factor authentication. Set it up below to use Warren.' })
     : null;
-  root.replaceChildren(top, h('div', { class: 'layout' }, nav, h('main', {}, banner, content)));
+  updateBanner = h('div');
+  renderUpdateNotice();
+  root.replaceChildren(top, h('div', { class: 'layout' }, nav, h('main', {}, banner, updateBanner, content)));
+}
+
+function serverUpdateButton(className = 'small primary') {
+  const text = serverUpdateState === 'downloading' ? 'Downloading…'
+    : serverUpdateState === 'restarting' ? 'Restarting…'
+    : serverUpdateState === 'failed' ? 'The server did not come back; check journalctl -u warren-server'
+    : 'Update now';
+  return h('button', { class: className, text, disabled: !!serverUpdateState, onclick: () => updateServer() });
+}
+
+function renderUpdateNotice() {
+  if (!updateBanner) return;
+  if (!server || !server.update || !can('settings.manage')) {
+    updateBanner.replaceChildren();
+    return;
+  }
+  const action = server.self_update
+    ? serverUpdateButton('small primary')
+    : h('span', { text: 'To upgrade, rerun install.sh or pull a new container image.' });
+  updateBanner.replaceChildren(h('div', { class: 'notice' },
+    'Warren ' + server.update.version + ' is available; this server runs ' + server.version + '. ',
+    h('a', { href: server.update.url, target: '_blank', rel: 'noopener', text: 'Release notes' }), ' ', action));
+}
+
+function syncServerUpdateUi() {
+  renderUpdateNotice();
+  if (onServerUpdateChange) onServerUpdateChange();
+}
+
+async function updateServer() {
+  if (serverUpdateState) return;
+  serverUpdateState = 'downloading';
+  syncServerUpdateUi();
+  const r = await attempt(() => api('POST', '/server/update'));
+  if (!r) {
+    serverUpdateState = null;
+    syncServerUpdateUi();
+    return;
+  }
+  serverUpdateState = 'restarting';
+  syncServerUpdateUi();
+  for (let i = 0; i < 60; i++) {
+    await new Promise((done) => setTimeout(done, 2000));
+    const s = await api('GET', '/server').catch(() => null);
+    if (s && s.version === r.version) {
+      location.reload();
+      return;
+    }
+  }
+  serverUpdateState = 'failed';
+  syncServerUpdateUi();
 }
 
 async function loadMe() {
@@ -233,6 +289,8 @@ const PAGES = {
 
 async function route() {
   clearInterval(refreshTimer);
+  onServerUpdateChange = null;
+  updateBanner = null;
   const { path, params } = parseHash();
   if (path === '/login') return loginPage();
   if (path === '/setup') return setupPage(params);
@@ -760,8 +818,15 @@ async function usersPage(el) {
 // ---------- settings ----------
 
 async function settingsPage(el) {
-  const s = await attempt(() => api('GET', '/settings'));
-  if (!s) return;
+  const [s, freshServer] = await Promise.all([
+    attempt(() => api('GET', '/settings')),
+    api('GET', '/server').catch(() => null),
+  ]);
+  if (freshServer) {
+    server = freshServer;
+    renderUpdateNotice();
+  }
+  if (!s || !el.isConnected) return;
   const registration = select([['closed', 'Closed — administrators create accounts'], ['invite', 'By invite link']], s.registration);
   const require2fa = h('input', { type: 'checkbox', checked: s.require_2fa });
   const sessionTtl = h('input', { type: 'number', min: 1, max: 2160, value: s.session_ttl_hours });
@@ -781,16 +846,58 @@ async function settingsPage(el) {
   });
 
   const acl = h('div', { class: 'panel' });
-  const info = server ? h('div', { class: 'panel pad' }, h('dl', { class: 'kv' },
-    [['Version', server.version], ['Update channel', server.update_channel], ['Admin URL', server.admin_url],
-      ['WireGuard endpoint', server.wg_endpoint], ['Tunnel network', server.network + ' (server ' + server.server_ip + ')'],
-      ['Server public key', server.public_key], ['Tunnel backend', server.backend], ['TLS', server.tls_mode]]
-      .map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k.includes('key') ? 'mono' : null, text: v })]))) : null;
+  const serverHead = h('div', { class: 'head' });
+  const info = h('div', { class: 'panel pad' });
+  let checkingUpdate = false;
+
+  function renderServerInfo() {
+    if (!server) {
+      serverHead.replaceChildren(h('h2', { text: 'Server' }));
+      info.replaceChildren();
+      return;
+    }
+    const checkBtn = h('button', {
+      text: checkingUpdate ? 'Checking…' : 'Check for updates',
+      disabled: checkingUpdate || !!serverUpdateState,
+      onclick: async () => {
+        checkingUpdate = true;
+        renderServerInfo();
+        const r = await attempt(() => api('POST', '/server/update/check'));
+        checkingUpdate = false;
+        if (r) {
+          server.update = r.update;
+          toast(r.update ? 'Warren ' + r.update.version + ' is available' : 'Server is up to date');
+          renderUpdateNotice();
+        }
+        renderServerInfo();
+      },
+    });
+    const updateBtn = server.update && server.self_update ? serverUpdateButton('primary') : null;
+    serverHead.replaceChildren(
+      h('h2', { text: 'Server' }),
+      h('div', { class: 'actions' }, checkBtn, updateBtn));
+    const versionCell = h('dd', {},
+      h('div', { class: 'chips' },
+        h('span', { text: server.version }),
+        server.update ? h('span', { class: 'badge warn', text: server.update.version + ' available' }) : null,
+        server.update ? h('a', { href: server.update.url, target: '_blank', rel: 'noopener', text: 'Release notes' }) : null),
+      server.update && !server.self_update
+        ? h('div', { class: 'hint', text: 'To upgrade, rerun install.sh or pull a new container image.' })
+        : null);
+    info.replaceChildren(h('dl', { class: 'kv' },
+      h('dt', { text: 'Version' }), versionCell,
+      [['Update channel', server.update_channel], ['Admin URL', server.admin_url],
+        ['WireGuard endpoint', server.wg_endpoint], ['Tunnel network', server.network + ' (server ' + server.server_ip + ')'],
+        ['Server public key', server.public_key], ['Tunnel backend', server.backend], ['TLS', server.tls_mode]]
+        .map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k.includes('key') ? 'mono' : null, text: v })])));
+  }
+  onServerUpdateChange = renderServerInfo;
+  renderServerInfo();
 
   el.append(h('h1', { text: 'Settings' }), h('p', { class: 'lead', text: 'Server-wide policies.' }), form,
     h('div', { class: 'head' }, h('h2', { text: 'Device access rules' }), h('button', { text: 'Add rule', onclick: () => addRule() })),
     h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. These rules allow additional connections; replies are allowed automatically.' }),
-    acl, h('h2', { text: 'Server' }), info);
+    acl, serverHead, server ? info : null);
 
   let devices = [];
   let groups = [];

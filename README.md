@@ -147,9 +147,12 @@ are installed on the phone.
 ### Server
 
 The server checks GitHub for release metadata independently of its own
-version. Upgrade it by rerunning the server installer or pulling a new
-container image. Operators using the packaged systemd unit can also set
-`[update]` → `auto = true` in `server.toml` for unattended server updates.
+version. When a newer build is available on the server's configured channel,
+administrators see an update notice in the web admin and can also check for or
+install updates from **Settings → Server** (**Check for updates** and
+**Update now**) when running the packaged systemd unit. You can also upgrade by
+rerunning the server installer or pulling a new container image, or set
+`[update]` → `auto = true` in `server.toml` for unattended systemd updates.
 Set `channel = "main"` in the same section to follow commit builds, or
 `channel = "release"` for stable releases. These settings apply to the server.
 For a fresh server on main, use the rolling installer:
