@@ -14,11 +14,15 @@ impl Kv {
     }
 
     /// Appends a pair. Keys may only contain `[A-Za-z0-9_]` (other characters
-    /// become `_`), and line breaks in values become spaces, so neither can
+    /// become `_`, as does an empty key), and line breaks in values become spaces, so neither can
     /// smuggle in another pair. Values are trimmed, as `parse` does, so a
     /// sender and a receiver encode the same pairs to the same bytes.
     pub fn push(&mut self, key: &str, value: impl AsRef<str>) {
-        let key: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        let mut key: String =
+            key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        if key.is_empty() {
+            key.push('_');
+        }
         let value = value.as_ref().replace(['\n', '\r'], " ");
         self.0.push((key, value.trim().to_string()));
     }
@@ -102,6 +106,15 @@ impl Kv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_normalized_key_round_trips() {
+        for key in ["", "a", "_", " ", "a-b", "\u{e9}"] {
+            let mut kv = Kv::new();
+            kv.push(key, "  line\r\nvalue  ");
+            assert_eq!(Kv::parse(&kv.encode()).unwrap(), kv);
+        }
+    }
 
     #[test]
     fn roundtrip_and_injection() {

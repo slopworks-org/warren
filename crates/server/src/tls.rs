@@ -61,15 +61,55 @@ fn read(path: &Path) -> Result<Vec<u8>, TlsError> {
     std::fs::read(path).map_err(|source| TlsError::Io { path: path.to_owned(), source })
 }
 
+fn write(path: &Path, data: &[u8], private: bool) -> Result<(), TlsError> {
+    crate::secrets::write_file(path, data, private).map_err(|source| TlsError::Io { path: path.to_owned(), source })
+}
+
+fn legacy_issued(path: &Path) -> i64 {
+    std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+fn bundled_issued(key: &[u8]) -> Option<i64> {
+    std::str::from_utf8(key).ok()?.lines().next_back()?.strip_prefix("# warren-acme-issued ")?.parse().ok()
+}
+
+fn write_bundle(path: &Path, key: &[u8], chain: &[u8], at: i64) -> Result<(), TlsError> {
+    // Keep an ordinary PEM key first so existing consumers can still read it.
+    let tail = format!("\n# warren-acme-issued {at}\n");
+    write(path, &[key, b"\n", chain, tail.as_bytes()].concat(), true)
+}
+
+fn preserve_legacy(pem: &Path, key: &Path, issued: &Path) -> Result<(), TlsError> {
+    let missing =
+        |err: &TlsError| matches!(err, TlsError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+    let old_key = match read(key) {
+        Ok(bytes) if bundled_issued(&bytes).is_none() => bytes,
+        Ok(_) => return Ok(()),
+        Err(e) if missing(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match read(pem) {
+        Ok(chain) if certified_key(&chain, &old_key, pem).is_ok() => {
+            write_bundle(key, &old_key, &chain, legacy_issued(issued))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if missing(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Builds a rustls key from PEM chain and key bytes.
 fn certified_key(chain_pem: &[u8], key_pem: &[u8], origin: &Path) -> Result<CertifiedKey, TlsError> {
-    let chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(chain_pem).filter_map(Result::ok).collect();
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|_| TlsError::Pem(origin.to_owned()))?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| TlsError::Pem(origin.to_owned()))?;
     if chain.is_empty() {
         return Err(TlsError::Pem(origin.to_owned()));
     }
-    Ok(CertifiedKey::new(chain, any_supported_type(&key)?))
+    let certified = CertifiedKey::new(chain, any_supported_type(&key)?);
+    certified.keys_match()?;
+    Ok(certified)
 }
 
 /// Generates a self-signed certificate for `host`.
@@ -126,10 +166,12 @@ impl CertStore {
         if !pem.exists() && !key.exists() {
             return;
         }
-        let loaded = read(&pem).and_then(|c| read(&key).and_then(|k| certified_key(&c, &k, &pem)));
+        let loaded = read(&key).and_then(|k| match bundled_issued(&k) {
+            Some(at) => certified_key(&k, &k, &key).map(|ck| (ck, at)),
+            None => certified_key(&read(&pem)?, &k, &pem).map(|ck| (ck, legacy_issued(&issued))),
+        });
         match loaded {
-            Ok(ck) => {
-                let at = std::fs::read_to_string(&issued).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            Ok((ck, at)) => {
                 self.issued
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -159,7 +201,7 @@ impl CertStore {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|h| issued.get(*h).is_none_or(|(_, at)| now() - at > RENEW_AFTER))
+            .filter(|h| issued.get(*h).is_none_or(|(_, at)| now().saturating_sub(*at) > RENEW_AFTER))
             .cloned()
             .collect();
         hosts.sort();
@@ -173,14 +215,15 @@ impl CertStore {
     pub fn install(&self, host: &str, chain_pem: &str, key_pem: &str) -> Result<(), TlsError> {
         let (pem, key, issued) = self.paths(host);
         let ck = certified_key(chain_pem.as_bytes(), key_pem.as_bytes(), &pem)?;
-        let write = |p: &Path, data: &[u8], private: bool| -> Result<(), TlsError> {
-            crate::secrets::write_file(p, data, private).map_err(|source| TlsError::Io { path: p.to_owned(), source })
-        };
-        write(&key, key_pem.as_bytes(), true)?;
+        let mut active = self.issued.write().unwrap_or_else(PoisonError::into_inner);
+        // Make an existing three-file cache independently recoverable before
+        // replacing its public projections. Only the final key rename commits.
+        preserve_legacy(&pem, &key, &issued)?;
         write(&pem, chain_pem.as_bytes(), false)?;
         let at = now();
         write(&issued, at.to_string().as_bytes(), false)?;
-        self.issued.write().unwrap_or_else(PoisonError::into_inner).insert(host.to_string(), (Arc::new(ck), at));
+        write_bundle(&key, key_pem.as_bytes(), chain_pem.as_bytes(), at)?;
+        active.insert(host.to_string(), (Arc::new(ck), at));
         self.generated.write().unwrap_or_else(PoisonError::into_inner).remove(host);
         Ok(())
     }
@@ -189,9 +232,13 @@ impl CertStore {
         if let Some(c) = self.generated.read().unwrap_or_else(PoisonError::into_inner).get(host) {
             return Some(Arc::clone(c));
         }
-        let ck = Arc::new(self_signed(host).map_err(|e| tracing::warn!(host, error = %e, "self-signed")).ok()?);
-        self.generated.write().unwrap_or_else(PoisonError::into_inner).insert(host.to_string(), Arc::clone(&ck));
-        Some(ck)
+        let mut generated = self.generated.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cert) = generated.get(host) {
+            return Some(Arc::clone(cert));
+        }
+        let cert = Arc::new(self_signed(host).map_err(|e| tracing::warn!(host, error = %e, "self-signed")).ok()?);
+        generated.insert(host.to_owned(), Arc::clone(&cert));
+        Some(cert)
     }
 
     /// The certificate to present for `host`, if it is served.
@@ -245,6 +292,79 @@ pub fn server_config(store: Arc<CertStore>) -> rustls::ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_renewal_restores_a_complete_certificate_after_restart() {
+        let host = "renewal.example";
+        let dir = std::env::temp_dir().join(format!("warren-renewal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let store = CertStore::new(TlsMode::Acme, dir.clone(), host, None, None).unwrap();
+            store.set_known([host.to_owned()].into());
+            store
+        };
+        let legacy = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+        let (pem, key, issued) = open().paths(host);
+        std::fs::write(&key, legacy.signing_key.serialize_pem()).unwrap();
+        std::fs::write(&pem, legacy.cert.pem()).unwrap();
+        std::fs::write(&issued, i64::MIN.to_string()).unwrap();
+        assert_eq!(open().needing_certs(), [host]);
+        std::fs::write(&issued, "42").unwrap();
+        let store = open();
+        assert_eq!(&store.lookup(host).unwrap().cert[0], legacy.cert.der());
+        assert_eq!(store.issued.read().unwrap()[host].1, 42);
+        let prior = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+        // Restart at the last pre-commit boundary of the first legacy renewal.
+        preserve_legacy(&pem, &key, &issued).unwrap();
+        std::fs::write(&pem, prior.cert.pem()).unwrap();
+        std::fs::write(&issued, "1234").unwrap();
+        let interrupted = open();
+        assert_eq!(&interrupted.lookup(host).unwrap().cert[0], legacy.cert.der());
+        assert_eq!(interrupted.issued.read().unwrap()[host].1, 42);
+        store.install(host, &prior.cert.pem(), &prior.signing_key.serialize_pem()).unwrap();
+        let at = store.issued.read().unwrap()[host].1;
+        std::fs::remove_file(&issued).unwrap();
+        std::fs::create_dir(&issued).unwrap();
+        let next = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+        assert!(store.install(host, &next.cert.pem(), &next.signing_key.serialize_pem()).is_err());
+        let restarted = open();
+        assert_eq!(&restarted.lookup(host).unwrap().cert[0], prior.cert.der());
+        assert_eq!(restarted.issued.read().unwrap()[host].1, at);
+        std::fs::remove_dir(&issued).unwrap();
+        restarted.install(host, &next.cert.pem(), &next.signing_key.serialize_pem()).unwrap();
+        assert_eq!(&open().lookup(host).unwrap().cert[0], next.cert.der());
+        assert!(certified_key(&read(&pem).unwrap(), &read(&key).unwrap(), &pem).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn configured_certificate_must_match_its_key() {
+        let host = vec!["warren.test".to_string()];
+        let cert = rcgen::generate_simple_self_signed(host.clone()).unwrap().cert;
+        let other = rcgen::generate_simple_self_signed(host).unwrap().signing_key;
+        assert!(
+            certified_key(cert.pem().as_bytes(), other.serialize_pem().as_bytes(), Path::new("chain.pem")).is_err()
+        );
+    }
+
+    #[test]
+    fn simultaneous_first_connections_share_one_certificate() {
+        let store = CertStore::new(TlsMode::SelfSigned, PathBuf::new(), "warren.test", None, None).unwrap();
+        store.set_known(["warren.test".into()].into());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        store.lookup("warren.test").unwrap()
+                    })
+                })
+                .collect();
+            let certs: Vec<_> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(certs.iter().all(|c| Arc::ptr_eq(c, &certs[0])));
+        });
+    }
 
     #[test]
     fn only_known_hosts_get_certificates() {

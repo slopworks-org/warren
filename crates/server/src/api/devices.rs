@@ -240,10 +240,8 @@ pub async fn update(
         Some(n) => Some(clean_name(n).ok_or_else(|| ApiError::bad("give the device a name"))?),
         None => None,
     };
-    if let Some(ids) = &req.group_ids {
-        state.db.set_device_groups(id, d.user_id, ids)?;
-    }
-    state.db.update_device(id, name.as_deref(), req.enabled)?;
+    let groups = req.group_ids.as_deref().map(|ids| (d.user_id, ids));
+    state.db.edit_device(id, name.as_deref(), req.enabled, groups)?;
     rebuild(&state)?;
     let mut what = Vec::new();
     if let Some(n) = &name {

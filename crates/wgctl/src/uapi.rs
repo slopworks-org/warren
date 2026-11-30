@@ -25,7 +25,7 @@ fn hex(key: &Key) -> String {
 
 fn unhex(s: &str) -> Option<Key> {
     let mut key = [0u8; 32];
-    if s.len() != 64 {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     for (i, b) in key.iter_mut().enumerate() {
@@ -53,7 +53,9 @@ fn exchange(sock: &Path, request: &str) -> io::Result<Vec<String>> {
         Some("0") => Ok(lines),
         Some(n) => Err(n
             .parse::<i32>()
-            .map_or_else(|_| invalid(format!("bad errno {n:?}")), |n| io::Error::from_raw_os_error(n.abs()))),
+            .ok()
+            .and_then(i32::checked_abs)
+            .map_or_else(|| invalid(format!("bad errno {n:?}")), io::Error::from_raw_os_error)),
         None => Err(invalid("reply without errno".into())),
     }
 }
@@ -88,11 +90,16 @@ fn parse_get(lines: &[String]) -> io::Result<DeviceInfo> {
             "persistent_keepalive_interval" => peer.keepalive = v.parse().map_err(|_| bad(k, v))?,
             "allowed_ip" => peer.allowed_ips.push(v.parse().map_err(|_| bad(k, v))?),
             "last_handshake_time_sec" => handshake.0 = v.parse().map_err(|_| bad(k, v))?,
-            "last_handshake_time_nsec" => handshake.1 = v.parse().map_err(|_| bad(k, v))?,
+            "last_handshake_time_nsec" => {
+                handshake.1 = v.parse().ok().filter(|n| *n < 1_000_000_000).ok_or_else(|| bad(k, v))?;
+            }
             _ => continue,
         }
-        peer.last_handshake =
-            (handshake != (0, 0)).then(|| SystemTime::UNIX_EPOCH + Duration::new(handshake.0, handshake.1));
+        peer.last_handshake = if handshake == (0, 0) {
+            None
+        } else {
+            Some(SystemTime::UNIX_EPOCH.checked_add(Duration::new(handshake.0, handshake.1)).ok_or_else(|| bad(k, v))?)
+        };
     }
     Ok(dev)
 }
@@ -146,6 +153,22 @@ pub fn set_device(sock: &Path, set: &DeviceSet) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::PeerSet;
+
+    #[test]
+    fn key_fields_contain_only_hexadecimal_digits() {
+        let mut text = hex(&[0x23; 32]).into_bytes();
+        for byte in 0..=127 {
+            text[0] = byte;
+            assert_eq!(unhex(std::str::from_utf8(&text).unwrap()).is_some(), byte.is_ascii_hexdigit());
+        }
+    }
+
+    #[test]
+    fn handshake_fields_require_normalized_nanoseconds() {
+        let key = format!("public_key={}", hex(&[1; 32]));
+        assert!(parse_get(&[key.clone(), "last_handshake_time_nsec=999999999".into()]).is_ok());
+        assert!(parse_get(&[key, "last_handshake_time_nsec=1000000000".into()]).is_err());
+    }
 
     #[test]
     fn key_hex_roundtrip() {

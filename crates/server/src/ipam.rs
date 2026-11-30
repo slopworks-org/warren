@@ -24,6 +24,17 @@ mod tests {
     }
 
     #[test]
+    fn smallest_free_host_for_every_small_pool_occupancy() {
+        let network = net("255.255.255.248/29");
+        let ip = |offset: u8| Ipv4Addr::new(255, 255, 255, 248 + offset);
+        for mask in 0_u16..256 {
+            let used: HashSet<_> = (0..8).filter(|i| mask & (1 << i) != 0).map(ip).collect();
+            let free = (2..7).find(|i| mask & (1 << i) == 0).map(ip);
+            assert_eq!(allocate(network, &used), free);
+        }
+    }
+
+    #[test]
     fn skips_reserved_and_used() {
         let n = net("10.77.0.0/16");
         let mut used = HashSet::new();
