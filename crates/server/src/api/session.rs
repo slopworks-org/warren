@@ -1,7 +1,8 @@
 //! Sign-in, sign-out, first-run setup and invite registration.
 
 use super::{
-    ApiError, ApiResult, CodeReq, Ip, PendingAuth, SESSION_COOKIE, cookie, rebuild, session_cookie, valid_username,
+    ApiError, ApiResult, CodeReq, Ip, JsonResult, PendingAuth, SESSION_COOKIE, ServerState, cookie, rebuild,
+    session_cookie, valid_username,
 };
 use crate::auth::{hash_async, password_ok, totp_verify, verify_async};
 use crate::db::{Registration, Session, User};
@@ -13,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use http::HeaderMap;
 use http::header::{SET_COOKIE, USER_AGENT};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::sync::{Arc, PoisonError};
+use serde_json::json;
+use std::sync::PoisonError;
 use warren_proto::codec::ct_eq;
 
 /// Hashes a password, mapping failures to [`ApiError::Internal`].
@@ -23,7 +24,7 @@ pub async fn hash_password(password: String) -> ApiResult<String> {
 }
 
 /// `GET /api/v1/auth/status`: what the sign-in page needs to know.
-pub async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+pub async fn status(State(state): ServerState) -> JsonResult {
     let snap = state.snapshot();
     Ok(Json(json!({
         "setup_required": snap.users.is_empty(),
@@ -61,7 +62,7 @@ fn start_session(state: &AppState, user: &User, headers: &HeaderMap, ip: &Ip) ->
 /// `POST /api/v1/auth/login`: password step. Sets the session cookie; if the
 /// account has TOTP, the session stays limited until `/auth/totp`.
 pub async fn login(
-    State(state): State<Arc<AppState>>,
+    State(state): ServerState,
     ip: Ip,
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
@@ -99,12 +100,7 @@ pub async fn login(
 }
 
 /// `POST /api/v1/auth/totp`: second step of sign-in.
-pub async fn totp(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    headers: HeaderMap,
-    Json(req): Json<CodeReq>,
-) -> ApiResult<Json<Value>> {
+pub async fn totp(State(state): ServerState, ip: Ip, headers: HeaderMap, Json(req): Json<CodeReq>) -> JsonResult {
     let raw = cookie(&headers, SESSION_COOKIE).ok_or(ApiError::Unauthorized)?;
     let session = state.db.session(&sha256_hex(raw.as_bytes()))?.ok_or(ApiError::Unauthorized)?;
     let user = state.db.user(session.user_id)?.filter(|u| !u.disabled).ok_or(ApiError::Unauthorized)?;
@@ -140,7 +136,7 @@ fn cleared_cookie() -> Response {
 }
 
 /// `POST /api/v1/auth/logout`: ends this session.
-pub async fn logout(State(state): State<Arc<AppState>>, ip: Ip, PendingAuth(auth): PendingAuth) -> ApiResult<Response> {
+pub async fn logout(State(state): ServerState, ip: Ip, PendingAuth(auth): PendingAuth) -> ApiResult<Response> {
     if let Some(s) = &auth.session {
         state.db.delete_session(auth.user.id, &s.id)?;
     }
@@ -149,11 +145,7 @@ pub async fn logout(State(state): State<Arc<AppState>>, ip: Ip, PendingAuth(auth
 }
 
 /// `POST /api/v1/auth/logout-all`: ends every session of the caller.
-pub async fn logout_all(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    PendingAuth(auth): PendingAuth,
-) -> ApiResult<Response> {
+pub async fn logout_all(State(state): ServerState, ip: Ip, PendingAuth(auth): PendingAuth) -> ApiResult<Response> {
     state.db.delete_sessions_of(auth.user.id)?;
     state.audit(Some(&auth.user), &ip, "auth.logout_all", &format!("user:{}", auth.user.id), "");
     Ok(cleared_cookie())
@@ -178,7 +170,7 @@ fn check_credentials(username: &str, password: &str) -> ApiResult<()> {
 
 /// `POST /api/v1/auth/setup`: creates the first administrator with the
 /// one-time token printed in the server log.
-pub async fn setup(State(state): State<Arc<AppState>>, ip: Ip, Json(req): Json<SetupReq>) -> ApiResult<Json<Value>> {
+pub async fn setup(State(state): ServerState, ip: Ip, Json(req): Json<SetupReq>) -> JsonResult {
     if !state.limits.register_ip.check(&ip.rate_key()) {
         return Err(ApiError::TooManyRequests);
     }
@@ -204,11 +196,7 @@ pub struct RegisterReq {
 }
 
 /// `POST /api/v1/auth/register`: self-registration with an invite link.
-pub async fn register(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    Json(req): Json<RegisterReq>,
-) -> ApiResult<Json<Value>> {
+pub async fn register(State(state): ServerState, ip: Ip, Json(req): Json<RegisterReq>) -> JsonResult {
     if !state.limits.register_ip.check(&ip.rate_key()) {
         return Err(ApiError::TooManyRequests);
     }

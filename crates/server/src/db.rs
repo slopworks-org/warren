@@ -456,33 +456,20 @@ impl Default for Settings {
     }
 }
 
+fn role_permissions(json: &str) -> DbResult<Vec<String>> {
+    serde_json::from_str(json).map_err(|_| DbError::Corrupt("roles.permissions"))
+}
+
 fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
-    Ok(User {
-        id: r.get(0)?,
-        username: r.get(1)?,
-        password_hash: r.get(2)?,
-        role: r.get(3)?,
-        disabled: r.get(4)?,
-        totp_secret: r.get(5)?,
-        totp_enabled: r.get(6)?,
-        created_at: r.get(7)?,
-    })
+    let (id, username, password_hash, role, disabled, totp_secret, totp_enabled, created_at) = r.try_into()?;
+    Ok(User { id, username, role, disabled, totp_enabled, created_at, password_hash, totp_secret })
 }
 
 const USER_COLS: &str = "id, username, password_hash, role_id, disabled, totp_secret, totp_enabled, created_at";
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
-    Ok(Session {
-        id: r.get(0)?,
-        user_id: r.get(1)?,
-        csrf: r.get(2)?,
-        mfa_passed: r.get(3)?,
-        created_at: r.get(4)?,
-        expires_at: r.get(5)?,
-        last_seen_at: r.get(6)?,
-        ip: r.get(7)?,
-        user_agent: r.get(8)?,
-    })
+    let (id, user_id, csrf, mfa_passed, created_at, expires_at, last_seen_at, ip, user_agent) = r.try_into()?;
+    Ok(Session { id, user_id, csrf, mfa_passed, created_at, expires_at, last_seen_at, ip, user_agent })
 }
 
 const SESSION_COLS: &str = "id, user_id, csrf, mfa_passed, created_at, expires_at, last_seen_at, ip, user_agent";
@@ -517,10 +504,16 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
     })
 }
 
+fn read_device(conn: &Connection, id: i64) -> DbResult<Option<Device>> {
+    let mut stmt = conn.prepare(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"))?;
+    stmt.query_and_then([id], device_row)?.next().transpose()
+}
+
 const GROUP_COLS: &str = "id, user_id, name, is_default, created_at";
 
 fn group_row(r: &Row<'_>) -> rusqlite::Result<DeviceGroup> {
-    Ok(DeviceGroup { id: r.get(0)?, user_id: r.get(1)?, name: r.get(2)?, is_default: r.get(3)?, created_at: r.get(4)? })
+    let (id, user_id, name, is_default, created_at) = r.try_into()?;
+    Ok(DeviceGroup { id, user_id, name, is_default, created_at })
 }
 
 fn parse_group_ids(raw: Option<String>) -> DbResult<Option<Vec<i64>>> {
@@ -564,30 +557,62 @@ fn initialize_identities(tx: &Connection) -> DbResult<()> {
     Ok(())
 }
 
+fn insert_user(tx: &Connection, username: &str, password_hash: &str, role: &str, t: i64) -> DbResult<i64> {
+    tx.execute(
+        "INSERT INTO users (username, password_hash, role_id, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![username, password_hash, role, t, next_identity(tx, "user")?],
+    )
+    .map_err(conflict)?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO device_groups (user_id, name, is_default, created_at, id) VALUES (?1, ?2, 1, ?3, ?4)",
+        params![id, DEFAULT_GROUP_NAME, t, next_identity(tx, "group")?],
+    )?;
+    Ok(id)
+}
+
+fn insert_device(
+    tx: &Connection,
+    user: i64,
+    name: &str,
+    public_key: &str,
+    address: Ipv4Addr,
+    kind: DeviceKind,
+    at: i64,
+) -> DbResult<i64> {
+    tx.execute(
+        "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![user, name, public_key, address.to_string(), kind.as_str(), at, next_identity(tx, "device")?],
+    )
+    .map_err(conflict)?;
+    Ok(tx.last_insert_rowid())
+}
+
 fn check_user_groups(tx: &Connection, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
-    for &gid in group_ids {
-        let ok: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id = ?1 AND user_id = ?2)",
-            params![gid, user_id],
-            |r| r.get(0),
-        )?;
-        if !ok {
-            return Err(DbError::Invalid("no such group"));
+    check_owners(tx, user_id, group_ids, "device_groups", "no such group")
+}
+
+fn check_user_devices(tx: &Connection, user_id: i64, device_ids: &[i64]) -> DbResult<()> {
+    check_owners(tx, user_id, device_ids, "devices", "no such device")
+}
+
+fn check_owners(tx: &Connection, user: i64, ids: &[i64], table: &str, missing: &'static str) -> DbResult<()> {
+    let query = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1 AND user_id = ?2)");
+    for &id in ids {
+        let exists: bool = tx.query_row(&query, [id, user], |r| r.get(0))?;
+        if !exists {
+            return Err(DbError::Invalid(missing));
         }
     }
     Ok(())
 }
 
-fn check_user_devices(tx: &Connection, user_id: i64, device_ids: &[i64]) -> DbResult<()> {
-    for &did in device_ids {
-        let ok: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1 AND user_id = ?2)",
-            params![did, user_id],
-            |r| r.get(0),
+fn add_group_members(tx: &Connection, group: i64, devices: &[i64]) -> DbResult<()> {
+    for &device in devices {
+        tx.execute(
+            "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
+            [group, device],
         )?;
-        if !ok {
-            return Err(DbError::Invalid("no such device"));
-        }
     }
     Ok(())
 }
@@ -614,30 +639,55 @@ fn attach_device_groups(tx: &Connection, user_id: i64, device_id: i64, group_ids
     Ok(())
 }
 
-/// Collects rows with a mapper that may fail with [`DbError`].
+/// Runs a query whose row conversion may also report corrupt application data.
 fn collect<T>(
-    stmt: &mut rusqlite::Statement<'_>,
+    conn: &Connection,
+    sql: &str,
     params: impl rusqlite::Params,
-    f: impl Fn(&Row<'_>) -> DbResult<T>,
+    map: impl FnMut(&Row<'_>) -> DbResult<T>,
 ) -> DbResult<Vec<T>> {
-    let mut rows = stmt.query(params)?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        out.push(f(r)?);
-    }
-    Ok(out)
+    conn.prepare(sql)?.query_and_then(params, map)?.collect()
 }
 
-/// Rows read at one SQLite revision, before building the derived indexes.
-pub(crate) struct SnapshotRows {
-    pub(crate) users: Vec<User>,
-    pub(crate) roles: Vec<Role>,
-    pub(crate) devices: Vec<Device>,
-    pub(crate) device_groups: Vec<DeviceGroup>,
-    pub(crate) device_group_members: Vec<(i64, i64)>,
-    pub(crate) acl_rules: Vec<AclRuleRow>,
-    pub(crate) settings: Settings,
-    pub(crate) server_update_channel: Option<UpdateChannel>,
+// Single reads and a complete snapshot use the same queries. Declaring a source here
+// also includes it in the transaction, so the two read paths cannot drift apart.
+macro_rules! snapshot_queries {
+    ($(#[doc = $doc:literal] $name:ident : $ty:ty = $read:ident;)*) => {
+        pub(crate) struct SnapshotRows { $(pub(crate) $name: $ty,)* }
+
+        impl Db {
+            $(#[doc = $doc]
+            ///
+            /// # Errors
+            /// On database failure or corrupt stored data.
+            pub fn $name(&self) -> DbResult<$ty> {
+                Self::$read(&self.c())
+            })*
+
+            pub(crate) fn snapshot_rows(&self) -> DbResult<SnapshotRows> {
+                self.transaction(|tx| Ok(SnapshotRows { $($name: Self::$read(tx)?,)* }))
+            }
+        }
+    };
+}
+
+snapshot_queries! {
+    /// All users ordered by name.
+    users: Vec<User> = read_users;
+    /// All roles.
+    roles: Vec<Role> = read_roles;
+    /// All devices.
+    devices: Vec<Device> = read_devices;
+    /// All device groups.
+    device_groups: Vec<DeviceGroup> = read_device_groups;
+    /// All (group, device) memberships ordered by ID.
+    device_group_members: Vec<(i64, i64)> = read_device_group_members;
+    /// All administrative ACL rules.
+    acl_rules: Vec<AclRuleRow> = read_acl_rules;
+    /// Current settings, including defaults for unset values.
+    settings: Settings = read_settings;
+    /// Server update channel override, when configured.
+    server_update_channel: Option<UpdateChannel> = read_server_update_channel;
 }
 
 impl Db {
@@ -672,29 +722,19 @@ impl Db {
             |row| row.get(0),
         )?;
         tx.execute_batch(SCHEMA)?;
-        let has_generation = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('device_updates') WHERE name = 'generation')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !has_generation {
-            tx.execute("ALTER TABLE device_updates ADD COLUMN generation TEXT", [])?;
-        }
-        let has_channel = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('device_updates') WHERE name = 'channel')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !has_channel {
-            tx.execute("ALTER TABLE device_updates ADD COLUMN channel TEXT NOT NULL DEFAULT 'release'", [])?;
-        }
-        let has_reg_token_groups = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reg_tokens') WHERE name = 'group_ids')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !has_reg_token_groups {
-            tx.execute("ALTER TABLE reg_tokens ADD COLUMN group_ids TEXT", [])?;
+        for (table, column, definition) in [
+            ("device_updates", "generation", "TEXT"),
+            ("device_updates", "channel", "TEXT NOT NULL DEFAULT 'release'"),
+            ("reg_tokens", "group_ids", "TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+            }
         }
         if !had_device_groups {
             let t = now();
@@ -711,25 +751,16 @@ impl Db {
             )?;
         }
         tx.execute_batch("DROP TABLE IF EXISTS resource_grants; DROP TABLE IF EXISTS resources;")?;
-        let mut stmt = tx.prepare("SELECT id, permissions FROM roles")?;
-        let mut rows = stmt.query([])?;
-        let mut role_updates = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let raw: String = row.get(1)?;
-            let mut perms: Vec<String> =
-                serde_json::from_str(&raw).map_err(|_| DbError::Corrupt("roles.permissions"))?;
-            let before = perms.len();
+        let roles = collect(&tx, "SELECT id, permissions FROM roles", [], |r| {
+            Ok((r.get::<_, String>(0)?, role_permissions(&r.get::<_, String>(1)?)?))
+        })?;
+        for (id, mut perms) in roles {
+            let len = perms.len();
             perms.retain(|p| p != "resources.all");
-            if perms.len() != before {
-                let updated = serde_json::to_string(&perms).map_err(|_| DbError::Corrupt("roles.permissions"))?;
-                role_updates.push((id, updated));
+            if perms.len() != len {
+                let permissions = serde_json::to_string(&perms).map_err(|_| DbError::Corrupt("roles.permissions"))?;
+                tx.execute("UPDATE roles SET permissions = ?1 WHERE id = ?2", params![permissions, id])?;
             }
-        }
-        drop(rows);
-        drop(stmt);
-        for (id, perms) in role_updates {
-            tx.execute("UPDATE roles SET permissions = ?1 WHERE id = ?2", params![perms, id])?;
         }
         initialize_identities(&tx)?;
         tx.commit()?;
@@ -742,42 +773,20 @@ impl Db {
         self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn snapshot_rows(&self) -> DbResult<SnapshotRows> {
+    fn transaction<T>(&self, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
         let mut conn = self.c();
         let tx = conn.transaction()?;
-        let rows = SnapshotRows {
-            users: Self::read_users(&tx)?,
-            roles: Self::read_roles(&tx)?,
-            devices: Self::read_devices(&tx)?,
-            device_groups: Self::read_device_groups(&tx)?,
-            device_group_members: Self::read_device_group_members(&tx)?,
-            acl_rules: Self::read_acl_rules(&tx)?,
-            settings: Self::read_settings(&tx)?,
-            server_update_channel: Self::read_server_update_channel(&tx)?,
-        };
+        let result = body(&tx)?;
         tx.commit()?;
-        Ok(rows)
+        Ok(result)
     }
 
     // ---- roles and users ----
 
-    /// All roles.
-    ///
-    /// # Errors
-    /// On database failure.
-    pub fn roles(&self) -> DbResult<Vec<Role>> {
-        Self::read_roles(&self.c())
-    }
-
     fn read_roles(c: &Connection) -> DbResult<Vec<Role>> {
-        let mut s = c.prepare("SELECT id, name, permissions FROM roles ORDER BY id")?;
-        collect(&mut s, [], |r| {
-            let perms: String = r.get(2)?;
-            Ok(Role {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                permissions: serde_json::from_str(&perms).map_err(|_| DbError::Corrupt("roles.permissions"))?,
-            })
+        collect(c, "SELECT id, name, permissions FROM roles ORDER BY id", [], |r| {
+            let json: String = r.get(2)?;
+            Ok(Role { id: r.get(0)?, name: r.get(1)?, permissions: role_permissions(&json)? })
         })
     }
 
@@ -794,22 +803,12 @@ impl Db {
     /// # Errors
     /// [`DbError::Conflict`] if the name is taken.
     pub fn create_user(&self, username: &str, password_hash: &str, role: &str) -> DbResult<User> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        let t = now();
-        tx.execute(
-            "INSERT INTO users (username, password_hash, role_id, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![username, password_hash, role, t, next_identity(&tx, "user")?],
-        )
-        .map_err(conflict)?;
-        let id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO device_groups (user_id, name, is_default, created_at, id) VALUES (?1, ?2, 1, ?3, ?4)",
-            params![id, DEFAULT_GROUP_NAME, t, next_identity(&tx, "group")?],
-        )?;
-        let user = tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?;
-        tx.commit()?;
-        Ok(user)
+        self.transaction(|tx| {
+            let t = now();
+            let id = insert_user(tx, username, password_hash, role, t)?;
+            let user = tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?;
+            Ok(user)
+        })
     }
 
     /// Looks a user up by id.
@@ -831,17 +830,8 @@ impl Db {
             .optional()?)
     }
 
-    /// All users, by name.
-    ///
-    /// # Errors
-    /// On database failure.
-    pub fn users(&self) -> DbResult<Vec<User>> {
-        Self::read_users(&self.c())
-    }
-
     fn read_users(c: &Connection) -> DbResult<Vec<User>> {
-        let mut s = c.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY username"))?;
-        collect(&mut s, [], |r| Ok(user_row(r)?))
+        collect(c, &format!("SELECT {USER_COLS} FROM users ORDER BY username"), [], |r| Ok(user_row(r)?))
     }
 
     /// Changes role and/or blocked state.
@@ -849,20 +839,19 @@ impl Db {
     /// # Errors
     /// On database failure, e.g. an unknown role.
     pub fn update_user(&self, id: i64, role: Option<&str>, disabled: Option<bool>) -> DbResult<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        if let Some(role) = role {
-            tx.execute("UPDATE users SET role_id = ?1 WHERE id = ?2", params![role, id])?;
-        }
-        if let Some(d) = disabled {
-            tx.execute("UPDATE users SET disabled = ?1 WHERE id = ?2", params![d, id])?;
-            if d {
-                tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
-                tx.execute("DELETE FROM api_tokens WHERE user_id = ?1", [id])?;
+        self.transaction(|tx| {
+            if let Some(role) = role {
+                tx.execute("UPDATE users SET role_id = ?1 WHERE id = ?2", params![role, id])?;
             }
-        }
-        tx.commit()?;
-        Ok(())
+            if let Some(d) = disabled {
+                tx.execute("UPDATE users SET disabled = ?1 WHERE id = ?2", params![d, id])?;
+                if d {
+                    tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+                    tx.execute("DELETE FROM api_tokens WHERE user_id = ?1", [id])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Replaces a password hash and signs the user out everywhere.
@@ -870,12 +859,11 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn set_password(&self, id: i64, hash: &str) -> DbResult<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        tx.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![hash, id])?;
-        tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
-        tx.commit()?;
-        Ok(())
+        self.transaction(|tx| {
+            tx.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![hash, id])?;
+            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+            Ok(())
+        })
     }
 
     /// Stores a TOTP secret and whether it is active.
@@ -960,11 +948,14 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn sessions_of(&self, user: i64) -> DbResult<Vec<Session>> {
-        let c = self.c();
-        let mut s = c.prepare(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE user_id = ?1 AND expires_at > ?2 ORDER BY created_at DESC"
-        ))?;
-        collect(&mut s, params![user, now()], |r| Ok(session_row(r)?))
+        collect(
+            &self.c(),
+            &format!(
+                "SELECT {SESSION_COLS} FROM sessions WHERE user_id = ?1 AND expires_at > ?2 ORDER BY created_at DESC"
+            ),
+            params![user, now()],
+            |r| Ok(session_row(r)?),
+        )
     }
 
     /// Deletes one of a user's sessions.
@@ -1017,19 +1008,15 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn api_tokens_of(&self, user: i64) -> DbResult<Vec<ApiToken>> {
-        let c = self.c();
-        let mut s = c.prepare(
+        collect(
+            &self.c(),
             "SELECT id, user_id, name, created_at, last_used_at FROM api_tokens WHERE user_id = ?1 ORDER BY id",
-        )?;
-        collect(&mut s, [user], |r| {
-            Ok(ApiToken {
-                id: r.get(0)?,
-                user_id: r.get(1)?,
-                name: r.get(2)?,
-                created_at: r.get(3)?,
-                last_used_at: r.get(4)?,
-            })
-        })
+            [user],
+            |r| {
+                let (id, user_id, name, created_at, last_used_at) = r.try_into()?;
+                Ok(ApiToken { id, user_id, name, created_at, last_used_at })
+            },
+        )
     }
 
     /// Deletes one of a user's API tokens.
@@ -1042,17 +1029,8 @@ impl Db {
 
     // ---- devices ----
 
-    /// All devices.
-    ///
-    /// # Errors
-    /// On database failure.
-    pub fn devices(&self) -> DbResult<Vec<Device>> {
-        Self::read_devices(&self.c())
-    }
-
     fn read_devices(c: &Connection) -> DbResult<Vec<Device>> {
-        let mut s = c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY id"))?;
-        collect(&mut s, [], device_row)
+        collect(c, &format!("SELECT {DEVICE_COLS} FROM devices ORDER BY id"), [], device_row)
     }
 
     /// A device by id.
@@ -1060,9 +1038,7 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn device(&self, id: i64) -> DbResult<Option<Device>> {
-        let c = self.c();
-        let mut s = c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"))?;
-        Ok(collect(&mut s, [id], device_row)?.pop())
+        read_device(&self.c(), id)
     }
 
     /// Creates a device and adds it to the owner's default group if one exists.
@@ -1094,20 +1070,14 @@ impl Db {
         kind: DeviceKind,
         group_ids: Option<&[i64]>,
     ) -> DbResult<i64> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        if let Some(ids) = group_ids {
-            check_user_groups(&tx, user, ids)?;
-        }
-        tx.execute(
-            "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![user, name, public_key, address.to_string(), kind.as_str(), now(), next_identity(&tx, "device")?],
-        )
-        .map_err(conflict)?;
-        let id = tx.last_insert_rowid();
-        attach_device_groups(&tx, user, id, group_ids)?;
-        tx.commit()?;
-        Ok(id)
+        self.transaction(|tx| {
+            if let Some(ids) = group_ids {
+                check_user_groups(tx, user, ids)?;
+            }
+            let id = insert_device(tx, user, name, public_key, address, kind, now())?;
+            attach_device_groups(tx, user, id, group_ids)?;
+            Ok(id)
+        })
     }
 
     /// Renames and/or enables/disables a device.
@@ -1125,22 +1095,21 @@ impl Db {
         enabled: Option<bool>,
         groups: Option<(i64, &[i64])>,
     ) -> DbResult<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        if let Some((owner, ids)) = groups {
-            check_user_devices(&tx, owner, &[id])?;
-            check_user_groups(&tx, owner, ids)?;
-            tx.execute("DELETE FROM device_group_members WHERE device_id = ?1", [id])?;
-            attach_device_groups(&tx, owner, id, Some(ids))?;
-        }
-        if let Some(n) = name {
-            tx.execute("UPDATE devices SET name = ?1 WHERE id = ?2", params![n, id])?;
-        }
-        if let Some(e) = enabled {
-            tx.execute("UPDATE devices SET enabled = ?1 WHERE id = ?2", params![e, id])?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.transaction(|tx| {
+            if let Some((owner, ids)) = groups {
+                check_user_devices(tx, owner, &[id])?;
+                check_user_groups(tx, owner, ids)?;
+                tx.execute("DELETE FROM device_group_members WHERE device_id = ?1", [id])?;
+                attach_device_groups(tx, owner, id, Some(ids))?;
+            }
+            if let Some(n) = name {
+                tx.execute("UPDATE devices SET name = ?1 WHERE id = ?2", params![n, id])?;
+            }
+            if let Some(e) = enabled {
+                tx.execute("UPDATE devices SET enabled = ?1 WHERE id = ?2", params![e, id])?;
+            }
+            Ok(())
+        })
     }
 
     /// Records what the agent reports about itself.
@@ -1156,35 +1125,34 @@ impl Db {
         remote_updates: Option<(bool, Option<&str>)>,
         update_channel: Option<UpdateChannel>,
     ) -> DbResult<()> {
-        let mut conn = self.c();
-        let tx = conn.transaction()?;
-        if tx.execute(
-            "UPDATE devices SET hostname = ?1, os = ?2, agent_version = ?3, last_seen_at = ?4 WHERE id = ?5",
-            params![hostname, os, version, now(), id],
-        )? == 0
-        {
-            return Ok(());
-        }
-        if let Some((allowed, generation)) = remote_updates {
-            let channel = update_channel.unwrap_or_default();
-            // A queued target belongs to this channel and consent generation.
-            // SQLite IS treats two missing generations as equal for legacy agents.
-            tx.execute(
-                "INSERT INTO device_updates (device_id, allowed, generation, channel) VALUES (?1, ?2, ?3, ?4)
+        self.transaction(|tx| {
+            if tx.execute(
+                "UPDATE devices SET hostname = ?1, os = ?2, agent_version = ?3, last_seen_at = ?4 WHERE id = ?5",
+                params![hostname, os, version, now(), id],
+            )? == 0
+            {
+                return Ok(());
+            }
+            if let Some((allowed, generation)) = remote_updates {
+                let channel = update_channel.unwrap_or_default();
+                // A queued target belongs to this channel and consent generation.
+                // SQLite IS treats two missing generations as equal for legacy agents.
+                tx.execute(
+                    "INSERT INTO device_updates (device_id, allowed, generation, channel) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(device_id) DO UPDATE SET allowed = ?2, generation = ?3, channel = ?4,
                  target = CASE WHEN ?2 AND generation IS ?3 AND channel = ?4 THEN target ELSE NULL END",
-                params![id, allowed, generation, channel.as_str()],
-            )?;
-            if let Some(target) = Self::read_update_target(&tx, id, generation)?
-                && !warren_proto::is_update_available(channel, &target, version)
-            {
-                tx.execute("UPDATE device_updates SET target = NULL WHERE device_id = ?1", [id])?;
+                    params![id, allowed, generation, channel.as_str()],
+                )?;
+                if let Some(target) = Self::read_update_target(tx, id, generation)?
+                    && !warren_proto::is_update_available(channel, &target, version)
+                {
+                    tx.execute("UPDATE device_updates SET target = NULL WHERE device_id = ?1", [id])?;
+                }
+            } else {
+                tx.execute("DELETE FROM device_updates WHERE device_id = ?1", [id])?;
             }
-        } else {
-            tx.execute("DELETE FROM device_updates WHERE device_id = ?1", [id])?;
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn read_update_target(conn: &Connection, id: i64, generation: Option<&str>) -> DbResult<Option<String>> {
@@ -1265,17 +1233,8 @@ impl Db {
         check_user_groups(&self.c(), user_id, group_ids)
     }
 
-    /// All device groups.
-    ///
-    /// # Errors
-    /// On database failure.
-    pub fn device_groups(&self) -> DbResult<Vec<DeviceGroup>> {
-        Self::read_device_groups(&self.c())
-    }
-
     fn read_device_groups(c: &Connection) -> DbResult<Vec<DeviceGroup>> {
-        let mut s = c.prepare(&format!("SELECT {GROUP_COLS} FROM device_groups ORDER BY id"))?;
-        collect(&mut s, [], |r| Ok(group_row(r)?))
+        collect(c, &format!("SELECT {GROUP_COLS} FROM device_groups ORDER BY id"), [], |r| Ok(group_row(r)?))
     }
 
     /// A device group by id.
@@ -1289,17 +1248,10 @@ impl Db {
             .optional()?)
     }
 
-    /// All `(group_id, device_id)` memberships.
-    ///
-    /// # Errors
-    /// On database failure.
-    pub fn device_group_members(&self) -> DbResult<Vec<(i64, i64)>> {
-        Self::read_device_group_members(&self.c())
-    }
-
     fn read_device_group_members(c: &Connection) -> DbResult<Vec<(i64, i64)>> {
-        let mut s = c.prepare("SELECT group_id, device_id FROM device_group_members ORDER BY group_id, device_id")?;
-        collect(&mut s, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        collect(c, "SELECT group_id, device_id FROM device_group_members ORDER BY group_id, device_id", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
     }
 
     /// Creates a device group for `user_id` with optional initial members.
@@ -1314,27 +1266,22 @@ impl Db {
         is_default: bool,
         device_ids: &[i64],
     ) -> DbResult<DeviceGroup> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        check_user_devices(&tx, user_id, device_ids)?;
-        if is_default {
-            tx.execute("UPDATE device_groups SET is_default = 0 WHERE user_id = ?1 AND is_default = 1", [user_id])?;
-        }
-        tx.execute(
-            "INSERT INTO device_groups (user_id, name, is_default, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![user_id, name, is_default, now(), next_identity(&tx, "group")?],
-        )
-        .map_err(conflict)?;
-        let id = tx.last_insert_rowid();
-        for &did in device_ids {
+        self.transaction(|tx| {
+            check_user_devices(tx, user_id, device_ids)?;
+            if is_default {
+                tx.execute("UPDATE device_groups SET is_default = 0 WHERE user_id = ?1 AND is_default = 1", [user_id])?;
+            }
             tx.execute(
-                "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
-                params![id, did],
-            )?;
-        }
-        let group = tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?;
-        tx.commit()?;
-        Ok(group)
+                "INSERT INTO device_groups (user_id, name, is_default, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![user_id, name, is_default, now(), next_identity(tx, "group")?],
+            )
+            .map_err(conflict)?;
+            let id = tx.last_insert_rowid();
+            add_group_members(tx, id, device_ids)?;
+            let group =
+                tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?;
+            Ok(group)
+        })
     }
 
     /// Updates a device group's name, default flag, and/or member list.
@@ -1374,12 +1321,7 @@ impl Db {
         }
         if let Some(ids) = device_ids {
             tx.execute("DELETE FROM device_group_members WHERE group_id = ?1", [id])?;
-            for &did in ids {
-                tx.execute(
-                    "INSERT OR IGNORE INTO device_group_members (group_id, device_id) VALUES (?1, ?2)",
-                    params![id, did],
-                )?;
-            }
+            add_group_members(&tx, id, ids)?;
         }
         let group = tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?;
         tx.commit()?;
@@ -1432,17 +1374,7 @@ impl Db {
             .query_row(
                 "SELECT id, user_id, secret, name, group_ids, expires_at, used_at FROM reg_tokens WHERE id = ?1",
                 [id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                    ))
-                },
+                |r| r.try_into(),
             )
             .optional()?;
         row.map(|(id, user_id, secret, name, group_ids, expires_at, used_at)| {
@@ -1483,22 +1415,15 @@ impl Db {
                  AND (NOT ?3 OR EXISTS (SELECT 1 FROM users WHERE id = user_id AND NOT disabled))
                  RETURNING user_id, group_ids",
                 params![time, token_id, receipt.is_some()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((user, group_ids)) = token else { return Ok(None) };
         let group_ids = parse_group_ids(group_ids)?;
-        tx.execute(
-            "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6)",
-            params![user, name, public_key, address.to_string(), time, next_identity(&tx, "device")?],
-        )
-        .map_err(conflict)?;
-        let id = tx.last_insert_rowid();
+        let id = insert_device(&tx, user, name, public_key, address, DeviceKind::Agent, time)?;
         attach_device_groups(&tx, user, id, group_ids.as_deref())?;
         if let Some(receipt) = receipt {
-            let mut stmt = tx.prepare(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"))?;
-            let device =
-                stmt.query_and_then([id], device_row)?.next().ok_or(rusqlite::Error::QueryReturnedNoRows)??;
+            let device = read_device(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.execute(
                 "INSERT INTO reg_receipts (token_id, device_id, request_hash, reply) VALUES (?1, ?2, ?3, ?4)",
                 params![token_id, id, receipt.request_hash, (receipt.sign)(&device)],
@@ -1521,7 +1446,7 @@ impl Db {
              JOIN users u ON u.id = d.user_id
              WHERE t.id = ?1 AND t.expires_at > ?2 AND d.enabled AND NOT u.disabled",
                 params![token_id, now()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         Ok(stored.and_then(|(id, stored_hash, reply)| {
@@ -1548,17 +1473,8 @@ impl Db {
 
     // ---- ACL rules ----
 
-    /// All ACL rules.
-    ///
-    /// # Errors
-    /// On database failure or a corrupt rule.
-    pub fn acl_rules(&self) -> DbResult<Vec<AclRuleRow>> {
-        Self::read_acl_rules(&self.c())
-    }
-
     fn read_acl_rules(c: &Connection) -> DbResult<Vec<AclRuleRow>> {
-        let mut s = c.prepare("SELECT id, src, dst, ports, description, created_at FROM acl_rules ORDER BY id")?;
-        collect(&mut s, [], |r| {
+        collect(c, "SELECT id, src, dst, ports, description, created_at FROM acl_rules ORDER BY id", [], |r| {
             let src: String = r.get(1)?;
             let dst: String = r.get(2)?;
             Ok(AclRuleRow {
@@ -1613,23 +1529,16 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn audit_page(&self, actor: Option<i64>, before: Option<i64>, limit: u32) -> DbResult<Vec<AuditEntry>> {
-        let c = self.c();
-        let mut s = c.prepare(
+        collect(
+            &self.c(),
             "SELECT id, ts, actor_id, actor, ip, action, target, details FROM audit \
              WHERE (?1 IS NULL OR actor_id = ?1) AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3",
-        )?;
-        collect(&mut s, params![actor, before, limit], |r| {
-            Ok(AuditEntry {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                actor_id: r.get(2)?,
-                actor: r.get(3)?,
-                ip: r.get(4)?,
-                action: r.get(5)?,
-                target: r.get(6)?,
-                details: r.get(7)?,
-            })
-        })
+            params![actor, before, limit],
+            |r| {
+                let (id, ts, actor_id, actor, ip, action, target, details) = r.try_into()?;
+                Ok(AuditEntry { id, ts, actor_id, actor, ip, action, target, details })
+            },
+        )
     }
 
     // ---- invites ----
@@ -1651,20 +1560,15 @@ impl Db {
     /// # Errors
     /// On database failure.
     pub fn invites(&self) -> DbResult<Vec<Invite>> {
-        let c = self.c();
-        let mut s = c.prepare(
+        collect(
+            &self.c(),
             "SELECT id, role_id, created_by, created_at, expires_at, used_by FROM invites ORDER BY created_at DESC",
-        )?;
-        collect(&mut s, [], |r| {
-            Ok(Invite {
-                id: r.get(0)?,
-                role: r.get(1)?,
-                created_by: r.get(2)?,
-                created_at: r.get(3)?,
-                expires_at: r.get(4)?,
-                used_by: r.get(5)?,
-            })
-        })
+            [],
+            |r| {
+                let (id, role, created_by, created_at, expires_at, used_by) = r.try_into()?;
+                Ok(Invite { id, role, created_by, created_at, expires_at, used_by })
+            },
+        )
     }
 
     /// Deletes an invite.
@@ -1692,16 +1596,7 @@ impl Db {
             .optional()?;
         let Some(role) = role else { return Ok(None) };
         let t = now();
-        tx.execute(
-            "INSERT INTO users (username, password_hash, role_id, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![username, password_hash, role, t, next_identity(&tx, "user")?],
-        )
-        .map_err(conflict)?;
-        let id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO device_groups (user_id, name, is_default, created_at, id) VALUES (?1, ?2, 1, ?3, ?4)",
-            params![id, DEFAULT_GROUP_NAME, t, next_identity(&tx, "group")?],
-        )?;
+        let id = insert_user(&tx, username, password_hash, &role, t)?;
         tx.execute("UPDATE invites SET used_by = ?1, used_at = ?2 WHERE id = ?3", params![id, t, hash])?;
         let user = tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?;
         tx.commit()?;
@@ -1709,14 +1604,6 @@ impl Db {
     }
 
     // ---- settings ----
-
-    /// Current settings (defaults for anything unset).
-    ///
-    /// # Errors
-    /// On database failure.
-    pub fn settings(&self) -> DbResult<Settings> {
-        Self::read_settings(&self.c())
-    }
 
     fn read_settings(c: &Connection) -> DbResult<Settings> {
         let v: Option<String> =
@@ -1738,14 +1625,6 @@ impl Db {
             [json],
         )?;
         Ok(())
-    }
-
-    /// Server update channel override stored in the database, if configured via the API/UI.
-    ///
-    /// # Errors
-    /// On database failure or a corrupt stored value.
-    pub fn server_update_channel(&self) -> DbResult<Option<UpdateChannel>> {
-        Self::read_server_update_channel(&self.c())
     }
 
     fn read_server_update_channel(c: &Connection) -> DbResult<Option<UpdateChannel>> {

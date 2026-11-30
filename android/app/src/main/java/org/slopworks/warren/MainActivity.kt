@@ -42,7 +42,6 @@ import org.slopworks.warren.ui.WarrenPath
 import org.slopworks.warren.ui.WarrenPeer
 import org.slopworks.warren.ui.WarrenRoutes
 import org.slopworks.warren.ui.WarrenUiState
-import org.slopworks.warren.ui.WarrenVpnStatus
 import org.slopworks.warren.vpn.Phase
 import org.slopworks.warren.vpn.VpnStatus
 import org.slopworks.warren.vpn.WarrenTile
@@ -172,7 +171,7 @@ internal data class Screen(
             })
         }
         return WarrenUiState.Home(
-            status = WarrenVpnStatus.valueOf(vpn.phase.name),
+            status = vpn.phase,
             routes = when {
                 paths != null -> WarrenRoutes.Ready(paths)
                 vpn.routesLoading || vpn.phase == Phase.CONNECTING || vpn.phase == Phase.RECOVERING -> WarrenRoutes.Loading

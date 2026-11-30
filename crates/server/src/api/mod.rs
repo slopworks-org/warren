@@ -113,6 +113,9 @@ impl IntoResponse for ApiError {
 /// Result type of API handlers.
 pub type ApiResult<T> = Result<T, ApiError>;
 
+type JsonResult = ApiResult<axum::Json<serde_json::Value>>;
+type ServerState = axum::extract::State<Arc<AppState>>;
+
 /// The client address. Every request through our listeners carries one.
 pub struct Ip(pub IpAddr);
 
@@ -169,6 +172,10 @@ pub struct Auth {
 }
 
 impl Auth {
+    fn sees_devices_of(&self, user: i64) -> bool {
+        user == self.user.id || self.can(Perm::AllDevices)
+    }
+
     /// Whether the caller holds `p`.
     #[must_use]
     pub fn can(&self, p: Perm) -> bool {
@@ -181,6 +188,33 @@ impl Auth {
     /// When the permission is missing.
     pub fn require(&self, p: Perm) -> ApiResult<()> {
         if self.can(p) { Ok(()) } else { Err(ApiError::Forbidden) }
+    }
+}
+
+fn required_name(name: &str, kind: &str) -> ApiResult<String> {
+    crate::agent_api::clean_name(name).ok_or_else(|| ApiError::bad(format!("give the {kind} a name")))
+}
+
+/// The authenticated actor and origin of an audited admin mutation.
+struct Caller {
+    auth: Auth,
+    ip: Ip,
+    state: Arc<AppState>,
+}
+
+impl Caller {
+    fn audit(&self, action: &str, target: &str, details: &str) {
+        self.state.audit(Some(&self.auth.user), &self.ip, action, target, details);
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> ApiResult<Self> {
+        let ip = Ip::from_request_parts(parts, state).await?;
+        let auth = Auth::from_request_parts(parts, state).await?;
+        Ok(Self { auth, ip, state: Arc::clone(state) })
     }
 }
 

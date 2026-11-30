@@ -1,6 +1,5 @@
 package org.slopworks.warren.ui
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
@@ -82,11 +81,7 @@ private val WarrenTypography = Typography(
 internal fun WarrenTheme(content: @Composable () -> Unit) {
     val isDark = isSystemInDarkTheme()
     val context = LocalContext.current
-    val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else {
-        if (isDark) DarkColors else LightColors
-    }
+    val colors = if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
     MaterialExpressiveTheme(
         colorScheme = colors,
         motionScheme = MotionScheme.expressive(),

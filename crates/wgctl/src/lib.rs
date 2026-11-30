@@ -25,11 +25,6 @@ use macos as sys;
 #[cfg(any(target_os = "macos", test))]
 mod uapi;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-mod unsupported;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-use unsupported as sys;
-
 /// A 32-byte Curve25519 key, as WireGuard uses for both halves of a key pair.
 pub type Key = [u8; 32];
 
@@ -184,101 +179,116 @@ impl std::error::Error for Error {
 /// Result of an interface operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn if_index(real: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(real).ok()?;
+    // SAFETY: `c` is a valid NUL-terminated string.
+    let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    (i != 0).then_some(i)
+}
+
 /// Returns the interface index of `name`, or `None` if it does not exist.
 #[must_use]
 pub fn link_index(name: &str) -> Option<u32> {
     sys::link_index(name)
 }
 
-/// Creates a WireGuard interface called `name`. On macOS this starts
-/// wireguard-go, and `name` maps to the `utunN` it creates.
-///
-/// # Errors
-/// When the interface exists, the kernel lacks WireGuard (wireguard-go is not
-/// installed on macOS), or the caller lacks `CAP_NET_ADMIN` (root on macOS).
-pub fn create_wireguard_link(name: &str) -> Result<()> {
-    sys::create_wireguard_link(name).map_err(|e| Error::new("creating WireGuard interface", name, e))
+// Keep each platform signature, its contextual error and its fallback together.
+macro_rules! interface_operations {
+    ($($(#[$doc:meta])* fn $op:ident($name:ident: &str $(, $arg:ident: $ty:ty)*) -> $result:ty => $context:literal;)*) => {
+        $($(#[$doc])*
+        pub fn $op($name: &str, $($arg: $ty),*) -> Result<$result> {
+            sys::$op($name, $($arg),*).map_err(|e| Error::new($context, $name, e))
+        })*
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        mod sys {
+            use super::*;
+
+            pub fn link_index(_: &str) -> Option<u32> { None }
+
+            $(pub fn $op(_: &str, $(_: $ty),*) -> io::Result<$result> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "WireGuard control needs Linux"))
+            })*
+        }
+    };
 }
 
-/// Deletes the interface `name`.
-///
-/// # Errors
-/// When it does not exist or the caller lacks `CAP_NET_ADMIN`.
-pub fn delete_link(name: &str) -> Result<()> {
-    sys::delete_link(name).map_err(|e| Error::new("deleting interface", name, e))
-}
+interface_operations! {
+    /// Creates a WireGuard interface called `name`. On macOS this starts
+    /// wireguard-go, and `name` maps to the `utunN` it creates.
+    ///
+    /// # Errors
+    /// When the interface exists, the kernel lacks WireGuard (wireguard-go is not
+    /// installed on macOS), or the caller lacks `CAP_NET_ADMIN` (root on macOS).
+    fn create_wireguard_link(name: &str) -> () => "creating WireGuard interface";
 
-/// Sets the MTU of `name` and brings it up.
-///
-/// # Errors
-/// When the interface does not exist or the kernel refuses the change.
-pub fn set_link_up(name: &str, mtu: u32) -> Result<()> {
-    sys::set_link_up(name, mtu).map_err(|e| Error::new("bringing up interface", name, e))
-}
+    /// Deletes the interface `name`.
+    ///
+    /// # Errors
+    /// When it does not exist or the caller lacks `CAP_NET_ADMIN`.
+    fn delete_link(name: &str) -> () => "deleting interface";
 
-/// Lists the addresses on `name`, except IPv6 link-local ones.
-///
-/// # Errors
-/// When the interface does not exist or netlink fails.
-pub fn list_addresses(name: &str) -> Result<Vec<AllowedIp>> {
-    sys::list_addresses(name).map_err(|e| Error::new("listing addresses of", name, e))
-}
+    /// Sets the MTU of `name` and brings it up.
+    ///
+    /// # Errors
+    /// When the interface does not exist or the kernel refuses the change.
+    fn set_link_up(name: &str, mtu: u32) -> () => "bringing up interface";
 
-/// Adds (or replaces) an address on `name`.
-///
-/// # Errors
-/// When the interface does not exist or the kernel refuses the address.
-pub fn add_address(name: &str, addr: AllowedIp) -> Result<()> {
-    sys::add_address(name, addr).map_err(|e| Error::new("adding address to", name, e))
-}
+    /// Lists the addresses on `name`, except IPv6 link-local ones.
+    ///
+    /// # Errors
+    /// When the interface does not exist or netlink fails.
+    fn list_addresses(name: &str) -> Vec<AllowedIp> => "listing addresses of";
 
-/// Removes an address from `name`.
-///
-/// # Errors
-/// When the interface or the address does not exist.
-pub fn del_address(name: &str, addr: AllowedIp) -> Result<()> {
-    sys::del_address(name, addr).map_err(|e| Error::new("removing address from", name, e))
-}
+    /// Adds (or replaces) an address on `name`.
+    ///
+    /// # Errors
+    /// When the interface does not exist or the kernel refuses the address.
+    fn add_address(name: &str, addr: AllowedIp) -> () => "adding address to";
 
-/// Reads the WireGuard state of `name`, including per-peer statistics.
-///
-/// # Errors
-/// When `name` is not a WireGuard interface or the caller lacks `CAP_NET_ADMIN`.
-pub fn get_device(name: &str) -> Result<DeviceInfo> {
-    sys::get_device(name).map_err(|e| Error::new("reading WireGuard device", name, e))
-}
+    /// Removes an address from `name`.
+    ///
+    /// # Errors
+    /// When the interface or the address does not exist.
+    fn del_address(name: &str, addr: AllowedIp) -> () => "removing address from";
 
-/// Applies a WireGuard configuration change to `name`.
-///
-/// # Errors
-/// When `name` is not a WireGuard interface or the kernel rejects the change.
-pub fn set_device(name: &str, set: &DeviceSet) -> Result<()> {
-    sys::set_device(name, set).map_err(|e| Error::new("configuring WireGuard device", name, e))
-}
+    /// Reads the WireGuard state of `name`, including per-peer statistics.
+    ///
+    /// # Errors
+    /// When `name` is not a WireGuard interface or the caller lacks `CAP_NET_ADMIN`.
+    fn get_device(name: &str) -> DeviceInfo => "reading WireGuard device";
 
-/// Installs or removes a host route through `name`, using `source` locally.
-/// Removing a route that is already absent succeeds.
-///
-/// # Errors
-/// When the interface is absent or the operating system rejects the route.
-pub fn host_route(name: &str, destination: IpAddr, source: IpAddr, present: bool) -> Result<()> {
-    sys::host_route(name, destination, source, present).map_err(|e| Error::new("updating host route on", name, e))
-}
+    /// Applies a WireGuard configuration change to `name`.
+    ///
+    /// # Errors
+    /// When `name` is not a WireGuard interface or the kernel rejects the change.
+    fn set_device(name: &str, set: &DeviceSet) -> () => "configuring WireGuard device";
 
-/// Whether the operating system currently routes `destination` through `name`.
-///
-/// # Errors
-/// When route lookup fails or the interface does not exist.
-pub fn routes_to(name: &str, destination: IpAddr) -> Result<bool> {
-    sys::routes_to(name, destination).map_err(|e| Error::new("reading route through", name, e))
-}
+    /// Installs or removes a host route through `name`, using `source` locally.
+    /// Removing a route that is already absent succeeds.
+    ///
+    /// # Errors
+    /// When the interface is absent or the operating system rejects the route.
+    fn host_route(name: &str, destination: IpAddr, source: IpAddr, present: bool) -> () => "updating host route on";
 
-/// Permits asymmetric return paths on an interface without disabling source checks.
-///
-/// # Errors
-/// When the operating system cannot configure loose reverse path validation.
-pub fn allow_asymmetric(name: &str) -> Result<()> {
-    sys::allow_asymmetric(name).map_err(|e| Error::new("allowing asymmetric routing on", name, e))
+    /// Whether the operating system currently routes `destination` through `name`.
+    ///
+    /// # Errors
+    /// When route lookup fails or the interface does not exist.
+    fn routes_to(name: &str, destination: IpAddr) -> bool => "reading route through";
+
+    /// Permits asymmetric return paths on an interface without disabling source checks.
+    ///
+    /// # Errors
+    /// When the operating system cannot configure loose reverse path validation.
+    fn allow_asymmetric(name: &str) -> () => "allowing asymmetric routing on";
+
+    /// Enables or disables IPv4 forwarding of packets arriving on `name`.
+    ///
+    /// # Errors
+    /// When the sysctl cannot be written.
+    fn set_forwarding(name: &str, on: bool) -> () => "setting forwarding on";
 }
 
 /// Whether the kernel can create WireGuard interfaces (built in or as a
@@ -307,14 +317,6 @@ pub fn wireguard_supported() -> Result<bool> {
         }
         Err(e) => Err(e),
     }
-}
-
-/// Enables or disables IPv4 forwarding of packets arriving on `name`.
-///
-/// # Errors
-/// When the sysctl cannot be written.
-pub fn set_forwarding(name: &str, on: bool) -> Result<()> {
-    sys::set_forwarding(name, on).map_err(|e| Error::new("setting forwarding on", name, e))
 }
 
 /// Makes sure `name` carries exactly `addr` (one address), then brings it up.

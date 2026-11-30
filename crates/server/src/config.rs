@@ -195,10 +195,8 @@ pub struct Config {
     /// Base domain for the server.
     pub domain: String,
     /// Host of the admin UI and API; defaults to `domain`.
-    #[serde(default)]
     pub admin_host: Option<String>,
     /// Contact e-mail for the ACME account.
-    #[serde(default)]
     pub acme_email: Option<String>,
     /// Database, keys and certificates.
     #[serde(default = "default_data_dir")]
@@ -210,7 +208,6 @@ pub struct Config {
     #[serde(default = "default_https")]
     pub listen_https: SocketAddr,
     /// HTTPS port as seen from the internet, for redirects; defaults to the listener's.
-    #[serde(default)]
     pub public_https_port: Option<u16>,
     /// TLS settings.
     #[serde(default)]

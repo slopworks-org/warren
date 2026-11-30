@@ -19,7 +19,7 @@ import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import java.io.IOException
 
-internal enum class Phase { OFF, CONNECTING, CONNECTED, RECOVERING, DISCONNECTING }
+internal typealias Phase = org.slopworks.warren.ui.WarrenVpnStatus
 internal data class VpnStatus(
     val phase: Phase,
     val peers: List<PeerPath>? = null,

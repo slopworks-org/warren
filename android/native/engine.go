@@ -51,13 +51,11 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 		return dev
 	}
 	e.hub, e.lan = makeDevice(e.hubPort), makeDevice(e.lanPort)
-	if err := e.hub.Up(); err != nil {
-		e.close()
-		return nil, err
-	}
-	if err := e.lan.Up(); err != nil {
-		e.close()
-		return nil, err
+	for _, dev := range []*device.Device{e.hub, e.lan} {
+		if err := dev.Up(); err != nil {
+			e.close()
+			return nil, err
+		}
 	}
 	e.work.Add(1)
 	go e.dispatch()

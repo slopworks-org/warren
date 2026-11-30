@@ -1,7 +1,7 @@
 //! The caller's own account: password, 2FA, sessions, API tokens.
 
 use super::session::hash_password;
-use super::{ApiError, ApiResult, Auth, CodeReq, Ip, PendingAuth, rebuild};
+use super::{ApiError, ApiResult, Auth, Caller, CodeReq, Ip, JsonResult, PendingAuth, ServerState, rebuild};
 use crate::auth::{new_totp_secret, password_ok, totp_uri, totp_verify, verify_async};
 use crate::state::AppState;
 use crate::util::{now, sha256_hex, token};
@@ -9,7 +9,6 @@ use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 
 /// Renders `data` as an SVG QR code.
 pub fn qr_svg(data: &str) -> ApiResult<String> {
@@ -18,7 +17,7 @@ pub fn qr_svg(data: &str) -> ApiResult<String> {
 }
 
 /// `GET /api/v1/me`: the caller, their permissions and their CSRF token.
-pub async fn me(State(state): State<Arc<AppState>>, PendingAuth(auth): PendingAuth) -> Json<Value> {
+pub async fn me(State(state): ServerState, PendingAuth(auth): PendingAuth) -> Json<Value> {
     let snap = state.snapshot();
     Json(json!({
         "user": auth.user,
@@ -48,25 +47,20 @@ async fn check_own_password(state: &AppState, auth: &Auth, password: String) -> 
 }
 
 /// `POST /api/v1/me/password`: ends every session, this one included.
-pub async fn change_password(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    auth: Auth,
-    Json(req): Json<PasswordReq>,
-) -> ApiResult<Json<Value>> {
+pub async fn change_password(caller: Caller, Json(req): Json<PasswordReq>) -> JsonResult {
     if !password_ok(&req.new) {
         return Err(ApiError::bad(format!("passwords need at least {} characters", crate::auth::MIN_PASSWORD)));
     }
-    check_own_password(&state, &auth, req.current).await?;
+    check_own_password(&caller.state, &caller.auth, req.current).await?;
     let hash = hash_password(req.new).await?;
-    state.db.set_password(auth.user.id, &hash)?;
-    rebuild(&state)?;
-    state.audit(Some(&auth.user), &ip, "user.password", &format!("user:{}", auth.user.id), "changed own password");
+    caller.state.db.set_password(caller.auth.user.id, &hash)?;
+    rebuild(&caller.state)?;
+    caller.audit("user.password", &format!("user:{}", caller.auth.user.id), "changed own password");
     Ok(Json(json!({ "ok": true, "signed_out": true })))
 }
 
 /// `POST /api/v1/me/totp/setup`: starts enrolment with a fresh secret.
-pub async fn totp_setup(State(state): State<Arc<AppState>>, PendingAuth(auth): PendingAuth) -> ApiResult<Json<Value>> {
+pub async fn totp_setup(State(state): ServerState, PendingAuth(auth): PendingAuth) -> JsonResult {
     if auth.user.totp_enabled {
         return Err(ApiError::Conflict("two-factor authentication is already on".into()));
     }
@@ -79,11 +73,11 @@ pub async fn totp_setup(State(state): State<Arc<AppState>>, PendingAuth(auth): P
 
 /// `POST /api/v1/me/totp/enable`: confirms enrolment with a code.
 pub async fn totp_enable(
-    State(state): State<Arc<AppState>>,
+    State(state): ServerState,
     ip: Ip,
     PendingAuth(auth): PendingAuth,
     Json(req): Json<CodeReq>,
-) -> ApiResult<Json<Value>> {
+) -> JsonResult {
     let secret = auth.user.totp_secret.clone().ok_or_else(|| ApiError::bad("start the setup first"))?;
     if auth.user.totp_enabled {
         return Err(ApiError::Conflict("two-factor authentication is already on".into()));
@@ -105,24 +99,19 @@ pub struct DisableReq {
 }
 
 /// `POST /api/v1/me/totp/disable`: needs the password; refused while 2FA is mandatory.
-pub async fn totp_disable(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    auth: Auth,
-    Json(req): Json<DisableReq>,
-) -> ApiResult<Json<Value>> {
-    if state.snapshot().settings.require_2fa {
+pub async fn totp_disable(caller: Caller, Json(req): Json<DisableReq>) -> JsonResult {
+    if caller.state.snapshot().settings.require_2fa {
         return Err(ApiError::Conflict("the administrator requires two-factor authentication".into()));
     }
-    check_own_password(&state, &auth, req.password).await?;
-    state.db.set_totp(auth.user.id, None, false)?;
-    rebuild(&state)?;
-    state.audit(Some(&auth.user), &ip, "user.2fa_disable", &format!("user:{}", auth.user.id), "");
+    check_own_password(&caller.state, &caller.auth, req.password).await?;
+    caller.state.db.set_totp(caller.auth.user.id, None, false)?;
+    rebuild(&caller.state)?;
+    caller.audit("user.2fa_disable", &format!("user:{}", caller.auth.user.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
 /// `GET /api/v1/me/sessions`.
-pub async fn sessions(State(state): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+pub async fn sessions(State(state): ServerState, auth: Auth) -> JsonResult {
     let current = auth.session.as_ref().map(|s| s.id.clone());
     let list: Vec<Value> = state
         .db
@@ -139,21 +128,16 @@ pub async fn sessions(State(state): State<Arc<AppState>>, auth: Auth) -> ApiResu
 }
 
 /// `DELETE /api/v1/me/sessions/{id}`.
-pub async fn delete_session(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    auth: Auth,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    if !state.db.delete_session(auth.user.id, &id)? {
+pub async fn delete_session(caller: Caller, Path(id): Path<String>) -> JsonResult {
+    if !caller.state.db.delete_session(caller.auth.user.id, &id)? {
         return Err(ApiError::NotFound);
     }
-    state.audit(Some(&auth.user), &ip, "auth.session_revoke", &format!("user:{}", auth.user.id), "");
+    caller.audit("auth.session_revoke", &format!("user:{}", caller.auth.user.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
 /// `GET /api/v1/me/tokens`.
-pub async fn tokens(State(state): State<Arc<AppState>>, auth: Auth) -> ApiResult<Json<Value>> {
+pub async fn tokens(State(state): ServerState, auth: Auth) -> JsonResult {
     Ok(Json(json!(state.db.api_tokens_of(auth.user.id)?)))
 }
 
@@ -163,32 +147,22 @@ pub struct TokenReq {
 }
 
 /// `POST /api/v1/me/tokens`: the secret is returned once.
-pub async fn create_token(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    auth: Auth,
-    Json(req): Json<TokenReq>,
-) -> ApiResult<Json<Value>> {
+pub async fn create_token(caller: Caller, Json(req): Json<TokenReq>) -> JsonResult {
     let name: String = req.name.trim().chars().take(64).collect();
     if name.is_empty() {
         return Err(ApiError::bad("give the token a name"));
     }
     let secret = format!("wat_{}", token());
-    let t = state.db.create_api_token(auth.user.id, &name, &sha256_hex(secret.as_bytes()))?;
-    state.audit(Some(&auth.user), &ip, "token.create", &format!("token:{}", t.id), &name);
+    let t = caller.state.db.create_api_token(caller.auth.user.id, &name, &sha256_hex(secret.as_bytes()))?;
+    caller.audit("token.create", &format!("token:{}", t.id), &name);
     Ok(Json(json!({ "token": t, "secret": secret })))
 }
 
 /// `DELETE /api/v1/me/tokens/{id}`.
-pub async fn delete_token(
-    State(state): State<Arc<AppState>>,
-    ip: Ip,
-    auth: Auth,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    if !state.db.delete_api_token(auth.user.id, id)? {
+pub async fn delete_token(caller: Caller, Path(id): Path<i64>) -> JsonResult {
+    if !caller.state.db.delete_api_token(caller.auth.user.id, id)? {
         return Err(ApiError::NotFound);
     }
-    state.audit(Some(&auth.user), &ip, "token.delete", &format!("token:{id}"), "");
+    caller.audit("token.delete", &format!("token:{id}"), "");
     Ok(Json(json!({ "ok": true })))
 }

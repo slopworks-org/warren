@@ -4,24 +4,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// A private protocol subnet, separate from the IPv4 application tunnel.
-const PREFIX: [u16; 6] = [0xfd77, 0x6172, 0x7265, 0x6e00, 0, 0];
+const PREFIX: Ipv6Addr = Ipv6Addr::new(0xfd77, 0x6172, 0x7265, 0x6e00, 0, 0, 0, 0);
 const PORT: u16 = 51821;
 const SILENCE: Duration = Duration::from_secs(8);
 const PACKET_LEN: usize = 17;
 
 /// A collision-free probe address for an IPv4 tunnel address.
 pub fn address(ip: Ipv4Addr) -> Ipv6Addr {
-    let [a, b, c, d] = ip.octets();
-    Ipv6Addr::new(
-        PREFIX[0],
-        PREFIX[1],
-        PREFIX[2],
-        PREFIX[3],
-        PREFIX[4],
-        PREFIX[5],
-        u16::from_be_bytes([a, b]),
-        u16::from_be_bytes([c, d]),
-    )
+    Ipv6Addr::from_bits(PREFIX.to_bits() | u128::from(ip.to_bits()))
 }
 
 /// Opens the responder on an address owned only by the direct interface.
