@@ -1,7 +1,11 @@
 //! Linux implementation over raw netlink sockets.
 
+pub(super) use crate::if_index as link_index;
 use crate::{AllowedIp, DeviceInfo, DeviceSet, PeerInfo, PeerSet};
-use std::ffi::CString;
+use libc::{
+    IFA_ADDRESS, IFA_LOCAL, IFLA_IFNAME, IFLA_INFO_KIND, IFLA_LINKINFO, IFLA_MTU, RTM_DELADDR, RTM_DELLINK,
+    RTM_GETADDR, RTM_NEWADDR, RTM_NEWLINK,
+};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -19,17 +23,6 @@ const NLM_F_CREATE: u16 = 0x400;
 const NLA_F_NESTED: u16 = 0x8000;
 const NLA_TYPE_MASK: u16 = 0x3fff;
 
-const RTM_NEWLINK: u16 = 16;
-const RTM_DELLINK: u16 = 17;
-const RTM_NEWADDR: u16 = 20;
-const RTM_DELADDR: u16 = 21;
-const RTM_GETADDR: u16 = 22;
-const IFLA_IFNAME: u16 = 3;
-const IFLA_MTU: u16 = 4;
-const IFLA_LINKINFO: u16 = 18;
-const IFLA_INFO_KIND: u16 = 1;
-const IFA_ADDRESS: u16 = 1;
-const IFA_LOCAL: u16 = 2;
 const IFF_UP: u32 = 1;
 
 const GENL_ID_CTRL: u16 = 0x10;
@@ -279,13 +272,6 @@ fn socklen<T>() -> libc::socklen_t {
 
 fn index(name: &str) -> io::Result<u32> {
     link_index(name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))
-}
-
-pub fn link_index(name: &str) -> Option<u32> {
-    let c = CString::new(name).ok()?;
-    // SAFETY: `c` is a valid NUL-terminated string.
-    let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
-    (i != 0).then_some(i)
 }
 
 fn ifinfomsg(index: u32, flags: u32, change: u32) -> [u8; 16] {

@@ -46,11 +46,6 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-enum Poll {
-    Changed(AgentConfig),
-    Unchanged,
-}
-
 /// Reports where devices on the same LAN can reach this one directly.
 fn lan_query(saved: &Saved) -> String {
     let port = wg::get_device(&lan::interface(&saved.interface)).map_or(0, |d| d.listen_port);
@@ -61,7 +56,7 @@ fn lan_query(saved: &Saved) -> String {
     format!("&lan={}&port={port}&mesh=2", percent_encode(&addrs.join(",")))
 }
 
-fn poll(saved: &Saved, wait: u64, channel: UpdateChannel, generation: Option<&str>) -> Result<Poll> {
+fn poll(saved: &Saved, wait: u64, channel: UpdateChannel, generation: Option<&str>) -> Result<Option<AgentConfig>> {
     let consent = generation.map_or_else(String::new, |g| format!("&update_generation={}", percent_encode(g)));
     let path = format!(
         "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}{}",
@@ -79,9 +74,9 @@ fn poll(saved: &Saved, wait: u64, channel: UpdateChannel, generation: Option<&st
         200 => {
             let kv = Kv::parse(&resp.body).map_err(|source| Error::Format { what: "config", source })?;
             let cfg = AgentConfig::from_kv(&kv).map_err(|source| Error::Format { what: "config", source })?;
-            Ok(if cfg == saved.tunnel { Poll::Unchanged } else { Poll::Changed(cfg) })
+            Ok((cfg != saved.tunnel).then_some(cfg))
         }
-        204 | 304 => Ok(Poll::Unchanged),
+        204 | 304 => Ok(None),
         status => Err(Error::Server { status, message: resp.body.trim().chars().take(200).collect() }),
     }
 }
@@ -246,7 +241,7 @@ pub fn run(args: &Args, install: Option<&Installation>, mut trial: bool, cooldow
                 st.state = "connected";
                 st.last_contact = log::now();
                 st.last_error.clear();
-                if let Poll::Changed(cfg) = result {
+                if let Some(cfg) = result {
                     apply_new_config(args, &mut saved, cfg, &key, &mut st);
                 } else if wait > 0 && started.elapsed() < MIN_POLL_INTERVAL {
                     sleep(MIN_POLL_INTERVAL.as_secs());

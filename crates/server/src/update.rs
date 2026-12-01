@@ -235,11 +235,7 @@ fn server_asset() -> Option<&'static str> {
     }
 }
 
-/// The download URL of a release file.
-#[must_use]
-pub fn asset_url(tag: &str, file: &str) -> String {
-    format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/{file}")
-}
+pub use warren_proto::asset_url;
 
 /// Where the downloaded binary waits for `apply-update`.
 #[must_use]

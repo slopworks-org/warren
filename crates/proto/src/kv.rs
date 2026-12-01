@@ -57,14 +57,8 @@ impl Kv {
     /// Serializes to the text format, one `key=value` line per pair.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut s = String::new();
-        for (k, v) in &self.0 {
-            s.push_str(k);
-            s.push('=');
-            s.push_str(v);
-            s.push('\n');
-        }
-        s
+        // Both constructors guarantee nonempty keys, so this includes every pair.
+        self.encode_without("")
     }
 
     /// Parses the text format. Blank lines and `#` comments are skipped;

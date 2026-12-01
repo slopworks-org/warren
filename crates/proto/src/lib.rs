@@ -67,6 +67,18 @@ pub const CONFIG_PATH: &str = "/agent/v1/config";
 /// Official release repository, where the agent gets executable updates.
 pub const RELEASE_REPO: &str = "slopworks-org/warren";
 
+/// The download URL of a release asset from the official repository.
+#[must_use]
+pub fn asset_url(tag: &str, file: &str) -> String {
+    format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/{file}")
+}
+
+/// 64-bit FNV-1a used for stable content versions and interface names.
+#[must_use]
+pub fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// Hex-encoded SHA-256 of a release asset.
 #[must_use]
 pub fn asset_sha256(data: &[u8]) -> String {

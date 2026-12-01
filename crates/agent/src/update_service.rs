@@ -637,15 +637,7 @@ fn run_trial_guard(args: &Args, exe: &Path) -> Result<()> {
         let mut command = run_command(&install.candidate);
         command.env(ACTIVATION, &install.exe);
         let mut candidate = spawn_child(command, ChildRole::Supervisor, true)?;
-        let result = (|| {
-            await_child(&mut candidate, ACTIVE, "confirm supervisor activation")?;
-            send_ack(ACTIVE)?;
-            while !stopping() {
-                check_running(&mut candidate)?;
-                std::thread::sleep(TICK);
-            }
-            Ok(())
-        })();
+        let result = monitor_activation(&mut candidate, "confirm supervisor activation");
         candidate.stop().map_err(Error::io("stopping the candidate supervisor"))?;
         result
     })();
@@ -1057,18 +1049,24 @@ fn start_worker(install: &Installation, activating: bool, cooldown: Option<&str>
     spawn_child(command, ChildRole::Worker, activating)
 }
 
+// The trial guard and candidate supervisor use the same activation handshake with
+// their respective child. Each caller still owns stopping that child on every exit.
+fn monitor_activation(child: &mut ServiceChild, what: &'static str) -> Result<()> {
+    await_child(child, ACTIVE, what)?;
+    send_ack(ACTIVE)?;
+    while !stopping() {
+        check_running(child)?;
+        std::thread::sleep(TICK);
+    }
+    Ok(())
+}
+
 fn supervise_candidate(install: &Installation) -> Result<()> {
     let mut worker = start_worker(install, true, Some(warren_proto::VERSION))?;
     let result = (|| {
         await_child(&mut worker, READY, "confirm tunnel readiness")?;
         send_commit(&mut worker)?;
-        await_child(&mut worker, ACTIVE, "confirm activation")?;
-        send_ack(ACTIVE)?;
-        while !stopping() {
-            check_running(&mut worker)?;
-            std::thread::sleep(TICK);
-        }
-        Ok(())
+        monitor_activation(&mut worker, "confirm activation")
     })();
     worker.stop().map_err(Error::io("stopping the Warren service process"))?;
     result

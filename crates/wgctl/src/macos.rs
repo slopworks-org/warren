@@ -6,8 +6,8 @@
 //! its configuration socket at `/var/run/wireguard/utunN.sock`. Addresses and
 //! routes go through `ifconfig` and `route`.
 
-use crate::{AllowedIp, DeviceInfo, DeviceSet, uapi};
-use std::ffi::{CStr, CString};
+use crate::{AllowedIp, DeviceInfo, DeviceSet, if_index, uapi};
+use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -25,13 +25,6 @@ fn name_file(name: &str) -> PathBuf {
 
 fn socket(real: &str) -> PathBuf {
     Path::new(RUN_DIR).join(format!("{real}.sock"))
-}
-
-fn if_index(real: &str) -> Option<u32> {
-    let c = CString::new(real).ok()?;
-    // SAFETY: `c` is a valid NUL-terminated string.
-    let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
-    (i != 0).then_some(i)
 }
 
 /// The `utunN` behind `name`, if wireguard-go still serves it. utun numbers

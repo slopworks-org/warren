@@ -67,16 +67,7 @@ impl Saved {
     }
 
     pub fn load_at(dir: &fs::File, path: &Path) -> Result<Saved> {
-        // SAFETY: the directory descriptor and C string remain live for openat.
-        let fd = unsafe {
-            libc::openat(dir.as_raw_fd(), c"agent.conf".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        };
-        let file = if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: successful openat returns a descriptor owned by this call.
-            Ok(unsafe { fs::File::from_raw_fd(fd) })
-        };
+        let file = open_at(dir, c"agent.conf", libc::O_RDONLY | libc::O_NONBLOCK, 0);
         Self::read(path, file)
     }
 

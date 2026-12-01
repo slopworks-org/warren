@@ -14,7 +14,7 @@ const VIRTUAL_PREFIXES: &[&str] = &["docker", "veth", "virbr", "vnet", "cni", "f
 
 /// Stable auxiliary interface name, within Linux's 15-byte limit.
 pub fn interface(hub: &str) -> String {
-    let hash = hub.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    let hash = warren_proto::fnv64(hub.as_bytes());
     format!("wm{:012x}", hash & 0xffff_ffff_ffff)
 }
 

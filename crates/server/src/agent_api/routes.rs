@@ -38,8 +38,7 @@ fn destinations(snap: &Snapshot, source: Ipv4Addr, after: Option<Ipv4Addr>) -> i
         };
         next.map(|(_, ip)| ip)
     })
-    .filter_map(|ip| snap.device_by_ip.get(ip))
-    .filter_map(|id| snap.active_device(*id))
+    .filter_map(|ip| snap.active_device_at(*ip))
 }
 
 pub(super) struct Page {
@@ -114,7 +113,7 @@ pub(super) async fn continuation(
     // source address. Always authorize against the current snapshot.
     let IpAddr::V4(ip) = peer.ip() else { return error(StatusCode::FORBIDDEN, "unknown device") };
     let snap = state.snapshot();
-    let Some(source) = snap.device_by_ip.get(&ip).and_then(|id| snap.active_device(*id)) else {
+    let Some(source) = snap.active_device_at(ip) else {
         return error(StatusCode::FORBIDDEN, "unknown device");
     };
     if cursor.revision.len() != 64 || !cursor.revision.bytes().all(|b| b.is_ascii_hexdigit()) {

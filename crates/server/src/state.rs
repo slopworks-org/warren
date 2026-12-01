@@ -62,6 +62,10 @@ impl Snapshot {
         self.devices.get(&id).filter(|d| d.enabled && self.users.get(&d.user_id).is_some_and(|u| !u.disabled))
     }
 
+    pub(crate) fn active_device_at(&self, ip: Ipv4Addr) -> Option<&Device> {
+        self.active_device(*self.device_by_ip.get(&ip)?)
+    }
+
     /// Permissions of a user's role.
     #[must_use]
     pub fn perms_of(&self, user: &User) -> &[String] {

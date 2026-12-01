@@ -175,30 +175,21 @@ fn clip(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct PollQuery {
-    #[serde(default)]
     v: u64,
-    #[serde(default)]
     wait: u64,
-    #[serde(default)]
     agent: String,
     remote_updates: Option<u8>,
     update_channel: Option<String>,
     update_generation: Option<String>,
-    #[serde(default)]
     os: String,
-    #[serde(default)]
     hostname: String,
-    #[serde(default)]
     lan: String,
-    #[serde(default)]
     port: u16,
-    #[serde(default)]
     mesh: u8,
-    #[serde(default)]
     route_peers: u8,
-    #[serde(default)]
     route_pages: bool,
 }
 
@@ -237,7 +228,7 @@ fn route_display(snap: &Snapshot, source: Ipv4Addr, budget: usize) -> String {
     let mut display = MARKER.to_string();
     let range = (source, Ipv4Addr::UNSPECIFIED)..=(source, Ipv4Addr::BROADCAST);
     let destinations = snap.acl.all.range(range.clone()).chain(snap.acl.ports.range(range).map(|(pair, _)| pair));
-    let peers = destinations.filter_map(|(_, ip)| snap.device_by_ip.get(ip)).filter_map(|id| snap.active_device(*id));
+    let peers = destinations.filter_map(|(_, ip)| snap.active_device_at(*ip));
     for device in peers.take(MAX_ROUTE_PEERS) {
         let row = routes::row(device);
         if display.len() + row.len() > budget {
@@ -303,7 +294,7 @@ async fn config(
     // packets from a peer's own tunnel address.
     let IpAddr::V4(ip) = peer.ip() else { return error(StatusCode::FORBIDDEN, "unknown device") };
     let snap = state.snapshot();
-    let Some(device) = snap.device_by_ip.get(&ip).and_then(|id| snap.active_device(*id)) else {
+    let Some(device) = snap.active_device_at(ip) else {
         return error(StatusCode::FORBIDDEN, "unknown device");
     };
     let (id, key) = (device.id, device.public_key.clone());

@@ -127,30 +127,18 @@ internal fun TunnelIllustration(status: WarrenVpnStatus) {
         TunnelMood.ACTIVE -> ActiveFrame
     }
     val transition = updateTransition(mood, label = "Tunnel")
-    val backdrop by transition.animateColor(label = "Backdrop") {
-        tunnelPalette(colors, dark, it).backdrop
-    }
-    val face by transition.animateColor(label = "Front arch") {
-        tunnelPalette(colors, dark, it).face
-    }
-    val middle by transition.animateColor(label = "Middle arch") {
-        tunnelPalette(colors, dark, it).middle
-    }
-    val back by transition.animateColor(label = "Rear arch") {
-        tunnelPalette(colors, dark, it).back
-    }
-    val edge by transition.animateColor(label = "Arch edge") {
-        tunnelPalette(colors, dark, it).edge
-    }
-    val line by transition.animateColor(label = "Ground line") {
-        tunnelPalette(colors, dark, it).line
-    }
-    val shadow by transition.animateColor(label = "Shadow") {
-        tunnelPalette(colors, dark, it).shadow
-    }
-    val packet by transition.animateColor(label = "Packet") {
-        tunnelPalette(colors, dark, it).packet
-    }
+    @Composable
+    fun color(label: String, select: (TunnelPalette) -> Color) =
+        transition.animateColor(label = label) { select(tunnelPalette(colors, dark, it)) }
+
+    val backdrop by color("Backdrop", TunnelPalette::backdrop)
+    val face by color("Front arch", TunnelPalette::face)
+    val middle by color("Middle arch", TunnelPalette::middle)
+    val back by color("Rear arch", TunnelPalette::back)
+    val edge by color("Arch edge", TunnelPalette::edge)
+    val line by color("Ground line", TunnelPalette::line)
+    val shadow by color("Shadow", TunnelPalette::shadow)
+    val packet by color("Packet", TunnelPalette::packet)
     val archShadowAlpha by transition.animateFloat(label = "Arch shadow alpha") {
         tunnelPalette(colors, dark, it).archShadowAlpha
     }

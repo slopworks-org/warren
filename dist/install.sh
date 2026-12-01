@@ -123,75 +123,47 @@ has_systemd() { [ -d /run/systemd/system ]; }
 
 rewrite_server_channel() { # <file> <channel|empty-to-remove>
   LC_ALL=C awk -v ch="$2" '
-    function emit_channel() {
-      if (ch != "") printf "channel = \"%s\"\n", ch
+    function emit_channel(prefix) {
+      if (ch != "") printf "%schannel = \"%s\"\n", prefix, ch
     }
-    BEGIN {
-      section = "root"
-      has_update = 0
-      handled = 0
-      lines = 0
-      trailing_blank = 0
+    function flush_blanks() {
+      printf "%s", blanks
       blanks = ""
     }
-    {
-      sub(/\r$/, "")
-      lines++
-      if ($0 ~ /^[ \t]*\[/) {
-        if (section == "update" && !handled) {
-          emit_channel()
-          handled = 1
-        }
-        if (blanks != "") {
-          printf "%s", blanks
-          blanks = ""
-        }
-        if ($0 ~ /^[ \t]*\[[ \t]*(update|"update"|'\''update'\'')[ \t]*\]([ \t]*(#.*)?)?$/) {
-          section = "update"
-          has_update = 1
-        } else {
-          section = "other"
-        }
-        print
-        trailing_blank = 0
-        next
-      }
-      if (section == "update" && $0 ~ /^[ \t]*$/) {
-        blanks = blanks $0 "\n"
-        next
-      }
-      if (section == "update" && $0 ~ /^[ \t]*(channel|"channel"|'\''channel'\'')[ \t]*=/) {
-        if (blanks != "") {
-          printf "%s", blanks
-          blanks = ""
-        }
+    function finish_section() {
+      if (section == "update" && !handled) {
         emit_channel()
         handled = 1
-        trailing_blank = 0
-        next
       }
-      if (blanks != "") {
-        printf "%s", blanks
-        blanks = ""
-      }
-      if (section == "root" && $0 ~ /^[ \t]*(update|"update"|'\''update'\'')[ \t]*\.[ \t]*(channel|"channel"|'\''channel'\'')[ \t]*=/) {
-        if (ch != "") printf "update.channel = \"%s\"\n", ch
-        handled = 1
-        trailing_blank = 0
+      flush_blanks()
+    }
+    BEGIN { section = "root" }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^[ \t]*\[/) {
+        finish_section()
+        section = $0 ~ /^[ \t]*\[[ \t]*(update|"update"|'\''update'\'')[ \t]*\]([ \t]*(#.*)?)?$/ ? "update" : "other"
+        if (section == "update") has_update = 1
+      } else if (section == "update" && $0 ~ /^[ \t]*$/) {
+        blanks = blanks $0 "\n"
         next
+      } else {
+        flush_blanks()
+        if ((section == "update" && $0 ~ /^[ \t]*(channel|"channel"|'\''channel'\'')[ \t]*=/) ||
+            (section == "root" && $0 ~ /^[ \t]*(update|"update"|'\''update'\'')[ \t]*\.[ \t]*(channel|"channel"|'\''channel'\'')[ \t]*=/)) {
+          emit_channel(section == "root" ? "update." : "")
+          handled = 1
+          trailing_blank = 0
+          next
+        }
       }
       print
       trailing_blank = ($0 ~ /^[ \t]*$/)
     }
     END {
-      if (section == "update" && !handled) {
-        emit_channel()
-      }
-      if (blanks != "") {
-        printf "%s", blanks
-      }
+      finish_section()
       if (!has_update && !handled && ch != "") {
-        if (lines > 0 && !trailing_blank) print ""
+        if (NR && !trailing_blank) print ""
         print "[update]"
         emit_channel()
       }

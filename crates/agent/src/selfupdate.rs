@@ -82,8 +82,7 @@ fn trusted_latest(channel: UpdateChannel) -> Result<Release> {
 
 fn release_version(channel: UpdateChannel, mut cmd: Command) -> Result<Release> {
     if channel == UpdateChannel::Main {
-        let url =
-            format!("https://github.com/{RELEASE_REPO}/releases/download/{MAIN_CHANNEL_TAG}/{MAIN_CHANNEL_MANIFEST}");
+        let url = warren_proto::asset_url(MAIN_CHANNEL_TAG, MAIN_CHANNEL_MANIFEST);
         let body = fetch(
             cmd.args(["--location", "--max-redirs", "5", "--max-filesize", "4096", &url]),
             "checking the main channel",
@@ -106,7 +105,7 @@ fn release_version(channel: UpdateChannel, mut cmd: Command) -> Result<Release> 
 }
 
 fn asset(tag: &str, file: &str, max_bytes: &str) -> Result<Vec<u8>> {
-    let url = format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/{file}");
+    let url = warren_proto::asset_url(tag, file);
     fetch(
         curl(Duration::from_secs(60))?.args(["--location", "--max-redirs", "5", "--max-filesize", max_bytes, &url]),
         &format!("downloading {file}"),
