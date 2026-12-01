@@ -450,6 +450,20 @@ pub fn allow_asymmetric(index: u32) -> io::Result<()> {
     entry.write_all(b"2")
 }
 
+pub fn ipv6_enabled(index: u32) -> io::Result<bool> {
+    let name = crate::if_name(index)?;
+    let disabled = std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"));
+    if link_index(&name) != Some(index) {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    match disabled {
+        Ok(value) => Ok(value.trim() == "0"),
+        // The sysctl is absent without an IPv6 stack or below its minimum MTU.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn genl_header(cmd: u8) -> [u8; 4] {
     [cmd, 1, 0, 0]
 }

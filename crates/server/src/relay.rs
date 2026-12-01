@@ -7,7 +7,7 @@ use crate::udp::{self, DatagramPath};
 use crate::db::Device;
 use crate::state::{AppState, Snapshot};
 use crate::util::random;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -48,17 +48,25 @@ impl Session {
 }
 
 #[derive(Default)]
-pub(crate) struct Relay(HashMap<Ipv4Addr, Session>);
+pub(crate) struct Relay {
+    sessions: HashMap<Ipv4Addr, Session>,
+    /// Cleared under the relay lock before the backend can change any forwarding rules.
+    pub(crate) installed: Option<Arc<Snapshot>>,
+}
 
 impl Relay {
     pub(crate) fn retain(&mut self, snap: &Snapshot) {
-        self.0.retain(|ip, s| {
+        self.sessions.retain(|ip, s| {
             snap.active_device(s.device).is_some_and(|d| d.e2ee && d.address == *ip && d.public_key == s.public_key)
         });
     }
 
     pub(crate) fn credential(&mut self, d: &Device, client: [u8; 16], new_poll: bool) -> Option<[u8; 32]> {
-        let session = self.0.entry(d.address).or_insert_with(|| Session::new(d, client));
+        let session = match self.sessions.entry(d.address) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) if new_poll => entry.insert(Session::new(d, client)),
+            Entry::Vacant(_) => return None,
+        };
         if session.client != client || session.public_key != d.public_key || session.device != d.id {
             // A sleeping poll from the previous process must not take its session back.
             if !new_poll {
@@ -78,7 +86,7 @@ impl Relay {
         now: Instant,
     ) -> Option<(DatagramPath, usize)> {
         let src = Header::parse(packet)?.src;
-        let s = self.0.get_mut(&src)?;
+        let s = self.sessions.get_mut(&src)?;
         let h = Header::verify(packet, &s.secret, Direction::Up)?;
         if h.dst == src {
             if s.pending
@@ -102,10 +110,14 @@ impl Relay {
             let reply = Header { src: Ipv4Addr::UNSPECIFIED, dst: src, seq: challenge };
             return Some((addr, reply.seal(&s.secret, Direction::Down, &[], out)?));
         }
-        if s.address(now) != Some(addr) || !snap.acl.e2ee.contains(&(src, h.dst)) {
+        let pair = (src, h.dst);
+        if s.address(now) != Some(addr)
+            || !snap.acl.e2ee.contains(&pair)
+            || !self.installed.as_ref()?.acl.e2ee.contains(&pair)
+        {
             return None;
         }
-        let dest = self.0.get_mut(&h.dst)?;
+        let dest = self.sessions.get_mut(&h.dst)?;
         let to = dest.address(now)?;
         dest.sent = dest.sent.checked_add(1)?;
         let reply = Header { seq: dest.sent, ..h };
@@ -160,9 +172,9 @@ mod tests {
         let reply = Header::verify(&out[..HEADER], key, Direction::Down).unwrap();
         let confirm = frame(ip, ip, reply.seq, key, &[]);
         assert!(relay.process(snap, path(1), &confirm, &mut out, now).is_none());
-        assert_ne!(relay.0[&ip].address(now), Some(path(1)));
+        assert_ne!(relay.sessions[&ip].address(now), Some(path(1)));
         assert!(relay.process(snap, at, &confirm, &mut out, now).is_none());
-        assert_eq!(relay.0[&ip].address(now), Some(at));
+        assert_eq!(relay.sessions[&ip].address(now), Some(at));
         assert!(relay.process(snap, path(1), &request, &mut out, now).is_none(), "replayed registration");
     }
 
@@ -176,6 +188,7 @@ mod tests {
         snap.users.insert(user.id, user);
         snap.devices.insert(a.id, a.clone());
         snap.devices.insert(b.id, b.clone());
+        snap.device_by_ip.extend([(src, a.id), (dst, b.id)]);
         snap.acl.e2ee.extend([(src, dst), (dst, src)]);
         let mut r = Relay::default();
         let (ka, kb) = (r.credential(&a, [1; 16], true).unwrap(), r.credential(&b, [2; 16], true).unwrap());
@@ -189,23 +202,33 @@ mod tests {
         let mut pass = |r: &mut Relay, s: &Snapshot, at, p: &[u8]| r.process(s, at, p, &mut out, Instant::now());
         assert!(pass(&mut r, &snap, path(10), &frame(src, dst, 2, &kb, &wg)).is_none());
         assert!(pass(&mut r, &snap, path(99), &packet(2)).is_none());
-        assert_eq!(pass(&mut r, &snap, path(10), &packet(3)), Some((path(20), 64)));
+        // A newly published pair remains unavailable with the old hub policy and throughout a retry.
+        r.installed = Some(Arc::new(Snapshot::default()));
         assert!(pass(&mut r, &snap, path(10), &packet(3)).is_none());
+        r.installed = None;
+        assert!(pass(&mut r, &snap, path(10), &packet(4)).is_none());
+        r.installed = Some(Arc::new(Snapshot { acl: snap.acl.clone(), ..Snapshot::default() }));
+        assert_eq!(pass(&mut r, &snap, path(10), &packet(5)), Some((path(20), 64)));
+        assert!(pass(&mut r, &snap, path(10), &packet(5)).is_none());
         assert_eq!(&out[HEADER..64], &wg);
         assert!(Header::verify(&out[..64], &kb, Direction::Down).is_some());
         assert!(Header::verify(&out[..64], &ka, Direction::Up).is_none());
-        bind(&mut r, &snap, src, &ka, path(11), 4);
+        bind(&mut r, &snap, src, &ka, path(11), 6);
         let mut send = |r: &mut Relay, s: &Snapshot, at, seq| r.process(s, at, &packet(seq), &mut out, Instant::now());
-        assert!(send(&mut r, &snap, path(10), 5).is_none());
-        assert!(send(&mut r, &snap, path(11), 6).is_some());
+        assert!(send(&mut r, &snap, path(10), 7).is_none());
+        assert!(send(&mut r, &snap, path(11), 8).is_some());
         snap.acl.e2ee.clear();
-        assert!(send(&mut r, &snap, path(11), 7).is_none(), "ACL withdrawal");
+        assert!(send(&mut r, &snap, path(11), 9).is_none(), "ACL withdrawal");
         snap.acl.e2ee.insert((src, dst));
         snap.devices.get_mut(&b.id).unwrap().enabled = false;
+        snap.device_by_ip.remove(&dst);
         r.retain(&snap);
-        assert!(send(&mut r, &snap, path(11), 8).is_none(), "disabled destination");
+        assert_eq!(r.credential(&a, [1; 16], false), Some(ka));
+        assert_eq!(r.credential(&b, [2; 16], false), None);
+        assert!(!r.sessions.contains_key(&dst));
+        assert!(send(&mut r, &snap, path(11), 10).is_none(), "disabled destination");
         assert_ne!(r.credential(&a, [3; 16], true).unwrap(), ka);
         assert_eq!(r.credential(&a, [1; 16], false), None);
-        assert!(send(&mut r, &snap, path(11), 9).is_none(), "previous session");
+        assert!(send(&mut r, &snap, path(11), 11).is_none(), "previous session");
     }
 }

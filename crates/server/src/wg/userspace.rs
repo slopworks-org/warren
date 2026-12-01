@@ -7,13 +7,14 @@
 use super::packet::ipv4_flow;
 use super::{HubSpec, PeerSpec, PeerStats, WgError};
 use crate::acl::Acl;
+use crate::state::Snapshot;
 use crate::udp::{self, DatagramPath};
 use crate::util::now;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -33,6 +34,8 @@ const FLOW_TTL: Duration = Duration::from_secs(300);
 const MAX_FLOWS: usize = 65_536;
 /// Handshakes per second before boringtun starts answering with cookies.
 const HANDSHAKE_RATE: u64 = 100;
+/// WireGuard stops retrying a handshake after `REKEY_ATTEMPT_TIME`.
+const PENDING_TTL: Duration = Duration::from_secs(90);
 
 struct Peer {
     key: [u8; 32],
@@ -64,6 +67,7 @@ struct Peers {
 type FlowKey = (Ipv4Addr, Ipv4Addr, u8, u16, u16);
 
 struct Pending {
+    queued: Instant,
     sender: [u8; 32],
     flow: FlowKey,
     packet: Vec<u8>,
@@ -73,26 +77,35 @@ struct HubSession {
     tunnel: Tunn,
     /// Keep forwarded packets outside boringtun's private handshake queue so
     /// ACL edits and address reuse take effect before any delayed delivery.
-    pending: Vec<Pending>,
+    pending: VecDeque<Pending>,
 }
 
 impl HubSession {
+    fn expire_pending(&mut self, now: Instant) {
+        while self.pending.front().is_some_and(|p| now.duration_since(p.queued) >= PENDING_TTL) {
+            self.pending.pop_front();
+        }
+    }
+
     fn forward<'a>(&mut self, sender: [u8; 32], flow: FlowKey, packet: &[u8], out: &'a mut [u8]) -> TunnResult<'a> {
         if self.tunnel.time_since_last_handshake().is_some() {
             return self.tunnel.encapsulate(packet, out);
         }
+        let now = Instant::now();
+        self.expire_pending(now);
         // Same per-peer queue bound as boringtun.
         if self.pending.len() < 256 {
-            self.pending.push(Pending { sender, flow, packet: packet.to_vec() });
+            self.pending.push_back(Pending { queued: now, sender, flow, packet: packet.to_vec() });
         }
         self.tunnel.format_handshake_initiation(out, false)
     }
 
-    fn ready(&mut self) -> Vec<Pending> {
+    fn ready(&mut self) -> VecDeque<Pending> {
+        self.expire_pending(Instant::now());
         if !self.pending.is_empty() && self.tunnel.time_since_last_handshake().is_some() {
             std::mem::take(&mut self.pending)
         } else {
-            Vec::new()
+            VecDeque::new()
         }
     }
 }
@@ -124,6 +137,18 @@ fn allow_flow(acl: &Acl, flows: &mut HashMap<FlowKey, Instant>, key: FlowKey, no
     true
 }
 
+#[derive(Default)]
+struct HubPolicy {
+    installed: Acl,
+    published: Arc<Snapshot>,
+}
+
+impl HubPolicy {
+    fn allows(&self, flows: &mut HashMap<FlowKey, Instant>, flow: FlowKey, now: Instant) -> bool {
+        !self.published.acl.e2ee.contains(&(flow.0, flow.1)) && allow_flow(&self.installed, flows, flow, now)
+    }
+}
+
 /// The userspace hub.
 pub struct Userspace {
     iface: String,
@@ -134,7 +159,7 @@ pub struct Userspace {
     tun: AsyncFd<OwnedFd>,
     limiter: Arc<RateLimiter>,
     peers: RwLock<Peers>,
-    acl: RwLock<Acl>,
+    policy: RwLock<HubPolicy>,
     flows: Mutex<HashMap<FlowKey, Instant>>,
     next_index: AtomicU32,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -201,7 +226,7 @@ impl Userspace {
             udp: Arc::new(udp),
             tun,
             peers: RwLock::new(Peers::default()),
-            acl: RwLock::new(Acl::default()),
+            policy: RwLock::default(),
             flows: Mutex::new(HashMap::new()),
             next_index: AtomicU32::new(1),
             tasks: Mutex::new(Vec::new()),
@@ -218,6 +243,11 @@ impl Userspace {
 
     fn peers(&self) -> std::sync::RwLockReadGuard<'_, Peers> {
         self.peers.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Block newly protected pairs before agents and the relay can see the snapshot.
+    pub(crate) fn publish(&self, snap: Arc<Snapshot>) {
+        self.policy.write().unwrap_or_else(PoisonError::into_inner).published = snap;
     }
 
     /// Replaces the peer set, keeping sessions of unchanged peers.
@@ -242,7 +272,7 @@ impl Userspace {
                             key: s.key,
                             ip: s.ip,
                             index,
-                            session: Mutex::new(HubSession { tunnel: tunn, pending: Vec::new() }),
+                            session: Mutex::new(HubSession { tunnel: tunn, pending: VecDeque::new() }),
                             endpoint: Mutex::new(None),
                         })
                     }
@@ -253,7 +283,7 @@ impl Userspace {
             }
         }
         *self.peers.write().unwrap_or_else(PoisonError::into_inner) = next;
-        *self.acl.write().unwrap_or_else(PoisonError::into_inner) = acl.clone();
+        self.policy.write().unwrap_or_else(PoisonError::into_inner).installed.clone_from(acl);
     }
 
     /// Per-peer handshake time and traffic counters.
@@ -365,8 +395,8 @@ impl Userspace {
         {
             return;
         }
-        let acl = self.acl.read().unwrap_or_else(PoisonError::into_inner);
-        if allow_flow(&acl, &mut self.flows.lock().unwrap_or_else(PoisonError::into_inner), flow, Instant::now())
+        let policy = self.policy.read().unwrap_or_else(PoisonError::into_inner);
+        if policy.allows(&mut self.flows.lock().unwrap_or_else(PoisonError::into_inner), flow, Instant::now())
             && let TunnResult::WriteToNetwork(p) = to.session().forward(sender, flow, packet, out)
         {
             send(&self.udp, p, to.endpoint());
@@ -416,7 +446,9 @@ impl Userspace {
             let peers: Vec<Arc<Peer>> = self.peers().keys.values().cloned().collect();
             for p in peers {
                 let endpoint = p.endpoint();
-                if let TunnResult::WriteToNetwork(pkt) = p.session().tunnel.update_timers(&mut out) {
+                let mut session = p.session();
+                session.expire_pending(Instant::now());
+                if let TunnResult::WriteToNetwork(pkt) = session.tunnel.update_timers(&mut out) {
                     send(&self.udp, pkt, endpoint);
                 }
             }
@@ -442,8 +474,10 @@ mod tests {
     fn pending_forwarding_returns_to_the_acl_after_a_real_handshake() {
         let a = StaticSecret::from([9; 32]);
         let b = StaticSecret::from([7; 32]);
-        let mut hub =
-            HubSession { tunnel: Tunn::new(a.clone(), PublicKey::from(&b), None, None, 1, None), pending: Vec::new() };
+        let mut hub = HubSession {
+            tunnel: Tunn::new(a.clone(), PublicKey::from(&b), None, None, 1, None),
+            pending: VecDeque::new(),
+        };
         let mut device = Tunn::new(b, PublicKey::from(&a), None, None, 2, None);
         let flow = (Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(10, 77, 0, 3), 17, 1000, 8000);
         let mut acl = Acl::default();
@@ -451,17 +485,27 @@ mod tests {
         let mut flows = HashMap::new();
         assert!(allow_flow(&acl, &mut flows, flow, Instant::now()));
         let (mut hbuf, mut dbuf) = ([0; 256], [0; 256]);
+        let expired = Instant::now().checked_sub(PENDING_TTL).unwrap();
+        // An offline destination used all its slots. Fresh traffic can start a new attempt.
+        for _ in 0..256 {
+            hub.pending.push_back(Pending { queued: expired, sender: [0; 32], flow, packet: vec![0] });
+        }
         let TunnResult::WriteToNetwork(init) = hub.forward([8; 32], flow, b"legacy packet", &mut hbuf) else {
             panic!("missing initiation");
         };
+        assert_eq!(hub.pending.len(), 1);
         assert!(hub.ready().is_empty());
+        // The timer may not run between a packet's expiry and the handshake response.
+        hub.pending.push_front(Pending { queued: expired, sender: [0; 32], flow, packet: vec![0] });
         acl.e2ee.insert((flow.0, flow.1));
         let TunnResult::WriteToNetwork(reply) = device.decapsulate(None, init, &mut dbuf) else {
             panic!("missing handshake response");
         };
         assert!(matches!(hub.tunnel.decapsulate(None, reply, &mut hbuf), TunnResult::WriteToNetwork(_)));
         assert!(matches!(hub.tunnel.decapsulate(None, &[], &mut hbuf), TunnResult::Done));
-        let delayed = hub.ready().pop().unwrap();
+        let mut ready = hub.ready();
+        assert_eq!(ready.len(), 1);
+        let delayed = ready.pop_front().unwrap();
         assert_eq!((delayed.sender, delayed.packet.as_slice()), ([8; 32], b"legacy packet".as_slice()));
         assert!(!allow_flow(&acl, &mut flows, delayed.flow, Instant::now()));
     }
@@ -478,7 +522,11 @@ mod tests {
         let reply = (b, a, 6, 80, 12345);
         assert!(allow_flow(&acl, &mut flows, outgoing, now));
         assert!(allow_flow(&acl, &mut flows, reply, now));
+        let mut policy = HubPolicy { installed: acl.clone(), ..HubPolicy::default() };
         acl.e2ee = acl.all.clone();
+        policy.published = Arc::new(Snapshot { acl: acl.clone(), ..Snapshot::default() });
+        assert!(!policy.allows(&mut flows, outgoing, now));
+        assert!(!policy.allows(&mut flows, reply, now));
         assert!(!allow_flow(&acl, &mut flows, outgoing, now));
         assert!(!allow_flow(&acl, &mut flows, reply, now));
         assert!(!allow_flow(&Acl::default(), &mut flows, reply, now));

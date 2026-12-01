@@ -120,20 +120,7 @@ pub fn run(args: &Args) -> Result<()> {
         e2ee_required: true,
     }
     .bootstrap()?;
-    let previous = if args.force
-        && let Ok(old) = Saved::load(&paths.config())
-        && let Ok(key) = state::load_key(&paths.key())
-    {
-        Some((old.interface, state::public_key(&key)))
-    } else {
-        None
-    };
-    state::store_key(&paths.key(), &private)?;
-    saved.store(&paths.config())?;
-    if let Some((old, public)) = previous {
-        tunnel::remove_owned(&old, public)?;
-        tunnel::remove_owned(&crate::lan::interface(&old), public)?;
-    }
+    save_registration(args, &saved, &private)?;
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 
     match tunnel::Interfaces::default().apply(&saved, &private, &std::collections::BTreeSet::new()) {
@@ -148,6 +135,20 @@ pub fn run(args: &Args) -> Result<()> {
          other:   warren run"
     );
     Ok(())
+}
+
+pub(crate) fn save_registration(args: &Args, saved: &Saved, private: &[u8; 32]) -> Result<()> {
+    let paths = &args.paths;
+    if args.force {
+        let old = match Saved::load(&paths.config()) {
+            Ok(saved) => saved.interface,
+            Err(Error::NotRegistered) => args.interface.clone(),
+            Err(e) => return Err(e),
+        };
+        tunnel::remove_registration(&old, || state::load_key(&paths.key()).map(|key| state::public_key(&key)))?;
+    }
+    state::store_key(&paths.key(), private)?;
+    saved.store(&paths.config())
 }
 
 #[cfg(test)]

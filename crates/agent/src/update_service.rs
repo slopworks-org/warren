@@ -1111,7 +1111,12 @@ pub fn acknowledge_ready() -> Result<()> {
     send_ack(READY)?;
     receive_commit()?;
     watch_supervisor()?;
-    send_ack(ACTIVE)
+    send_ack(ACTIVE)?;
+    // The coordinator discards the trial and starts a fresh worker from the committed binary.
+    while !stopping() {
+        std::thread::sleep(TICK);
+    }
+    Ok(())
 }
 
 /// Result of activating a live agent update.
@@ -1189,6 +1194,10 @@ mod unit_tests {
         fs::write(&path, "pid=4242\nstate=error\nlast_error=boom\n").unwrap();
         assert!(status_is_error(&path, 4242));
         assert!(!status_is_error(&path, 9999));
+
+        // A control outage can leave the old worker's peer routes usable.
+        fs::write(&path, "pid=4242\nstate=disconnected\n").unwrap();
+        assert!(!status_is_error(&path, 4242));
 
         fs::write(&path, "pid=4242\nstate=connected\n").unwrap();
         assert!(!status_is_error(&path, 4242));

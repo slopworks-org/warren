@@ -306,6 +306,8 @@ fn scenario(s: &Scenario) {
     fs::copy(agent_bin, &test_agent_bin).unwrap();
     let agent_bin = test_agent_bin.to_str().unwrap();
     let dev = Netns::new(&format!("wd{}", s.tag), s.subnet);
+    // This router must carry encrypted application traffic over both IPv4 relay and direct paths.
+    dev.must(&["sysctl", "-qw", "net.ipv6.conf.default.disable_ipv6=1", "net.ipv6.conf.all.disable_ipv6=1"]);
     let hub_ip = format!("{}.1", s.subnet);
     let server_iface = format!("wrs{}", s.tag);
 

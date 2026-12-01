@@ -46,6 +46,22 @@ fn io(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> ServerError {
     move |source| ServerError::Io { what, source }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn occupied_relay_port_reports_the_port_and_config_override() {
+    let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("warren-relay-{}", crate::util::token()));
+    let mut config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
+    config.data_dir.clone_from(&dir);
+    config.wireguard.relay_port = Some(port);
+    let error = run(config).await.unwrap_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(matches!(&error, ServerError::Io { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse));
+    let message = error.to_string();
+    assert!(message.contains(&port.to_string()) && message.contains("wireguard.relay_port"));
+}
+
 fn open_db(config: &Config) -> Result<Db, ServerError> {
     let dir = &config.data_dir;
     std::fs::create_dir_all(dir).map_err(io(format!("creating {}", dir.display())))?;
@@ -111,7 +127,9 @@ pub async fn run(mut config: Config) -> Result<Stop, ServerError> {
         None
     } else {
         let port = config.relay_port();
-        let socket = crate::udp::bind(port).map_err(io("binding blind UDP relay"))?;
+        let socket = crate::udp::bind(port).map_err(io(format!(
+            "binding blind UDP relay on port {port} (set wireguard.relay_port to use another port)"
+        )))?;
         config.wireguard.relay_port = Some(socket.local_addr().map_err(io("reading relay port"))?.port());
         Some(socket)
     };

@@ -114,12 +114,9 @@ fn write_status(status: Option<&mut StatusFile>, saved: &Saved, st: &Status, pro
     kv.push("config_version", saved.tunnel.version.to_string());
     kv.push("pid", std::process::id().to_string());
     kv.push("agent_version", warren_proto::VERSION);
-    #[cfg(target_os = "macos")]
     kv.push("boot_id", status.boot_id());
     kv.push("last_error", &st.last_error);
-    for (ip, direct) in proxy.paths() {
-        kv.push("e2ee_path", format!("{} {}", ip, if direct { "direct" } else { "relay" }));
-    }
+    proxy.record_paths(&mut kv);
     if let Err(e) = status.write_public(kv.encode().as_bytes()) {
         log!(Debug, "cannot write status file", error = e);
     }
@@ -166,6 +163,18 @@ impl TunnelPolicy {
         }
         self.applied = true;
         Ok(())
+    }
+
+    fn verify_trial(&mut self, paths: &Paths, key: &[u8; 32], proxy: &Proxy, generation: Option<&str>) -> Result<()> {
+        self.apply(key, proxy)?;
+        let (lease, config) = poll(&self.desired, 0, selfupdate::update_channel(paths), generation, proxy)?;
+        let config = config.ok_or(Error::BadReply("trial did not receive a live peer policy"))?;
+        if config.relay.is_some() && !self.durable_required {
+            // The previous binary may still need its saved peer routes to recover offline.
+            state::pin_trial_encryption(&paths.config())?;
+            self.durable_required = true;
+        }
+        self.accept(Some(config), lease, paths, key, proxy)
     }
 
     fn accept(
@@ -311,18 +320,16 @@ fn refresh_hub(policy: &TunnelPolicy, last_refresh: &mut Option<Instant>, proxy:
     }
 }
 
-fn initial_status(paths: &Paths, saved: &Saved, proxy: &Proxy, trial: bool) -> (Option<StatusFile>, Status) {
+fn initial_status(paths: &Paths, saved: &Saved, proxy: &Proxy) -> (Option<StatusFile>, Status) {
     let mut status = StatusFile::open(&paths.run_dir)
         .inspect_err(|e| log!(Debug, "cannot open the status directory", error = e))
         .ok();
     let st = Status { state: "starting", last_contact: 0, last_error: String::new() };
-    if !trial {
-        write_status(status.as_mut(), saved, &st, proxy);
-    }
+    write_status(status.as_mut(), saved, &st, proxy);
     (status, st)
 }
 
-pub fn run(args: &Args, install: Option<&Installation>, mut trial: bool, cooldown: Option<String>) -> Result<()> {
+pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: Option<String>) -> Result<()> {
     let mut policy = TunnelPolicy::new(&Saved::load(&args.paths.config())?)?;
     let proxy = Proxy::start()?;
     let key = state::load_key(&args.paths.key())?;
@@ -331,38 +338,47 @@ pub fn run(args: &Args, install: Option<&Installation>, mut trial: bool, cooldow
 
     tunnel::remove_owned(&lan::interface(&saved.interface), state::public_key(&key))?;
     let _watcher = lan::spawn_watcher().map_err(Error::io("starting LAN watcher"))?;
-    let (mut status, mut st) = initial_status(&args.paths, saved, &proxy, trial);
+    let result = if trial {
+        let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
+        policy
+            .verify_trial(&args.paths, &key, &proxy, generation.as_deref())
+            .and_then(|()| update_service::acknowledge_ready())
+    } else {
+        run_loop(args, install, cooldown, &mut policy, &key, &proxy);
+        Ok(())
+    };
+    log!(Info, "stopping; removing interface", iface = policy.desired.interface);
+    let cleared = proxy.clear();
+    policy.interfaces.remove().and(cleared).and(result)
+}
+
+fn run_loop(
+    args: &Args,
+    install: Option<&Installation>,
+    cooldown: Option<String>,
+    policy: &mut TunnelPolicy,
+    key: &[u8; 32],
+    proxy: &Proxy,
+) {
+    let (mut status, mut st) = initial_status(&args.paths, &policy.desired, proxy);
     let mut backoff = 0;
     let mut last_refresh: Option<Instant> = None;
     let mut updates = UpdateSchedule::new(cooldown);
     // The first poll returns at once, so `warren status` shows the
     // connection right after start instead of after the first long-poll.
     let mut first = true;
-    let mut trial_result = Ok(());
-
     while !stopping() {
         policy.persist(&args.paths);
-        if !policy.intact(&proxy) {
-            match policy.apply(&key, &proxy) {
+        if !policy.intact(proxy) {
+            match policy.apply(key, proxy) {
                 Ok(()) => {
                     log!(Info, "tunnel configured", address = policy.desired.tunnel.address);
-                    if trial {
-                        trial_result = update_service::acknowledge_ready();
-                        if trial_result.is_err() {
-                            break;
-                        }
-                        trial = false;
-                    }
                 }
                 Err(e) => {
                     log!(Error, "cannot configure tunnel", error = e);
-                    if trial {
-                        trial_result = Err(e);
-                        break;
-                    }
                     st.state = "error";
                     st.last_error = e.to_string();
-                    write_status(status.as_mut(), &policy.desired, &st, &proxy);
+                    write_status(status.as_mut(), &policy.desired, &st, proxy);
                     sleep(30);
                     continue;
                 }
@@ -375,18 +391,18 @@ pub fn run(args: &Args, install: Option<&Installation>, mut trial: bool, cooldow
         let started = Instant::now();
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
         let channel = selfupdate::update_channel(&args.paths);
-        match poll(saved, wait, channel, generation.as_deref(), &proxy) {
+        match poll(saved, wait, channel, generation.as_deref(), proxy) {
             Ok((lease, result)) => {
                 let unchanged = result.is_none();
                 backoff = 0;
                 st.state = "connected";
                 st.last_contact = log::now();
                 st.last_error.clear();
-                if let Err(e) = policy.accept(result, lease, &args.paths, &key, &proxy) {
+                if let Err(e) = policy.accept(result, lease, &args.paths, key, proxy) {
                     log!(Error, "cannot apply peer policy; restricting tunnel to control", error = e);
                     st.last_error = e.to_string();
                     st.state = "error";
-                    policy.restrict(&key, &proxy);
+                    policy.restrict(key, proxy);
                     backoff = 2;
                 } else if unchanged && wait > 0 && started.elapsed() < MIN_POLL_INTERVAL {
                     sleep(MIN_POLL_INTERVAL.as_secs());
@@ -396,7 +412,7 @@ pub fn run(args: &Args, install: Option<&Installation>, mut trial: bool, cooldow
             Err(_) if stopping() => break,
             Err(e) => {
                 if matches!(e, Error::Server { status: 403, .. }) {
-                    policy.restrict(&key, &proxy);
+                    policy.restrict(key, proxy);
                 }
                 backoff = (backoff * 2).clamp(2, MAX_BACKOFF);
                 st.state = "disconnected";
@@ -414,14 +430,10 @@ pub fn run(args: &Args, install: Option<&Installation>, mut trial: bool, cooldow
             st.last_error = format!("cannot update the agent: {e}");
         }
 
-        refresh_hub(&policy, &mut last_refresh, &proxy);
-        write_status(status.as_mut(), &policy.desired, &st, &proxy);
+        refresh_hub(policy, &mut last_refresh, proxy);
+        write_status(status.as_mut(), &policy.desired, &st, proxy);
         sleep(backoff);
     }
-
-    log!(Info, "stopping; removing interface", iface = policy.desired.interface);
-    let cleared = proxy.clear();
-    policy.interfaces.remove().and(cleared).and(trial_result)
 }
 
 #[cfg(test)]

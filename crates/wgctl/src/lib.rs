@@ -247,6 +247,14 @@ impl Interface {
     pub fn ensure_addresses(&self, addresses: &[AllowedIp], mtu: u32) -> Result<()> {
         // Linux drops IPv6 addresses below MTU 1280 and refuses to add them back at that MTU.
         self.set_link_up(mtu)?;
+        self.set_addresses(addresses)
+    }
+
+    /// Reconciles the addresses of a link whose MTU and administrative state are already set.
+    ///
+    /// # Errors
+    /// When the link disappears or the operating system rejects an address.
+    pub fn set_addresses(&self, addresses: &[AllowedIp]) -> Result<()> {
         let current = self.network_state()?.addresses;
         for address in current.iter().filter(|a| !addresses.contains(a)) {
             self.del_address(*address)?;
@@ -255,6 +263,15 @@ impl Interface {
             self.add_address(*address)?;
         }
         Ok(())
+    }
+
+    /// Whether Linux enables IPv6 on this interface at its current MTU.
+    ///
+    /// # Errors
+    /// When the interface disappears or its IPv6 setting cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn ipv6_enabled(&self) -> Result<bool> {
+        linux::ipv6_enabled(self.index).map_err(|e| Error::new("reading IPv6 setting on", &self.name, e))
     }
 }
 

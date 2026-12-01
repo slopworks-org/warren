@@ -54,6 +54,12 @@ impl Lease {
     }
 }
 
+pub fn status_paths(kv: &warren_proto::Kv) -> impl Iterator<Item = &str> {
+    let expires = kv.get("e2ee_until_ms").and_then(|v| v.parse().ok()).map(Duration::from_millis);
+    let live = !Lease(expires).remaining().is_zero();
+    kv.get_all("e2ee_path").filter(move |_| live)
+}
+
 fn socket(address: &str) -> io::Result<UdpSocket> {
     let s = UdpSocket::bind(address)?;
     s.set_nonblocking(true)?;
@@ -490,13 +496,15 @@ impl Proxy {
         result
     }
 
-    pub fn paths(&self) -> Vec<(Ipv4Addr, bool)> {
+    pub fn record_paths(&self, kv: &mut warren_proto::Kv) {
         let t = self.lock();
-        if !t.live() {
-            return Vec::new();
-        }
+        let Some(deadline) = t.lease.0.filter(|_| t.live()) else { return };
+        kv.push("e2ee_until_ms", deadline.as_millis().to_string());
         let now = Instant::now();
-        t.peers.iter().map(|(ip, p)| (*ip, p.direct.is_some() && p.probe.alive(now))).collect()
+        for (ip, peer) in &t.peers {
+            let path = if peer.direct.is_some() && peer.probe.alive(now) { "direct" } else { "relay" };
+            kv.push("e2ee_path", format!("{ip} {path}"));
+        }
     }
 
     pub fn retarget(&self, server: SocketAddr) {

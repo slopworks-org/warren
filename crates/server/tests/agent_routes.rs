@@ -509,7 +509,7 @@ async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_creden
 }
 
 #[tokio::test]
-async fn unchanged_poll_reissues_evicted_credential_after_coalesced_reenable() {
+async fn only_a_fresh_poll_reissues_an_evicted_credential_after_reenable() {
     let state = state();
     let user = state.db.create_user("owner", "unused", "user").unwrap();
     let id = state.db.create_device(user.id, "agent", &codec::encode_key(&[8; 32]), ip(2), DeviceKind::Agent).unwrap();
@@ -517,7 +517,7 @@ async fn unchanged_poll_reissues_evicted_credential_after_coalesced_reenable() {
     let control = control_router(Arc::clone(&state));
     let original = poll(&control, 2, E2EE_POLL, StatusCode::OK).await;
     let query = format!("{E2EE_POLL}&wait=50&v={}", original.req("version").unwrap());
-    let waiting = poll(&control, 2, &query, StatusCode::OK);
+    let waiting = poll(&control, 2, &query, StatusCode::CONFLICT);
     tokio::pin!(waiting);
     tokio::select! {
         biased;
@@ -528,7 +528,9 @@ async fn unchanged_poll_reissues_evicted_credential_after_coalesced_reenable() {
         state.db.update_device(id, None, Some(enabled)).unwrap();
         state.rebuild().unwrap();
     }
-    let fresh = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap();
+    let conflict = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap();
+    assert_eq!(conflict.get("error"), Some("relay session superseded"));
+    let fresh = poll(&control, 2, E2EE_POLL, StatusCode::OK).await;
     assert_ne!(fresh.req("relay_secret").unwrap(), original.req("relay_secret").unwrap());
     assert_ne!(fresh.req("version").unwrap(), original.req("version").unwrap());
     let query = format!("{E2EE_POLL}&v={}", fresh.req("version").unwrap());

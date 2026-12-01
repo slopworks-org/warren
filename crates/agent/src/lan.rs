@@ -105,6 +105,10 @@ impl Links {
     }
 
     fn listen(&mut self) {
+        if self.peers.is_empty() {
+            self.socket = None;
+            return;
+        }
         let Some((_, source)) = self.interface else { return };
         self.listen_with(|| mesh_probe::socket(source));
     }

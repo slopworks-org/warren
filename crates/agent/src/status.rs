@@ -109,12 +109,11 @@ fn control_status(path: &std::path::Path) {
         println!("Control:    status unavailable");
         return;
     };
-    #[cfg(target_os = "macos")]
-    if !status_is_current(&kv) {
+    if (cfg!(target_os = "macos") || kv.get("boot_id").is_some()) && !status_is_current(&kv) {
         println!("Control:    agent is not running");
         return;
     }
-    for path in kv.get_all("e2ee_path") {
+    for path in crate::relay::status_paths(&kv) {
         if let Some((ip, path)) = path.split_once(' ') {
             println!("E2EE peer:  {ip} via {path}");
         }
@@ -131,7 +130,6 @@ fn control_status(path: &std::path::Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn status_is_current(kv: &Kv) -> bool {
     crate::state::boot_id().is_ok_and(|boot_id| kv.get("boot_id") == Some(boot_id.as_str()))
 }
@@ -144,18 +142,17 @@ pub fn down(args: &Args) -> Result<()> {
         Saved::load(&args.paths.config()).ok()
     };
     let iface = saved.map_or_else(|| args.interface.clone(), |s| s.interface);
-    let public = if args.forget {
-        registration.as_ref().and_then(|r| r.public_key().ok())
-    } else {
-        crate::state::load_key(&args.paths.key()).ok().map(|key| crate::state::public_key(&key))
-    };
-    if let Some(public) = public {
-        for name in [&iface, &crate::lan::interface(&iface)] {
-            if tunnel::remove_owned(name, public)? {
-                println!("Removed interface {name}.");
-            }
+    tunnel::remove_registration(&iface, || {
+        if args.forget {
+            registration
+                .as_ref()
+                .ok_or(Error::NotRegistered)?
+                .public_key()
+                .map_err(Error::io("reading registration key"))
+        } else {
+            crate::state::load_key(&args.paths.key()).map(|key| crate::state::public_key(&key))
         }
-    }
+    })?;
     if let Some(registration) = registration {
         registration.revoke()?;
     }
@@ -164,7 +161,6 @@ pub fn down(args: &Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     #[test]
     fn status_from_another_boot_is_stale() {
         let mut kv = Kv::new();
@@ -223,6 +219,13 @@ mod tests {
         std::fs::write(args.paths.config(), "test config").unwrap();
         std::fs::write(args.paths.key(), "test key").unwrap();
         std::fs::write(args.paths.update_policy(), "on\n").unwrap();
+
+        let mesh = crate::lan::interface(&args.interface);
+        wg::create_wireguard_link(&mesh).unwrap();
+        assert!(down(&args).is_err());
+        assert!(wg::link_index(&mesh).is_some());
+        assert!(args.paths.config().exists() && args.paths.key().exists() && args.paths.update_policy().exists());
+        wg::delete_link(&mesh).unwrap();
 
         let result = down(&args);
         let forgotten =

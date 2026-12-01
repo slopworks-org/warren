@@ -59,6 +59,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn same_hub_policy(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || (self.peers == other.peers && self.acl == other.acl)
+    }
+
     pub(crate) fn active_device(&self, id: i64) -> Option<&Device> {
         self.devices.get(&id).filter(|d| self.device_by_ip.get(&d.address) == Some(&id))
     }
@@ -113,7 +117,6 @@ pub struct AppState {
     pub backend: Backend,
     snapshot: RwLock<Arc<Snapshot>>,
     pub(crate) relay: Mutex<Relay>,
-    installed: RwLock<Option<Arc<Snapshot>>>,
     rebuild_lock: Mutex<()>,
     generation: watch::Sender<u64>,
     stats: RwLock<HashMap<i64, PeerStats>>,
@@ -192,7 +195,6 @@ impl AppState {
             backend,
             snapshot: RwLock::new(Arc::new(Snapshot::default())),
             relay: Mutex::default(),
-            installed: RwLock::default(),
             rebuild_lock: Mutex::new(()),
             generation: watch::Sender::new(0),
             stats: RwLock::new(HashMap::new()),
@@ -289,9 +291,15 @@ impl AppState {
             settings: rows.settings,
             update_channel: rows.server_update_channel,
         };
+        let snap = Arc::new(snap);
         let mut relay = lock(&self.relay);
         relay.retain(&snap);
-        *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snap);
+        let mut published = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if let Backend::Userspace(hub) = &self.backend {
+            hub.publish(Arc::clone(&snap));
+        }
+        *published = snap;
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -335,13 +343,11 @@ impl AppState {
 
     /// Only publish pairings after the hub has installed the corresponding forwarding policy.
     pub(crate) fn policy_installed(&self, snap: &Snapshot) -> bool {
-        !self.backend.has_tunnel()
-            || self
-                .installed
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|s| std::ptr::eq(s.as_ref(), snap) || (s.peers == snap.peers && s.acl == snap.acl))
+        if !self.backend.has_tunnel() {
+            return true;
+        }
+        let installed = lock(&self.relay).installed.clone();
+        installed.is_some_and(|s| s.same_hub_policy(snap))
     }
 
     pub(crate) fn encrypted_config(&self, snap: &Snapshot, d: &Device, secret: [u8; 32]) -> AgentConfig {
@@ -603,13 +609,9 @@ pub async fn apply_task(state: Arc<AppState>) {
     apply_snapshots(
         state.subscribe(),
         || state.snapshot(),
-        |snap| async move {
-            *state.installed.write().unwrap_or_else(PoisonError::into_inner) = None;
-            state.backend.apply(&snap.peers, &snap.acl).await?;
-            *state.installed.write().unwrap_or_else(PoisonError::into_inner) = Some(snap);
-            state.notify_agents();
-            Ok(())
-        },
+        &state.relay,
+        |snap| async move { state.backend.apply(&snap.peers, &snap.acl).await },
+        || state.notify_agents(),
     )
     .await;
 }
@@ -617,19 +619,23 @@ pub async fn apply_task(state: Arc<AppState>) {
 async fn apply_snapshots<F: Future<Output = Result<(), crate::wg::WgError>>>(
     mut rx: watch::Receiver<u64>,
     current: impl Fn() -> Arc<Snapshot>,
+    relay: &Mutex<Relay>,
     mut apply: impl FnMut(Arc<Snapshot>) -> F,
+    notify: impl Fn(),
 ) {
-    let mut applied: Option<Arc<Snapshot>> = None;
     loop {
         let snap = current();
-        let unchanged = applied.as_ref().is_some_and(|a| a.peers == snap.peers && a.acl == snap.acl);
-        if !unchanged {
+        let installed = lock(relay).installed.clone();
+        if !installed.is_some_and(|s| s.same_hub_policy(&snap)) {
+            lock(relay).installed = None;
             match apply(Arc::clone(&snap)).await {
-                Ok(()) => applied = Some(snap),
+                Ok(()) => {
+                    lock(relay).installed = Some(snap);
+                    notify();
+                }
                 Err(e) => {
                     // A backend can fail after changing some of its peers.
                     // Even a return to the last successful snapshot needs applying.
-                    applied = None;
                     tracing::error!(error = %e, "applying tunnel configuration");
                     if matches!(tokio::time::timeout(Duration::from_secs(1), rx.changed()).await, Ok(Err(_))) {
                         return;
@@ -705,13 +711,22 @@ mod tests {
     #[tokio::test]
     async fn transient_backend_failure_retries_without_another_edit() {
         let (sender, receiver) = watch::channel(0);
+        let relay = Mutex::new(Relay::default());
+        let old = Arc::new(Snapshot {
+            peers: vec![PeerSpec { key: [1; 32], ip: Ipv4Addr::LOCALHOST }],
+            ..Snapshot::default()
+        });
+        lock(&relay).installed = Some(old);
+        let desired = Arc::new(Snapshot::default());
         let mut attempts = 0;
         let mut sender = Some(sender);
         let task = apply_snapshots(
             receiver,
-            || Arc::new(Snapshot::default()),
+            || Arc::clone(&desired),
+            &relay,
             |_| {
                 attempts += 1;
+                assert!(lock(&relay).installed.is_none(), "relay authority must stay closed during each attempt");
                 if attempts == 1 {
                     return std::future::ready(Err(crate::wg::WgError::Io {
                         what: "test backend",
@@ -722,8 +737,10 @@ mod tests {
                 sender.take();
                 std::future::ready(Ok(()))
             },
+            || assert!(lock(&relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &desired))),
         );
         tokio::time::timeout(Duration::from_secs(3), task).await.unwrap();
         assert_eq!(attempts, 2);
+        assert!(lock(&relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &desired)));
     }
 }

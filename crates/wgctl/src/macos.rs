@@ -322,43 +322,64 @@ fn owns_host_route(table: &RouteTable, destination: IpAddr, index: u32) -> bool 
     table.static_hosts::<IpAddr>().any(|(ip, iface)| ip == destination && if_index(iface) == Some(index))
 }
 
+fn route_result(op: &str, success: bool, stdout: &str, stderr: &str) -> io::Result<()> {
+    // With -q a successful route mutation has no output.
+    let diagnostic = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+    if success && diagnostic.is_empty() {
+        return Ok(());
+    }
+    let reason = diagnostic
+        .strip_prefix("route: writing to routing socket: ")
+        .or_else(|| diagnostic.strip_prefix("route: write to routing socket: "))
+        .unwrap_or(diagnostic);
+    let kind = match reason {
+        "File exists" => io::ErrorKind::AlreadyExists,
+        "not in table" if op == "delete" => return Ok(()),
+        _ => io::ErrorKind::Other,
+    };
+    Err(io::Error::new(kind, format!("route {op} failed: {diagnostic}")))
+}
+
+fn install_host_route(
+    mut run: impl FnMut(&str) -> io::Result<()>,
+    owns: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    match run("add") {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => run("change")?,
+        result => result?,
+    }
+    if owns()? { Ok(()) } else { Err(io::Error::other("host route does not use the verified interface")) }
+}
+
 pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
     let family = if destination.is_ipv4() { "inet" } else { "inet6" };
     let family_flag = format!("-{family}");
     let host = destination.to_string();
     let source = source.to_string();
-    if present {
-        // Both tunnels own the same IPv4 address. Pin the interface as well
-        // as the source address, or macOS can select the hub's interface.
-        let install = |op| {
-            let real = real_at(index)?;
-            run(
-                "/sbin/route",
-                &["-q", "-n", op, &family_flag, "-host", &host, "-interface", &real, "-ifp", &real, "-ifa", &source],
-            )
-        };
-        install("add").or_else(|_| install("change"))
-    } else {
+    let run = |op: &str| {
         let real = real_at(index)?;
-        // Darwin selects an unscoped route by destination and mask even with -interface.
-        if !owns_host_route(&route_table(family)?, destination, index) {
-            return Ok(());
+        let mut cmd = Command::new("/sbin/route");
+        cmd.args(["-q", "-n", op, &family_flag, "-host", &host, "-interface", &real]);
+        if present {
+            // Both tunnels own the same IPv4 address. Pin both the interface and the source.
+            cmd.args(["-ifp", &real, "-ifa", &source]);
         }
-        // The kernel reports ESRCH as "not in table". Every other failure
-        // must reach the watcher so it retains the route state and retries.
-        let output = Command::new("/sbin/route")
-            .args(["-q", "-n", "delete", &family_flag, "-host", &host, "-interface", &real])
-            .env("LC_ALL", "C")
-            .output()?;
-        deletion_result(output.status.success(), &String::from_utf8_lossy(&output.stderr))
-    }
-}
-
-fn deletion_result(success: bool, stderr: &str) -> io::Result<()> {
-    if success || stderr.lines().any(|line| line.trim() == "route: writing to routing socket: not in table") {
-        Ok(())
+        let output = cmd.env("LC_ALL", "C").output()?;
+        route_result(
+            op,
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        )
+    };
+    let owns = || Ok(owns_host_route(&route_table(family)?, destination, index));
+    if present {
+        install_host_route(run, owns)
+    } else if owns()? {
+        // Darwin selects an unscoped route by destination and mask even with -interface.
+        run("delete")
     } else {
-        Err(io::Error::other(format!("route delete failed: {}", stderr.trim())))
+        Ok(())
     }
 }
 
@@ -390,10 +411,46 @@ mod tests {
 
     #[test]
     fn deletion_distinguishes_absence_from_failure() {
-        assert!(deletion_result(false, "route: writing to routing socket: not in table\n").is_ok());
-        assert!(deletion_result(false, "route: writing to routing socket: Permission denied\n").is_err());
-        assert!(deletion_result(false, "").is_err());
-        assert!(deletion_result(true, "").is_ok());
+        for success in [true, false] {
+            assert!(route_result("delete", success, "", "route: writing to routing socket: not in table\n").is_ok());
+            assert!(
+                route_result(
+                    "delete",
+                    success,
+                    "not in table",
+                    "route: writing to routing socket: Permission denied\n"
+                )
+                .is_err()
+            );
+            assert!(
+                route_result("delete", success, "route: writing to routing socket: Permission denied\n", "").is_err()
+            );
+            assert_eq!(route_result("delete", success, "", "").is_ok(), success);
+        }
+    }
+
+    #[test]
+    fn route_install_changes_only_an_existing_host_and_verifies_the_result() {
+        for success in [true, false] {
+            for (stderr, changed, ok) in [
+                ("route: writing to routing socket: File exists\n", true, true),
+                ("route: writing to routing socket: Permission denied\n", false, false),
+                ("", false, success),
+            ] {
+                for owned in [true, false] {
+                    let mut ops = Vec::new();
+                    let result = install_host_route(
+                        |op| {
+                            ops.push(op.to_owned());
+                            if op == "add" { route_result(op, success, "", stderr) } else { Ok(()) }
+                        },
+                        || Ok(owned),
+                    );
+                    assert_eq!(result.is_ok(), ok && owned);
+                    assert_eq!(ops, if changed { &["add", "change"][..] } else { &["add"] });
+                }
+            }
+        }
     }
 
     #[test]

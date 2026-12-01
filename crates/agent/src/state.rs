@@ -136,6 +136,17 @@ impl Saved {
     }
 }
 
+/// Pin a trial's first negotiation without replacing the rollback binary's configuration.
+pub fn pin_trial_encryption(path: &Path) -> Result<()> {
+    let old = fs::read_to_string(path).map_err(Error::io(format!("reading {}", path.display())))?;
+    let mut text = String::from("e2ee_required=1\n");
+    for line in old.lines().filter(|l| l.split_once('=').is_none_or(|(key, _)| key.trim() != "e2ee_required")) {
+        text.push_str(line);
+        text.push('\n');
+    }
+    write_private(path, text.as_bytes())
+}
+
 /// Atomically writes a file readable only by its owner.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let ctx = || format!("writing {}", path.display());
@@ -170,22 +181,15 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 pub struct StatusFile {
     dir: fs::File,
     published: bool,
-    #[cfg(target_os = "macos")]
     boot_id: String,
 }
 
 impl StatusFile {
     pub fn open(run_dir: &Path) -> Result<Self> {
         let dir = create_public_dirs(run_dir).map_err(Error::io(format!("opening {}", run_dir.display())))?;
-        Ok(Self {
-            dir,
-            published: false,
-            #[cfg(target_os = "macos")]
-            boot_id: boot_id().map_err(Error::io("reading the boot session ID"))?,
-        })
+        Ok(Self { dir, published: false, boot_id: boot_id().map_err(Error::io("reading the boot session ID"))? })
     }
 
-    #[cfg(target_os = "macos")]
     pub fn boot_id(&self) -> &str {
         &self.boot_id
     }
@@ -201,6 +205,11 @@ impl StatusFile {
         self.published = true;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn boot_id() -> io::Result<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|id| id.trim_end().to_owned())
 }
 
 #[cfg(target_os = "macos")]

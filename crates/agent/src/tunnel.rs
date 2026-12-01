@@ -194,7 +194,10 @@ impl Interfaces {
         let Ok(address) = parse_ip(&saved.tunnel.address) else { return false };
         let IpAddr::V4(source) = address.addr else { return false };
         let Some((_, hub)) = self.hub.ready(&[address], saved.mtu) else { return false };
-        let Some((iface, mesh)) = self.mesh.ready(&mesh_addresses(source), mesh_mtu(saved)) else { return false };
+        let Some(link) = &self.mesh.link else { return false };
+        let addresses = mesh_addresses(source);
+        let Ok(addresses) = probe_addresses(&link.iface, &addresses) else { return false };
+        let Some((iface, mesh)) = self.mesh.ready(addresses, mesh_mtu(saved)) else { return false };
         let pinned = saved.tunnel.relay.as_ref().map_or(&[][..], |r| r.peers.as_slice());
         self.hub.matches(&hub, &[])
             && proxy.with_installed(|peers| self.mesh.matches(&mesh, peers))
@@ -288,6 +291,17 @@ fn mesh_addresses(source: Ipv4Addr) -> [AllowedIp; 2] {
     [AllowedIp { addr: source.into(), cidr: 32 }, AllowedIp { addr: mesh_probe::address(source).into(), cidr: 96 }]
 }
 
+#[cfg(target_os = "linux")]
+fn probe_addresses<'a>(iface: &wg::Interface, addresses: &'a [AllowedIp; 2]) -> Result<&'a [AllowedIp]> {
+    Ok(if iface.ipv6_enabled()? { addresses } else { &addresses[..1] })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unnecessary_wraps, reason = "Linux reads the per-interface IPv6 setting")]
+fn probe_addresses<'a>(_: &wg::Interface, addresses: &'a [AllowedIp; 2]) -> Result<&'a [AllowedIp]> {
+    Ok(addresses)
+}
+
 fn mesh_mtu(saved: &Saved) -> u32 {
     if saved.tunnel.relay.is_some() { saved.mtu.min(warren_proto::relay::MTU) } else { saved.mtu }
 }
@@ -317,18 +331,23 @@ fn configure_direct(
     let IpAddr::V4(source) = parse_ip(&saved.tunnel.address)?.addr else {
         return Err(Error::InvalidConfig("mesh requires an IPv4 tunnel address"));
     };
+    iface.set_link_up(mesh_mtu(saved))?;
+    let addresses = mesh_addresses(source);
+    let addresses = probe_addresses(iface, &addresses)?;
+    iface.set_addresses(addresses)?;
     let mut lan_keys = Vec::new();
     let mut peers = Vec::new();
     for peer in &saved.tunnel.lan_peers {
-        let ips = allowed_ips(peer)?;
-        let [AllowedIp { addr: IpAddr::V4(ip), cidr: 32 }] = ips.as_slice() else {
+        let mut allowed = allowed_ips(peer)?;
+        let [AllowedIp { addr: IpAddr::V4(ip), cidr: 32 }] = *allowed.as_slice() else {
             return Err(Error::InvalidConfig("mesh peer must have exactly one IPv4 host address"));
         };
-        let probe_ip = AllowedIp { addr: mesh_probe::address(*ip).into(), cidr: 128 };
-        lan_keys.push(peer_set(peer, vec![ips[0], probe_ip])?);
-        peers.push((peer_key(peer)?, *ip));
+        if addresses.len() == 2 {
+            allowed.push(AllowedIp { addr: mesh_probe::address(ip).into(), cidr: 128 });
+            peers.push((peer_key(peer)?, ip));
+        }
+        lan_keys.push(peer_set(peer, allowed)?);
     }
-    iface.ensure_addresses(&mesh_addresses(source), mesh_mtu(saved))?;
     iface.allow_asymmetric()?;
     links.track(iface, source, peers)?;
     managed.configure(mesh, lan_keys, retained)?;
@@ -373,6 +392,26 @@ pub fn remove_owned(name: &str, public: wg::Key) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Remove a registration's links while the credentials that identify them are still available.
+pub fn remove_registration(hub: &str, public: impl FnOnce() -> Result<wg::Key>) -> Result<()> {
+    let mesh = lan::interface(hub);
+    let names = [hub, &mesh];
+    if names.iter().all(|name| wg::link_index(name).is_none()) {
+        return Ok(());
+    }
+    let public = public()?;
+    for name in names {
+        if remove_owned(name, public)? {
+            println!("Removed interface {name}.");
+        } else if wg::link_index(name).is_some() {
+            return Err(Error::io(format!("verifying ownership of {name}"))(std::io::Error::other(
+                "interface does not match the registration key",
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Age of the most recent handshake with any peer.
