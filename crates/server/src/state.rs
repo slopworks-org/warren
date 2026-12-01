@@ -107,6 +107,7 @@ pub struct AppState {
     /// The WireGuard hub.
     pub backend: Backend,
     snapshot: RwLock<Arc<Snapshot>>,
+    rebuild_lock: Mutex<()>,
     generation: watch::Sender<u64>,
     stats: RwLock<HashMap<i64, PeerStats>>,
     /// HTTP-01 key authorizations by token.
@@ -181,6 +182,7 @@ impl AppState {
             certs,
             backend,
             snapshot: RwLock::new(Arc::new(Snapshot::default())),
+            rebuild_lock: Mutex::new(()),
             generation: watch::Sender::new(0),
             stats: RwLock::new(HashMap::new()),
             acme_challenges: RwLock::new(HashMap::new()),
@@ -216,13 +218,16 @@ impl AppState {
     /// # Errors
     /// On database failure.
     pub fn rebuild(&self) -> Result<(), DbError> {
-        let users: HashMap<i64, User> = self.db.users()?.into_iter().map(|u| (u.id, u)).collect();
-        let roles = self.db.roles()?.into_iter().map(|r| (r.id, r.permissions)).collect();
-        let devices: HashMap<i64, Device> = self.db.devices()?.into_iter().map(|d| (d.id, d)).collect();
-        let groups: HashMap<i64, DeviceGroup> = self.db.device_groups()?.into_iter().map(|g| (g.id, g)).collect();
+        // Keep completed rebuilds in read order without blocking snapshot readers.
+        let _guard = lock(&self.rebuild_lock);
+        let rows = self.db.snapshot_rows()?;
+        let users: HashMap<i64, User> = rows.users.into_iter().map(|u| (u.id, u)).collect();
+        let roles = rows.roles.into_iter().map(|r| (r.id, r.permissions)).collect();
+        let devices: HashMap<i64, Device> = rows.devices.into_iter().map(|d| (d.id, d)).collect();
+        let groups: HashMap<i64, DeviceGroup> = rows.device_groups.into_iter().map(|g| (g.id, g)).collect();
         let mut device_groups: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut group_devices: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (group_id, device_id) in self.db.device_group_members()? {
+        for (group_id, device_id) in rows.device_group_members {
             device_groups.entry(device_id).or_default().push(group_id);
             group_devices.entry(group_id).or_default().push(device_id);
         }
@@ -247,7 +252,7 @@ impl AppState {
             })
             .collect();
         let acl_rules: Vec<Rule> =
-            self.db.acl_rules()?.into_iter().map(|r| Rule { src: r.src, dst: r.dst, ports: r.ports }).collect();
+            rows.acl_rules.into_iter().map(|r| Rule { src: r.src, dst: r.dst, ports: r.ports }).collect();
 
         let snap = Snapshot {
             device_by_ip: devices.values().map(|d| (d.address, d.id)).collect(),
@@ -260,8 +265,8 @@ impl AppState {
             peers,
             acl: Acl::compile(&nodes, &acl_rules),
             route_revisions: Mutex::default(),
-            settings: self.db.settings()?,
-            update_channel: self.db.server_update_channel()?,
+            settings: rows.settings,
+            update_channel: rows.server_update_channel,
         };
         *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snap);
         self.generation.send_modify(|g| *g += 1);
@@ -493,15 +498,37 @@ impl AppState {
 /// Pushes snapshot changes to the WireGuard backend, in order, skipping
 /// snapshots whose peers and ACL equal what was last applied.
 pub async fn apply_task(state: Arc<AppState>) {
-    let mut rx = state.subscribe();
+    let backend = &state.backend;
+    apply_snapshots(
+        state.subscribe(),
+        || state.snapshot(),
+        |snap| async move { backend.apply(&snap.peers, &snap.acl).await },
+    )
+    .await;
+}
+
+async fn apply_snapshots<F: Future<Output = Result<(), crate::wg::WgError>>>(
+    mut rx: watch::Receiver<u64>,
+    current: impl Fn() -> Arc<Snapshot>,
+    mut apply: impl FnMut(Arc<Snapshot>) -> F,
+) {
     let mut applied: Option<Arc<Snapshot>> = None;
     loop {
-        let snap = state.snapshot();
+        let snap = current();
         let unchanged = applied.as_ref().is_some_and(|a| a.peers == snap.peers && a.acl == snap.acl);
         if !unchanged {
-            match state.backend.apply(&snap.peers, &snap.acl).await {
+            match apply(Arc::clone(&snap)).await {
                 Ok(()) => applied = Some(snap),
-                Err(e) => tracing::error!(error = %e, "applying tunnel configuration"),
+                Err(e) => {
+                    // A backend can fail after changing some of its peers.
+                    // Even a return to the last successful snapshot needs applying.
+                    applied = None;
+                    tracing::error!(error = %e, "applying tunnel configuration");
+                    if matches!(tokio::time::timeout(Duration::from_secs(1), rx.changed()).await, Ok(Err(_))) {
+                        return;
+                    }
+                    continue;
+                }
             }
         }
         if rx.changed().await.is_err() {
@@ -561,5 +588,35 @@ pub async fn prune_task(state: Arc<AppState>) {
         if let Err(e) = state.db.prune() {
             tracing::warn!(error = %e, "pruning database");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transient_backend_failure_retries_without_another_edit() {
+        let (sender, receiver) = watch::channel(0);
+        let mut attempts = 0;
+        let mut sender = Some(sender);
+        let task = apply_snapshots(
+            receiver,
+            || Arc::new(Snapshot::default()),
+            |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    return std::future::ready(Err(crate::wg::WgError::Io {
+                        what: "test backend",
+                        source: std::io::ErrorKind::Interrupted.into(),
+                    }));
+                }
+                // Closing the watch lets the worker exit once our backend recovered.
+                sender.take();
+                std::future::ready(Ok(()))
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap();
+        assert_eq!(attempts, 2);
     }
 }

@@ -13,7 +13,7 @@ use instant_acme::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -76,11 +76,32 @@ async fn account(state: &AppState) -> Result<Account, AcmeError> {
     Ok(account)
 }
 
+struct OrderChallenges<'a> {
+    active: &'a RwLock<HashMap<String, String>>,
+    tokens: Vec<String>,
+}
+
+impl OrderChallenges<'_> {
+    fn publish(&mut self, token: String, key: String) {
+        self.active.write().unwrap_or_else(PoisonError::into_inner).insert(token.clone(), key);
+        self.tokens.push(token);
+    }
+}
+
+impl Drop for OrderChallenges<'_> {
+    fn drop(&mut self) {
+        let mut active = self.active.write().unwrap_or_else(PoisonError::into_inner);
+        for token in &self.tokens {
+            active.remove(token);
+        }
+    }
+}
+
 /// Runs one HTTP-01 order for `host` and installs the certificate.
 async fn issue(state: &AppState, account: &Account, host: &str) -> Result<(), AcmeError> {
     let ids = [Identifier::Dns(host.to_string())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await?;
-    let mut tokens = Vec::new();
+    let mut challenges = OrderChallenges { active: &state.acme_challenges, tokens: Vec::new() };
     let mut authzs = order.authorizations();
     while let Some(authz) = authzs.next().await {
         let mut authz = authz?;
@@ -91,15 +112,10 @@ async fn issue(state: &AppState, account: &Account, host: &str) -> Result<(), Ac
             authz.challenge(ChallengeType::Http01).ok_or_else(|| AcmeError::NoChallenge(host.into()))?;
         let token = challenge.token.clone();
         let key_auth = challenge.key_authorization().as_str().to_string();
-        state.acme_challenges.write().unwrap_or_else(PoisonError::into_inner).insert(token.clone(), key_auth);
-        tokens.push(token);
+        challenges.publish(token, key_auth);
         challenge.set_ready().await?;
     }
     let result = finish(&mut order, host).await;
-    let mut challenges = state.acme_challenges.write().unwrap_or_else(PoisonError::into_inner);
-    for t in tokens {
-        challenges.remove(&t);
-    }
     drop(challenges);
     let (chain, key) = result?;
     state.certs.install(host, &chain, &key)?;
@@ -159,5 +175,21 @@ pub async fn task(state: Arc<AppState>) {
         }
         // Re-check hourly.
         tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_order_withdraws_only_its_challenges() {
+        let active = RwLock::new(HashMap::from([("other".to_owned(), "key".to_owned())]));
+        {
+            let mut order = OrderChallenges { active: &active, tokens: Vec::new() };
+            order.publish("pending".to_owned(), "key".to_owned());
+            assert_eq!(active.read().unwrap().len(), 2);
+        }
+        assert_eq!(active.into_inner().unwrap().into_keys().collect::<Vec<_>>(), ["other"]);
     }
 }

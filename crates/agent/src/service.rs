@@ -217,6 +217,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openwrt_defaults_report_a_failed_firewall_commit() {
+        let defaults =
+            include_str!("../../../dist/openwrt/warren.uci-defaults").replace("/etc/init.d/firewall", "true");
+        for (lookup, import, commit, success) in [(0, 1, 1, true), (1, 0, 0, true), (1, 1, 0, false), (1, 0, 1, false)]
+        {
+            let script = format!(
+                r#"uci() {{ case " $* " in *' get '*) return {lookup};; *' import '*) return {import};; *' commit '*) return {commit};; esac; }}
+{defaults}"#
+            );
+            assert_eq!(std::process::Command::new("sh").arg("-c").arg(script).status().unwrap().success(), success);
+        }
+    }
+
+    #[test]
     fn renders_arguments_for_each_service_manager() {
         let args = ["/opt/warren's & tools/agent".to_owned(), "run".into(), "/tmp/%n $a".into()];
         let unit = Manager::Systemd.render(&args, "/tmp/%n");

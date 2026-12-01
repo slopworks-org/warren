@@ -59,7 +59,6 @@ fn exchange(
         }
     }
     let mut s = stream.ok_or(last)?;
-    s.set_read_timeout(Some(READ_SLICE))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
 
     let body = body.unwrap_or("");
@@ -75,6 +74,14 @@ fn exchange(
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
+        if crate::stopping() {
+            return Err(stopped());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no response in time"));
+        }
+        s.set_read_timeout(Some(remaining.min(READ_SLICE)))?;
         match s.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -90,15 +97,7 @@ fn exchange(
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                ) =>
-            {
-                if crate::stopping() {
-                    return Err(stopped());
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no response in time"));
-                }
-            }
+                ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -113,14 +112,23 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
-fn content_length(head: &str) -> Option<usize> {
-    header(head, "content-length").and_then(|v| v.parse().ok())
+fn content_length(head: &str) -> io::Result<Option<usize>> {
+    let Some(value) = header(head, "content-length") else { return Ok(None) };
+    if value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = value.parse()
+    {
+        return Ok(Some(n));
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "invalid content length"))
 }
 
 fn complete(buf: &[u8]) -> bool {
     let Some(end) = header_end(buf) else { return false };
     let head = String::from_utf8_lossy(&buf[..end]);
-    content_length(&head).is_some_and(|n| buf.len() >= end + n)
+    match content_length(&head) {
+        Ok(length) => length.is_some_and(|n| buf.len() - end >= n),
+        Err(_) => true, // Stop reading so parse can report the framing error.
+    }
 }
 
 /// Parses a complete response; a body shorter than its `Content-Length`
@@ -134,7 +142,7 @@ fn parse(buf: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         return Err(bad("unsupported transfer encoding"));
     }
     let mut body = &buf[end..];
-    if let Some(n) = content_length(&head) {
+    if let Some(n) = content_length(&head)? {
         body = body.get(..n).ok_or_else(|| bad("truncated response body"))?;
     }
     Ok((status, body.to_vec()))
@@ -143,6 +151,33 @@ fn parse(buf: &[u8]) -> io::Result<(u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_deadline_applies_while_bytes_are_arriving() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut client, _) = listener.accept().unwrap();
+                client.read_exact(&mut [0; 1]).unwrap();
+                client.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n").unwrap();
+                for byte in b"abc" {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if client.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                }
+            });
+            let result = exchange(&addr, "localhost", "GET", "/", None, Duration::from_millis(40), MAX_RESPONSE);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    #[test]
+    fn an_invalid_declared_length_is_a_framing_error() {
+        assert!(parse(b"HTTP/1.0 200 OK\r\nContent-Length: unknown\r\n\r\n").is_err());
+        assert_eq!(parse(b"HTTP/1.0 200 OK\r\n\r\nabc").unwrap().1, b"abc");
+    }
 
     #[test]
     fn parses_response() {

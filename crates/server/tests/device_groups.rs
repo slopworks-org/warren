@@ -30,6 +30,68 @@ fn make_state() -> Arc<AppState> {
     Arc::new(AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None))
 }
 
+fn file_state(name: &str) -> (Arc<AppState>, PathBuf) {
+    let path = std::env::temp_dir().join(format!("warren-{name}-{}.sqlite", std::process::id()));
+    let mut state = make_state();
+    Arc::get_mut(&mut state).unwrap().db = Db::open(&path).unwrap();
+    (state, path)
+}
+
+#[test]
+fn published_groups_always_have_their_committed_owner() {
+    let (state, path) = file_state("snapshot");
+    let writer = Db::open(&path).unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for n in 0..192 {
+                writer.create_user(&format!("owner-{n}"), "h", "user").unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..96 {
+            state.rebuild().unwrap();
+            let snap = state.snapshot();
+            assert!(snap.groups.values().all(|g| snap.users.contains_key(&g.user_id)));
+        }
+    });
+    drop((state, writer));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn failed_device_patch_preserves_name_and_memberships() {
+    let (state, path) = file_state("device-patch");
+    let db = &state.db;
+    let owner = db.create_user("owner", "h", "user").unwrap().id;
+    db.create_api_token(owner, "test", &sha256_hex(b"owner-token")).unwrap();
+    let device =
+        db.create_device(owner, "router", "key", Ipv4Addr::LOCALHOST, warren_server::db::DeviceKind::Manual).unwrap();
+    let before = db.device_group_members().unwrap();
+    state.rebuild().unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop_rename BEFORE UPDATE OF name ON devices
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )
+        .unwrap();
+    let (status, _) = api_call(
+        &api::router(state.clone()),
+        "owner-token",
+        Method::PATCH,
+        &format!("/devices/{device}"),
+        Some(json!({"group_ids": [], "name": "new"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(db.device(device).unwrap().unwrap().name, "router");
+    assert_eq!(db.device_group_members().unwrap(), before);
+    drop(state);
+    std::fs::remove_file(path).unwrap();
+}
+
 async fn api_call(
     router: &Router,
     token: &str,

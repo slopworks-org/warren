@@ -231,6 +231,59 @@ mod tests {
         Ipv4Addr::new(10, 77, 0, last)
     }
 
+    #[test]
+    fn compiled_pairs_match_the_rule_relation_for_all_small_memberships() {
+        // The bit masks below specify subjects independently of the compiler.
+        // Owners are A,A,B and every subset of two groups is possible per node.
+        for bits in 0_u32..64 {
+            let nodes: Vec<_> = (0_u8..3)
+                .map(|i| Node {
+                    device: i64::from(i + 1),
+                    user: if i == 2 { 2 } else { 1 },
+                    ip: ip(i + 2),
+                    groups: (0_u8..2).filter(|g| bits & (1 << (2 * i + g)) != 0).map(|g| i64::from(g + 1)).collect(),
+                })
+                .collect();
+            let members = |group: u8| {
+                (0_u8..3).filter(|i| bits & (1 << (2 * i + group)) != 0).fold(0_u8, |mask, i| mask | (1 << i))
+            };
+            let subjects = [
+                (Subject::Any, 7),
+                (Subject::User(1), 3),
+                (Subject::User(2), 4),
+                (Subject::Group(1), members(0)),
+                (Subject::Group(2), members(1)),
+                (Subject::Device(1), 1),
+            ];
+            for (src, from) in subjects {
+                for (dst, to) in subjects {
+                    for unrestricted in [true, false] {
+                        let ports =
+                            if unrestricted { vec![] } else { vec![PortSpec { proto: PROTO_TCP, from: 80, to: 81 }] };
+                        let acl = Acl::compile(&nodes, &[Rule { src, dst, ports }]);
+                        for (i, a) in nodes.iter().enumerate() {
+                            for (j, b) in nodes.iter().enumerate() {
+                                let shared = i < 2 && j < 2 && ((bits >> (2 * i)) & (bits >> (2 * j)) & 3 != 0);
+                                let rule = from & (1 << i) != 0 && to & (1 << j) != 0;
+                                for (protocol, port) in [
+                                    (PROTO_TCP, Some(79)),
+                                    (PROTO_TCP, Some(80)),
+                                    (PROTO_TCP, Some(81)),
+                                    (PROTO_UDP, Some(80)),
+                                    (1, None),
+                                ] {
+                                    let matches_port = protocol == PROTO_TCP && matches!(port, Some(80..=81));
+                                    let expected = i != j && (shared || (rule && (unrestricted || matches_port)));
+                                    assert_eq!(acl.allows(a.ip, b.ip, protocol, port), expected);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn nodes() -> Vec<Node> {
         vec![
             Node { device: 1, user: 1, ip: ip(2), groups: BTreeSet::from([1]) },

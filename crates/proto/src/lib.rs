@@ -107,9 +107,7 @@ pub fn agent_asset() -> Option<&'static str> {
 /// Parses `1.2.3` or `v1.2.3`; pre-release and build suffixes are refused.
 #[must_use]
 pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = s.strip_prefix('v').unwrap_or(s).split('.').map(|p| p.parse::<u64>().ok());
-    let v = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(v)
+    strict_core(s.strip_prefix('v').unwrap_or(s))
 }
 
 /// Whether this is a valid release or prerelease version.
@@ -140,10 +138,10 @@ fn decimal(s: &str) -> bool {
 }
 
 fn strict_core(s: &str) -> Option<VersionNumbers> {
-    if !s.split('.').all(decimal) {
-        return None;
-    }
-    parse_version(s)
+    let mut parts = s.split('.');
+    let number = |part: &str| if decimal(part) { part.parse::<u64>().ok() } else { None };
+    let core = (number(parts.next()?)?, number(parts.next()?)?, number(parts.next()?)?);
+    parts.next().is_none().then_some(core)
 }
 
 fn leading_zero(part: &str) -> bool {
@@ -372,6 +370,13 @@ impl AgentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_tags_use_the_same_decimal_grammar_as_the_update_policy() {
+        for value in ["1.2.3", "v1.2.3", "1.02.3", "1.+2.3", "v01.2.3", "1.2", "1.2.3.4"] {
+            assert_eq!(parse_version(value).is_some(), valid_version(value), "{value}");
+        }
+    }
 
     #[test]
     fn agent_config_roundtrip() {

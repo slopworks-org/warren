@@ -16,8 +16,8 @@ const PAGE_BYTES: usize = 64 * 1024;
 const PAGE_FIELDS_BYTES: usize = "route_peers=2\nroute_revision=\nroute_next=\n".len() + 64 + 15;
 
 pub(super) fn row(device: &Device) -> String {
-    // SQLite can reuse a deleted row id. The key fingerprint survives a rename
-    // or address change and keeps the WireGuard key out of the directory.
+    // Keep the existing wire identity across renames, address changes and database
+    // upgrades, without exposing the WireGuard key in the directory.
     let id = codec::hex_encode(&Sha256::digest(device.public_key.as_bytes())[..16]);
     let name = clean_name(&device.name).unwrap_or_default();
     let row = format!("route_peer={id} {} {name}", device.address);

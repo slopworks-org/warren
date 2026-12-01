@@ -21,10 +21,12 @@ fn encode(input: &[u8], table: &[u8; 64], pad: bool) -> String {
 }
 
 fn decode(input: &str, table: &[u8; 64]) -> Option<Vec<u8>> {
-    let input = input.trim_end_matches('=').as_bytes();
-    if input.len() % 4 == 1 {
+    let data = input.trim_end_matches('=');
+    let padding = input.len() - data.len();
+    if data.len() % 4 == 1 || (padding > 0 && (padding > 2 || !input.len().is_multiple_of(4))) {
         return None;
     }
+    let input = data.as_bytes();
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0;
@@ -116,6 +118,20 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_padding_matches_the_final_quantum() {
+        for bytes in [&b""[..], b"a", b"ab", b"abc", b"abcd"] {
+            let encoded = b64_encode(bytes);
+            let bare = encoded.trim_end_matches('=');
+            for count in 0..=4 {
+                let input = format!("{bare}{}", "=".repeat(count));
+                let expected = (count == 0 || input == encoded).then_some(bytes);
+                assert_eq!(b64_decode(&input).as_deref(), expected, "{input:?}");
+                assert_eq!(b64url_decode(&input).as_deref(), expected, "{input:?}");
+            }
+        }
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {
