@@ -8,7 +8,7 @@
 //! one checks it per packet.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -173,12 +173,34 @@ pub struct Acl {
     pub ports: BTreeMap<(Ipv4Addr, Ipv4Addr), BTreeSet<PortSpec>>,
 }
 
-fn matches(s: Subject, n: &Node) -> bool {
-    match s {
-        Subject::Any => true,
-        Subject::User(u) => n.user == u,
-        Subject::Group(g) => n.groups.contains(&g),
-        Subject::Device(d) => n.device == d,
+fn pairs<'a>(sources: &'a [Ipv4Addr], destinations: &'a [Ipv4Addr]) -> impl Iterator<Item = (Ipv4Addr, Ipv4Addr)> + 'a {
+    sources.iter().flat_map(move |&src| destinations.iter().filter(move |&&dst| src != dst).map(move |&dst| (src, dst)))
+}
+
+#[derive(Default)]
+struct OwnerNodes<'a> {
+    nodes: Vec<&'a Node>,
+    by_group: HashMap<i64, Vec<Ipv4Addr>>,
+}
+
+impl OwnerNodes<'_> {
+    fn allow_shared_groups(&self, acl: &mut Acl) {
+        for source in &self.nodes {
+            let groups = || source.groups.iter().map(|group| &self.by_group[group]);
+            // With heavy overlap, checking each owner peer once is cheaper than
+            // reinserting it through each shared membership.
+            if source.groups.len() > 1 && groups().map(Vec::len).sum::<usize>() > self.nodes.len() {
+                for dest in &self.nodes {
+                    if dest.ip != source.ip && !source.groups.is_disjoint(&dest.groups) {
+                        acl.all.insert((source.ip, dest.ip));
+                    }
+                }
+            } else {
+                for group in groups() {
+                    acl.all.extend(pairs(std::slice::from_ref(&source.ip), group));
+                }
+            }
+        }
     }
 }
 
@@ -186,27 +208,47 @@ impl Acl {
     /// Expands shared same-user device groups and `rules` over `nodes`.
     #[must_use]
     pub fn compile(nodes: &[Node], rules: &[Rule]) -> Acl {
-        let mut acl = Acl::default();
-        for a in nodes {
-            for b in nodes
-                .iter()
-                .filter(|b| b.ip != a.ip && b.user == a.user && a.groups.iter().any(|g| b.groups.contains(g)))
-            {
-                acl.all.insert((a.ip, b.ip));
+        let mut owners: HashMap<i64, OwnerNodes> = HashMap::new();
+        // Only index subjects that an actual rule needs.
+        let mut subjects: HashMap<_, Vec<_>> =
+            rules.iter().flat_map(|r| [r.src, r.dst]).map(|s| (s, Vec::new())).collect();
+        for n in nodes {
+            let mut add = |s| {
+                if let Some(ips) = subjects.get_mut(&s) {
+                    ips.push(n.ip);
+                }
+            };
+            add(Subject::Any);
+            add(Subject::User(n.user));
+            add(Subject::Device(n.device));
+            let owner = owners.entry(n.user).or_default();
+            owner.nodes.push(n);
+            for &group in &n.groups {
+                owner.by_group.entry(group).or_default().push(n.ip);
+                add(Subject::Group(group));
             }
         }
-        for r in rules {
-            for a in nodes.iter().filter(|n| matches(r.src, n)) {
-                for b in nodes.iter().filter(|n| n.ip != a.ip && matches(r.dst, n)) {
-                    if r.ports.is_empty() {
-                        acl.all.insert((a.ip, b.ip));
-                    } else {
-                        acl.ports.entry((a.ip, b.ip)).or_default().extend(r.ports.iter().copied());
-                    }
+
+        let mut acl = Acl::default();
+        for owner in owners.values() {
+            owner.allow_shared_groups(&mut acl);
+        }
+        // Rules and group membership independently grant access. The sets remove
+        // repeated contributions, including nodes with overlapping memberships.
+        for rule in rules {
+            let dst = &subjects[&rule.dst];
+            if dst.is_empty() {
+                continue;
+            }
+            let allowed = pairs(&subjects[&rule.src], dst);
+            if rule.ports.is_empty() {
+                acl.all.extend(allowed);
+            } else {
+                for pair in allowed {
+                    acl.ports.entry(pair).or_default().extend(rule.ports.iter().copied());
                 }
             }
         }
-        // Port rules are redundant for pairs that may exchange everything.
         acl.ports.retain(|pair, _| !acl.all.contains(pair));
         acl
     }
