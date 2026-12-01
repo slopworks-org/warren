@@ -136,7 +136,7 @@ impl Saved {
     }
 }
 
-/// Pin a trial's first negotiation without replacing the rollback binary's configuration.
+/// Record the hub's existing encryption requirement without replacing the rollback binary's configuration.
 pub fn pin_trial_encryption(path: &Path) -> Result<()> {
     let old = fs::read_to_string(path).map_err(Error::io(format!("reading {}", path.display())))?;
     let mut text = String::from("e2ee_required=1\n");

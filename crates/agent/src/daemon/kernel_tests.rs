@@ -6,6 +6,7 @@ use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, Saved, TunnelPo
 use crate::state::{public_key, random_bytes};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::sync::Mutex;
 use std::{fs, thread};
@@ -38,6 +39,9 @@ fn peer(secret: u8, endpoint: &str, route: &str) -> PeerConfig {
 }
 
 fn reply(listener: &TcpListener, status: &str, body: &str, before_reply: impl FnOnce()) {
+    let mut socket = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: socket describes the live listener and poll receives exactly one entry.
+    assert_eq!(unsafe { libc::poll(&raw mut socket, 1, 10_000) }, 1, "expected a control poll");
     let (mut client, _) = listener.accept().unwrap();
     for line in BufReader::new(&client).lines() {
         if line.unwrap().is_empty() {
@@ -407,29 +411,46 @@ fn trial_requires_applied_live_policy_and_keeps_the_rollback_routes() {
     assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
     f.policy.desired = f.policy.bootstrap.clone();
 
-    let verify = |policy: &mut TunnelPolicy, paths, status: &str, body: &str| {
+    let verify = |policy: &mut TunnelPolicy, paths, replies: &[(&str, &str)]| {
         thread::scope(|scope| {
-            scope.spawn(|| reply(&f.control, status, body, || {}));
+            scope.spawn(|| {
+                for (status, body) in replies {
+                    reply(&f.control, status, body, || {});
+                }
+            });
             policy.verify_trial(paths, &[7; 32], &f.proxy, None)
         })
     };
-    assert!(verify(&mut f.policy, &f.paths, "204 No Content", "").is_err());
+    assert!(verify(&mut f.policy, &f.paths, &[("204 No Content", "")]).is_err());
     assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
-    let body = f.live.to_kv().encode();
-    let unwritable = Paths { config_dir: config_file.clone(), run_dir: f.paths.run_dir.clone() };
-    assert!(verify(&mut f.policy, &unwritable, "200 OK", &body).is_err());
+    let encrypted = f.live.to_kv().encode();
+    let encrypted_reply = ("200 OK", encrypted.as_str());
+    let plaintext = legacy.to_kv().encode();
+    let legacy_reply = ("200 OK", plaintext.as_str());
+    assert!(verify(&mut f.policy, &f.paths, &[encrypted_reply]).is_err());
+    verify(&mut f.policy, &f.paths, &[legacy_reply]).unwrap();
+    assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
     assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty());
+
+    // The hub can already require encryption when an earlier worker lost the reply before saving its pin.
+    let required = ("426 Upgrade Required", "");
+    f.policy = TunnelPolicy::new(&Saved::load(&config_file).unwrap()).unwrap();
+    let unwritable = Paths { config_dir: config_file.clone(), run_dir: f.paths.run_dir.clone() };
+    assert!(verify(&mut f.policy, &unwritable, &[required, encrypted_reply]).is_err());
+    assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
+    f.policy = TunnelPolicy::new(&Saved::load(&config_file).unwrap()).unwrap();
     let mut broken = f.live.clone();
     broken.peers.clear();
     assert!(matches!(
-        verify(&mut f.policy, &f.paths, "200 OK", &broken.to_kv().encode()),
+        verify(&mut f.policy, &f.paths, &[required, ("200 OK", &broken.to_kv().encode())]),
         Err(crate::error::Error::InvalidConfig("cannot resolve relay host"))
     ));
     let rollback = Saved::load(&config_file).unwrap();
     assert!(rollback.e2ee_required && rollback.tunnel == legacy);
     assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty());
     f.policy = TunnelPolicy::new(&rollback).unwrap();
-    verify(&mut f.policy, &f.paths, "200 OK", &body).unwrap();
+    assert!(verify(&mut f.policy, &f.paths, &[legacy_reply]).is_err());
+    verify(&mut f.policy, &f.paths, &[encrypted_reply]).unwrap();
     assert!(f.policy.intact(&f.proxy));
     assert_eq!(wg::get_device(&f.mesh).unwrap().peers[0].public_key, public_key(&[3; 32]));
     let rollback = Saved::load(&config_file).unwrap();
@@ -470,7 +491,7 @@ fn ipv4_only_mesh_renews_its_peer_routes_without_the_legacy_probe_address() {
 
 #[test]
 #[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
-fn forced_enrollment_retries_cleanup_with_the_original_identity() {
+fn forced_enrollment_verifies_both_interfaces_before_removing_either() {
     let _guard = NETWORK.lock().unwrap();
     let f = Fixture::new();
     let old_config = fs::read(f.paths.config()).unwrap();
@@ -478,23 +499,28 @@ fn forced_enrollment_retries_cleanup_with_the_original_identity() {
     crate::state::store_key(&f.paths.key(), &old_key).unwrap();
     let foreign = [99; 32];
     wg::set_device(&f.mesh, &wg::DeviceSet { private_key: Some(foreign), ..Default::default() }).unwrap();
+    let config_dir = f.paths.config_dir.to_str().unwrap();
     let args = crate::cli::Args::parse(
-        ["up", "--force", "--server", "test", "--token", "test", "--config-dir", f.paths.config_dir.to_str().unwrap()]
+        ["up", "--force", "--server", "test", "--token", "test", "--interface", &f.hub, "--config-dir", config_dir]
             .into_iter()
             .map(str::to_owned),
     )
     .unwrap();
-    let next = Saved { interface: "new-interface".into(), ..f.policy.bootstrap.clone() };
-    let private = [43; 32];
-    assert!(crate::up::save_registration(&args, &next, &private).is_err());
-    assert!(wg::link_index(&f.hub).is_none());
+    assert!(crate::up::prepare_replacement(&args).is_err());
+    assert_eq!(wg::get_device(&f.hub).unwrap().public_key, Some(public_key(&old_key)));
     assert_eq!(wg::get_device(&f.mesh).unwrap().public_key, Some(public_key(&foreign)));
     assert_eq!(fs::read(f.paths.config()).unwrap(), old_config);
     assert_eq!(crate::state::load_key(&f.paths.key()).unwrap(), old_key);
 
     wg::set_device(&f.mesh, &wg::DeviceSet { private_key: Some(old_key), ..Default::default() }).unwrap();
-    crate::up::save_registration(&args, &next, &private).unwrap();
+    crate::up::prepare_replacement(&args).unwrap();
+    assert!(wg::link_index(&f.hub).is_none());
     assert!(wg::link_index(&f.mesh).is_none());
-    assert_eq!(Saved::load(&f.paths.config()).unwrap().interface, next.interface);
-    assert_eq!(crate::state::load_key(&f.paths.key()).unwrap(), private);
+    assert_eq!(fs::read(f.paths.config()).unwrap(), old_config);
+    assert_eq!(crate::state::load_key(&f.paths.key()).unwrap(), old_key);
+
+    fs::write(f.paths.key(), "corrupt").unwrap();
+    assert!(crate::up::prepare_replacement(&args).is_err());
+    fs::remove_file(f.paths.key()).unwrap();
+    assert!(crate::up::prepare_replacement(&args).is_err());
 }

@@ -323,11 +323,12 @@ fn owns_host_route(table: &RouteTable, destination: IpAddr, index: u32) -> bool 
 }
 
 fn route_result(op: &str, success: bool, stdout: &str, stderr: &str) -> io::Result<()> {
-    // With -q a successful route mutation has no output.
-    let diagnostic = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
-    if success && diagnostic.is_empty() {
+    // Darwin can print a mutation summary on stdout even with -q, or a socket error on stderr with exit 0.
+    let stderr = stderr.trim();
+    if success && stderr.is_empty() {
         return Ok(());
     }
+    let diagnostic = if stderr.is_empty() { stdout.trim() } else { stderr };
     let reason = diagnostic
         .strip_prefix("route: writing to routing socket: ")
         .or_else(|| diagnostic.strip_prefix("route: write to routing socket: "))
@@ -409,10 +410,24 @@ pub fn set_forwarding(_: &str, _: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const ADD_STDOUT: &str = "add host 10.77.0.2: gateway utun1\n";
+    const CHANGE_STDOUT: &str = "change host 10.77.0.2: gateway utun1\n";
+    const DELETE_STDOUT: &str = "delete host 10.77.0.2: gateway utun1\n";
+
+    #[test]
+    fn successful_route_mutations_accept_darwin_summaries() {
+        for (op, stdout) in [("add", ADD_STDOUT), ("change", CHANGE_STDOUT), ("delete", DELETE_STDOUT)] {
+            assert!(route_result(op, true, stdout, "").is_ok());
+            assert!(route_result(op, false, stdout, "").is_err());
+            assert!(route_result(op, true, stdout, "route: writing to routing socket: Permission denied\n").is_err());
+        }
+    }
+
     #[test]
     fn deletion_distinguishes_absence_from_failure() {
         for success in [true, false] {
-            assert!(route_result("delete", success, "", "route: writing to routing socket: not in table\n").is_ok());
+            let absent = "route: writing to routing socket: not in table\n";
+            assert!(route_result("delete", success, DELETE_STDOUT, absent).is_ok());
             assert!(
                 route_result(
                     "delete",
@@ -421,9 +436,6 @@ mod tests {
                     "route: writing to routing socket: Permission denied\n"
                 )
                 .is_err()
-            );
-            assert!(
-                route_result("delete", success, "route: writing to routing socket: Permission denied\n", "").is_err()
             );
             assert_eq!(route_result("delete", success, "", "").is_ok(), success);
         }
@@ -442,7 +454,11 @@ mod tests {
                     let result = install_host_route(
                         |op| {
                             ops.push(op.to_owned());
-                            if op == "add" { route_result(op, success, "", stderr) } else { Ok(()) }
+                            if op == "add" {
+                                route_result(op, success, ADD_STDOUT, stderr)
+                            } else {
+                                route_result(op, true, CHANGE_STDOUT, "")
+                            }
                         },
                         || Ok(owned),
                     );

@@ -394,22 +394,30 @@ pub fn remove_owned(name: &str, public: wg::Key) -> Result<bool> {
     Ok(false)
 }
 
-/// Remove a registration's links while the credentials that identify them are still available.
-pub fn remove_registration(hub: &str, public: impl FnOnce() -> Result<wg::Key>) -> Result<()> {
-    let mesh = lan::interface(hub);
-    let names = [hub, &mesh];
-    if names.iter().all(|name| wg::link_index(name).is_none()) {
+/// Verify every affected link before removing any of them with the saved registration key.
+pub fn remove_registration(hubs: &[&str], public: impl FnOnce() -> Result<wg::Key>) -> Result<()> {
+    let names: BTreeSet<_> = hubs.iter().flat_map(|&hub| [hub.to_owned(), lan::interface(hub)]).collect();
+    let mut interfaces = names.iter().filter_map(|name| wg::Interface::lookup(name).ok()).peekable();
+    if interfaces.peek().is_none() {
         return Ok(());
     }
     let public = public()?;
-    for name in names {
-        if remove_owned(name, public)? {
-            println!("Removed interface {name}.");
-        } else if wg::link_index(name).is_some() {
+    let links: Vec<_> = interfaces.map(|iface| Link { iface, public }).collect();
+    for link in &links {
+        if link.device()?.is_none() {
+            let name = link.iface.name();
             return Err(Error::io(format!("verifying ownership of {name}"))(std::io::Error::other(
                 "interface does not match the registration key",
             )));
         }
+    }
+    for link in links {
+        link.remove()?;
+        let name = link.iface.name();
+        if wg::link_index(name).is_some() {
+            return Err(Error::InvalidConfig("an agent interface was replaced during cleanup"));
+        }
+        println!("Removed interface {name}.");
     }
     Ok(())
 }

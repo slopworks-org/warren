@@ -142,7 +142,7 @@ pub fn down(args: &Args) -> Result<()> {
         Saved::load(&args.paths.config()).ok()
     };
     let iface = saved.map_or_else(|| args.interface.clone(), |s| s.interface);
-    tunnel::remove_registration(&iface, || {
+    tunnel::remove_registration(&[&iface], || {
         if args.forget {
             registration
                 .as_ref()

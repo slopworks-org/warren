@@ -82,13 +82,14 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let token = RegToken::parse(token).ok_or_else(|| Error::Usage("malformed token".into()))?;
     let paths = &args.paths;
-    if paths.config().exists() && !args.force {
+    let (addr, host) = register_target(server)?;
+    let _registration = crate::update_service::claim_enrollment(&paths.config_dir)?;
+    if !args.force && paths.config().try_exists().map_err(Error::io("checking for a previous registration"))? {
         return Err(Error::Usage(format!(
             "already registered ({} exists); pass --force to register again",
             paths.config().display()
         )));
     }
-    let (addr, host) = register_target(server)?;
 
     let (private, public) = state::generate_keypair()?;
     let nonce = codec::hex_encode(&state::random_bytes::<16>()?);
@@ -103,6 +104,9 @@ pub fn run(args: &Args) -> Result<()> {
     req.push("e2ee", "1");
     register::sign_request(&token.secret, &mut req);
 
+    if args.force {
+        prepare_replacement(args)?;
+    }
     crate::log!(Info, "registering", server = addr, token = token.id_hex());
     let resp = http::request(&addr, &host, "POST", REGISTER_PATH, Some(&req.encode()), Duration::from_secs(30))
         .map_err(Error::io(format!("contacting {addr}")))?;
@@ -120,7 +124,8 @@ pub fn run(args: &Args) -> Result<()> {
         e2ee_required: true,
     }
     .bootstrap()?;
-    save_registration(args, &saved, &private)?;
+    state::store_key(&paths.key(), &private)?;
+    saved.store(&paths.config())?;
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 
     match tunnel::Interfaces::default().apply(&saved, &private, &std::collections::BTreeSet::new()) {
@@ -137,18 +142,21 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn save_registration(args: &Args, saved: &Saved, private: &[u8; 32]) -> Result<()> {
+/// Finish cleanup before the server can spend the token. A failed cleanup can retry with the old files.
+pub(crate) fn prepare_replacement(args: &Args) -> Result<()> {
     let paths = &args.paths;
-    if args.force {
-        let old = match Saved::load(&paths.config()) {
-            Ok(saved) => saved.interface,
-            Err(Error::NotRegistered) => args.interface.clone(),
-            Err(e) => return Err(e),
-        };
-        tunnel::remove_registration(&old, || state::load_key(&paths.key()).map(|key| state::public_key(&key)))?;
-    }
-    state::store_key(&paths.key(), private)?;
-    saved.store(&paths.config())
+    let old = match Saved::load(&paths.config()) {
+        Ok(saved) => Some(saved.interface),
+        Err(Error::NotRegistered) => None,
+        Err(e) => return Err(e),
+    };
+    let public = match state::load_key(&paths.key()) {
+        Ok(key) => Some(state::public_key(&key)),
+        Err(Error::NotRegistered) if old.is_none() => None,
+        Err(e) => return Err(e),
+    };
+    let hubs = [old.as_deref().unwrap_or(&args.interface), &args.interface];
+    tunnel::remove_registration(&hubs, || public.ok_or(Error::NotRegistered))
 }
 
 #[cfg(test)]

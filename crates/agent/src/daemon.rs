@@ -76,9 +76,13 @@ fn poll(
         proxy.port,
         lan_query(saved),
     );
+    fetch_config(saved, &path, wait)
+}
+
+fn fetch_config(saved: &Saved, path: &str, wait: u64) -> Result<(Lease, Option<AgentConfig>)> {
     let control = &saved.tunnel.control;
     let lease = Lease::from_poll_start();
-    let resp = http::request(control, control, "GET", &path, None, Duration::from_secs(wait + 15))
+    let resp = http::request(control, control, "GET", path, None, Duration::from_secs(wait + 15))
         .map_err(Error::io(format!("polling {control}")))?;
     match resp.status {
         200 => {
@@ -167,10 +171,24 @@ impl TunnelPolicy {
 
     fn verify_trial(&mut self, paths: &Paths, key: &[u8; 32], proxy: &Proxy, generation: Option<&str>) -> Result<()> {
         self.apply(key, proxy)?;
+        if !self.desired.e2ee_required {
+            // Advertising E2EE would permanently exclude the rollback binary, even if the reply is lost.
+            let path = format!("{CONFIG_PATH}?v={}", self.desired.tunnel.version);
+            match fetch_config(&self.desired, &path, 0) {
+                // A previous worker may have lost its encrypted reply after the hub recorded the requirement.
+                Err(Error::Server { status: 426, .. }) => self.desired.e2ee_required = true,
+                result => {
+                    let (lease, config) = result?;
+                    let config = config
+                        .filter(|c| c.relay.is_none())
+                        .ok_or(Error::BadReply("trial did not receive a live legacy policy"))?;
+                    return self.accept(Some(config), lease, paths, key, proxy);
+                }
+            }
+        }
         let (lease, config) = poll(&self.desired, 0, selfupdate::update_channel(paths), generation, proxy)?;
         let config = config.ok_or(Error::BadReply("trial did not receive a live peer policy"))?;
-        if config.relay.is_some() && !self.durable_required {
-            // The previous binary may still need its saved peer routes to recover offline.
+        if !self.durable_required {
             state::pin_trial_encryption(&paths.config())?;
             self.durable_required = true;
         }

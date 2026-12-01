@@ -401,6 +401,67 @@ fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &
     check_audit(admin, &bob);
 }
 
+fn check_legacy_trial(dev: &Netns, admin: &Client, agent_bin: &str, dir: &Path, iface: &str, url: &str) {
+    use warren_proto::{AgentConfig, CONFIG_PATH, Kv, REGISTER_PATH, codec, register};
+
+    let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "legacy" })));
+    let token = register::RegToken::parse(token["token"].as_str().unwrap()).unwrap();
+    let key = [42; 32];
+    let public = x25519_dalek::x25519(key, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let mut request = Kv::new();
+    request.push("token_id", token.id_hex());
+    request.push("pubkey", codec::encode_key(&public));
+    request.push("nonce", "legacy-enrollment");
+    register::sign_request(&token.secret, &mut request);
+    let receipt = must(&["curl", "-fsS", "--data-binary", &request.encode(), &format!("{url}{REGISTER_PATH}")]);
+    let receipt = Kv::parse(&receipt).unwrap();
+    assert!(register::verify_reply(&token.secret, "legacy-enrollment", &receipt));
+    let mut config = AgentConfig::from_kv(&receipt).unwrap().to_kv();
+    config.push("server", url);
+    config.push("interface", iface);
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("agent.conf"), config.encode()).unwrap();
+    let keyfile = dir.join("private.key");
+    fs::write(&keyfile, codec::encode_key(&key)).unwrap();
+    fs::set_permissions(&keyfile, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // EOF on the supervisor pipe fails the trial after the candidate has fetched and applied the live policy.
+    let worker = format!("WARREN_DAEMON_BINARY={agent_bin}");
+    let config_dir = dir.to_str().unwrap();
+    let trial = dev.exec(&["env", &worker, "WARREN_DAEMON_TRIAL=1", agent_bin, "run", "--config-dir", config_dir]);
+    assert!(!trial.status.success());
+    assert_eq!(trial.stdout, b"R", "{}", String::from_utf8_lossy(&trial.stderr));
+    assert!(String::from_utf8_lossy(&trial.stderr).contains("waiting for the supervisor to commit"));
+
+    // Restore the old worker's tunnel from disk and poll with its pre-E2EE wire protocol.
+    let rollback = fs::read_to_string(dir.join("agent.conf")).unwrap();
+    let legacy = AgentConfig::from_kv(&Kv::parse(&rollback).unwrap()).unwrap();
+    let hub = &legacy.peers[0];
+    dev.must(&["ip", "link", "add", iface, "type", "wireguard"]);
+    dev.must(&[
+        "wg",
+        "set",
+        iface,
+        "private-key",
+        keyfile.to_str().unwrap(),
+        "peer",
+        &hub.public_key,
+        "endpoint",
+        &hub.endpoint,
+        "allowed-ips",
+        &hub.allowed_ips.join(","),
+    ]);
+    dev.must(&["ip", "address", "add", &legacy.address, "dev", iface]);
+    dev.must(&["ip", "link", "set", iface, "up"]);
+    let url = format!("http://{}{CONFIG_PATH}?agent=old", legacy.control);
+    let poll = dev.exec(&["curl", "-sS", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", &url]);
+    assert_eq!(poll.stdout, b"200", "{}", String::from_utf8_lossy(&poll.stderr));
+    assert_eq!(rollback, config.encode());
+    let device = format!("/devices/{}", legacy.device_id);
+    assert_eq!(admin.ok("GET", &device, None)["e2ee"], false);
+    admin.ok("DELETE", &device, None);
+}
+
 /// Registers over plain HTTP with a token, then runs the daemon.
 fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_bin: &str) -> Agent {
     let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "router" })));
@@ -420,8 +481,17 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     .map(ToString::to_string)
     .collect();
     let server_url = format!("http://{}.1:{}", s.subnet, s.http_port);
+    check_legacy_trial(dev, admin, agent_bin, &cfg_dir, &iface, &server_url);
     let up = agent_args(&common, &[agent_bin, "up", "--server", &server_url, "--token", token]);
-    let out = dev.exec(&up);
+    let mut force = up.clone();
+    force.push("--force");
+    dev.must(&["wg", "set", &iface, "private-key", "/dev/null"]);
+    let refused = dev.exec(&force);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("does not match the registration key"));
+    assert_eq!(admin.ok("GET", "/devices", None), json!([]));
+    dev.must(&["wg", "set", &iface, "private-key", cfg_dir.join("private.key").to_str().unwrap()]);
+    let out = dev.exec(&force);
     let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "warren up: {output}");
     assert!(!dev.exec(&up).status.success(), "a second `up` without --force must fail");
@@ -455,6 +525,9 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     assert!(status.contains("Version:    v") && status.contains("Automatic and dashboard updates:"), "{status}");
     assert!(status.contains(&addr) && status.contains("Handshake:"), "status output: {status}");
     assert!(status.contains("Control:    connected"), "first poll is immediate: {status}");
+    let busy = dev.exec(&force);
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("another Warren process is using this registration"));
     assert_eq!(fs::metadata(agent_dir.join("runtime")).unwrap().permissions().mode() & 0o777, 0o755);
     assert_status_permissions(&agent_dir.join("runtime/run"), 0o755);
     let unprivileged = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", agent_bin, "status"];
