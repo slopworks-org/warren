@@ -9,7 +9,7 @@ internal object WireGuard {
     external fun socket(mesh: Boolean, ipv6: Boolean): Int
     external fun lanPort(): Int
     external fun setHub(config: String): Boolean
-    external fun setLan(config: String, ips: String, deadlineNanos: Long): Boolean
+    external fun setLan(config: String, ips: String, deadlineNanos: Long, relay: String): Boolean
     external fun directPaths(): String
     external fun close()
 }

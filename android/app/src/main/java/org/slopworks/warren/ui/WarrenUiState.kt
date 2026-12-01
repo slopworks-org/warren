@@ -68,7 +68,7 @@ sealed interface WarrenRoutes {
 
 /** [id] is a unique, stable key within a route snapshot. */
 @Immutable
-data class WarrenPeer(val id: String, val name: String?, val address: String, val path: WarrenPath)
+data class WarrenPeer(val id: String, val name: String?, val address: String, val path: WarrenPath, val encrypted: Boolean = false)
 
 enum class WarrenPath {
     DIRECT,

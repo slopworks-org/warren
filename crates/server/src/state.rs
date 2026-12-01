@@ -10,6 +10,7 @@ use crate::auth::RateLimiter;
 use crate::config::{Config, Net4};
 use crate::db::{AuditEntry, Db, DbError, Device, DeviceGroup, Settings, User};
 use crate::lan::{self, LanReport, Seen};
+use crate::relay::Relay;
 use crate::tls::CertStore;
 use crate::util::{fnv64, now};
 use crate::wg::{Backend, PeerSpec, PeerStats};
@@ -43,7 +44,7 @@ pub struct Snapshot {
     pub device_groups: HashMap<i64, Vec<i64>>,
     /// Sorted device ids per group.
     pub group_devices: HashMap<i64, Vec<i64>>,
-    /// Device id by tunnel address.
+    /// Active device id by tunnel address.
     pub device_by_ip: HashMap<Ipv4Addr, i64>,
     /// Enabled devices, for the hub.
     pub peers: Vec<PeerSpec>,
@@ -59,7 +60,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn active_device(&self, id: i64) -> Option<&Device> {
-        self.devices.get(&id).filter(|d| d.enabled && self.users.get(&d.user_id).is_some_and(|u| !u.disabled))
+        self.devices.get(&id).filter(|d| self.device_by_ip.get(&d.address) == Some(&id))
     }
 
     pub(crate) fn active_device_at(&self, ip: Ipv4Addr) -> Option<&Device> {
@@ -111,6 +112,8 @@ pub struct AppState {
     /// The WireGuard hub.
     pub backend: Backend,
     snapshot: RwLock<Arc<Snapshot>>,
+    pub(crate) relay: Mutex<Relay>,
+    installed: RwLock<Option<Arc<Snapshot>>>,
     rebuild_lock: Mutex<()>,
     generation: watch::Sender<u64>,
     stats: RwLock<HashMap<i64, PeerStats>>,
@@ -139,6 +142,8 @@ pub struct DeviceView {
     /// Stored fields.
     #[serde(flatten)]
     pub device: Device,
+    /// Number of active device pairs for which the hub requires end-to-end encryption.
+    pub e2ee_peer_count: usize,
     /// Latest stable release for a device running the agent.
     pub agent_latest_version: Option<String>,
     /// Whether a newer release exists for the reported version.
@@ -186,6 +191,8 @@ impl AppState {
             certs,
             backend,
             snapshot: RwLock::new(Arc::new(Snapshot::default())),
+            relay: Mutex::default(),
+            installed: RwLock::default(),
             rebuild_lock: Mutex::new(()),
             generation: watch::Sender::new(0),
             stats: RwLock::new(HashMap::new()),
@@ -236,30 +243,40 @@ impl AppState {
             group_devices.entry(group_id).or_default().push(device_id);
         }
 
-        // Devices of blocked users drop off the hub along with disabled ones.
-        let active = |d: &&Device| d.enabled && users.get(&d.user_id).is_some_and(|u| !u.disabled);
-        let mut peers: Vec<PeerSpec> = devices
-            .values()
-            .filter(active)
-            .filter_map(|d| Some(PeerSpec { key: codec::decode_key(&d.public_key)?, ip: d.address }))
-            .collect();
-        // A stable order lets the apply task recognize an unchanged peer set.
-        peers.sort_by_key(|p| p.ip);
-        let nodes: Vec<Node> = devices
-            .values()
-            .filter(active)
-            .map(|d| Node {
+        let mut peers = Vec::new();
+        let mut nodes = Vec::new();
+        let mut capable = HashSet::new();
+        let mut device_by_ip = HashMap::new();
+        for d in devices.values().filter(|d| d.enabled && users.get(&d.user_id).is_some_and(|u| !u.disabled)) {
+            let Some(key) = self.device_key(&d.public_key) else {
+                tracing::warn!(device_id = d.id, address = %d.address, "excluding device with invalid stored public key");
+                continue;
+            };
+            peers.push(PeerSpec { key, ip: d.address });
+            nodes.push(Node {
                 device: d.id,
                 user: d.user_id,
                 ip: d.address,
                 groups: device_groups.get(&d.id).map_or_else(BTreeSet::new, |ids| ids.iter().copied().collect()),
-            })
-            .collect();
+            });
+            device_by_ip.insert(d.address, d.id);
+            if d.e2ee {
+                capable.insert(d.address);
+            }
+        }
+        // A stable order lets the apply task recognize an unchanged peer set.
+        peers.sort_by_key(|p| p.ip);
         let acl_rules: Vec<Rule> =
             rows.acl_rules.into_iter().map(|r| Rule { src: r.src, dst: r.dst, ports: r.ports }).collect();
-
+        let mut acl = Acl::compile(&nodes, &acl_rules);
+        acl.e2ee = acl
+            .all
+            .iter()
+            .copied()
+            .filter(|(a, b)| capable.contains(a) && capable.contains(b) && acl.all.contains(&(*b, *a)))
+            .collect();
         let snap = Snapshot {
-            device_by_ip: devices.values().map(|d| (d.address, d.id)).collect(),
+            device_by_ip,
             users,
             roles,
             devices,
@@ -267,11 +284,13 @@ impl AppState {
             device_groups,
             group_devices,
             peers,
-            acl: Acl::compile(&nodes, &acl_rules),
+            acl,
             route_revisions: Mutex::default(),
             settings: rows.settings,
             update_channel: rows.server_update_channel,
         };
+        let mut relay = lock(&self.relay);
+        relay.retain(&snap);
         *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snap);
         self.generation.send_modify(|g| *g += 1);
         Ok(())
@@ -295,10 +314,82 @@ impl AppState {
         Ok(store(addr)?)
     }
 
+    pub(crate) fn device_key(&self, encoded: &str) -> Option<[u8; 32]> {
+        let key = codec::decode_key(encoded)?;
+        // WireGuard generates canonical field elements below 2^255 - 19.
+        // Multiplication by any clamped scalar maps every low-order input to zero.
+        let mut prime = [0xff; 32];
+        prime[0] = 0xed;
+        prime[31] = 0x7f;
+        (encoded != self.server_public_key
+            && key.iter().rev().lt(prime.iter().rev())
+            && x25519_dalek::x25519([0x42; 32], key) != [0; 32])
+            .then_some(key)
+    }
+
     /// The desired tunnel state for one device, as served to its agent.
     #[must_use]
     pub fn agent_config(&self, snap: &Snapshot, d: &Device) -> AgentConfig {
         self.build_agent_config(d, self.lan_peers(snap, d))
+    }
+
+    /// Only publish pairings after the hub has installed the corresponding forwarding policy.
+    pub(crate) fn policy_installed(&self, snap: &Snapshot) -> bool {
+        !self.backend.has_tunnel()
+            || self
+                .installed
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|s| std::ptr::eq(s.as_ref(), snap) || (s.peers == snap.peers && s.acl == snap.acl))
+    }
+
+    pub(crate) fn encrypted_config(&self, snap: &Snapshot, d: &Device, secret: [u8; 32]) -> AgentConfig {
+        let mut cfg = self.agent_config(snap, d);
+        let mut direct = HashMap::new();
+        let reports = self.lan_reports.read().unwrap_or_else(PoisonError::into_inner);
+        cfg.lan_peers.retain(|p| {
+            let Some(ip) = p.host_ip() else {
+                return false;
+            };
+            if !snap.acl.e2ee.contains(&(d.address, ip)) {
+                return true;
+            }
+            if let Some(port) =
+                snap.device_by_ip.get(&ip).and_then(|id| reports.get(id)).map(|r| r.direct_port).filter(|p| *p != 0)
+                && let Ok(mut addr) = p.endpoint.parse::<std::net::SocketAddrV4>()
+            {
+                addr.set_port(port);
+                direct.insert(ip, addr.to_string());
+            }
+            false
+        });
+        let mut hub_ips = Vec::new();
+        let mut peers = Vec::new();
+        for other in snap.device_by_ip.values().filter(|&&id| id != d.id).filter_map(|id| snap.devices.get(id)) {
+            let ip = other.address;
+            if snap.acl.e2ee.contains(&(d.address, ip)) {
+                peers.push(PeerConfig {
+                    public_key: other.public_key.clone(),
+                    endpoint: direct.remove(&ip).unwrap_or_default(),
+                    allowed_ips: vec![format!("{ip}/32")],
+                    // The shared relay binding and direct probes maintain NAT.
+                    // Let the first application sender initiate the WireGuard handshake.
+                    keepalive: 0,
+                });
+            } else if [(d.address, ip), (ip, d.address)]
+                .iter()
+                .any(|pair| snap.acl.all.contains(pair) || snap.acl.ports.contains_key(pair))
+            {
+                hub_ips.push(ip);
+            }
+        }
+        hub_ips.sort_unstable();
+        peers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+        cfg.relay = Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, hub_ips });
+        cfg.version = 0;
+        cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
+        cfg
     }
 
     // The signed enrollment receipt only bootstraps the hub connection.
@@ -320,6 +411,7 @@ impl AppState {
                 keepalive: DEFAULT_KEEPALIVE,
             }],
             lan_peers,
+            relay: None,
             update: String::new(),
             update_generation: None,
         };
@@ -467,6 +559,11 @@ impl AppState {
             .as_ref()
             .is_some_and(|version| warren_proto::is_update_available(d.update_channel, version, &d.agent_version));
         DeviceView {
+            e2ee_peer_count: snap
+                .acl
+                .e2ee
+                .range((d.address, Ipv4Addr::UNSPECIFIED)..=(d.address, Ipv4Addr::BROADCAST))
+                .count(),
             owner: snap.users.get(&d.user_id).map(|u| u.username.clone()).unwrap_or_default(),
             group_ids: snap.device_groups.get(&d.id).cloned().unwrap_or_default(),
             online: d.enabled && Self::recent(s),
@@ -502,11 +599,17 @@ impl AppState {
 /// Pushes snapshot changes to the WireGuard backend, in order, skipping
 /// snapshots whose peers and ACL equal what was last applied.
 pub async fn apply_task(state: Arc<AppState>) {
-    let backend = &state.backend;
+    let state = &*state;
     apply_snapshots(
         state.subscribe(),
         || state.snapshot(),
-        |snap| async move { backend.apply(&snap.peers, &snap.acl).await },
+        |snap| async move {
+            *state.installed.write().unwrap_or_else(PoisonError::into_inner) = None;
+            state.backend.apply(&snap.peers, &snap.acl).await?;
+            *state.installed.write().unwrap_or_else(PoisonError::into_inner) = Some(snap);
+            state.notify_agents();
+            Ok(())
+        },
     )
     .await;
 }

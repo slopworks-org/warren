@@ -55,7 +55,7 @@ class TunnelRetryTest {
                 attempt = {
                     usedProfiles.add(profile)
                     try {
-                        AgentClient.poll(profile.config, 0, emptyList(), 0) {
+                        AgentClient.poll(profile.config, 0, emptyList(), 0, TEST_RELAY_SESSION) {
                             forwarding = false
                             withdrawn++
                         }

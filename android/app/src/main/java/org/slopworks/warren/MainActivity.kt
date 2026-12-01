@@ -168,7 +168,7 @@ internal data class Screen(
                 peer.direct && peer.wifi -> WarrenPath.DIRECT_WIFI
                 peer.direct -> WarrenPath.DIRECT
                 else -> WarrenPath.RELAY
-            })
+            }, encrypted = peer.encrypted)
         }
         return WarrenUiState.Home(
             status = vpn.phase,

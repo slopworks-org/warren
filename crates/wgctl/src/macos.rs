@@ -6,7 +6,8 @@
 //! its configuration socket at `/var/run/wireguard/utunN.sock`. Addresses and
 //! routes go through `ifconfig` and `route`.
 
-use crate::{AllowedIp, DeviceInfo, DeviceSet, if_index, uapi};
+use crate::{AllowedIp, DeviceInfo, DeviceSet, NetworkState, if_index, uapi};
+use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -37,6 +38,14 @@ fn real_name(name: &str) -> Option<String> {
 
 fn real(name: &str) -> io::Result<String> {
     real_name(name).ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))
+}
+
+fn real_at(index: u32) -> io::Result<String> {
+    let real = crate::if_name(index)?;
+    if !real.starts_with("utun") || !socket(&real).exists() {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    Ok(real)
 }
 
 fn run(prog: &str, args: &[&str]) -> io::Result<()> {
@@ -85,12 +94,19 @@ pub fn create_wireguard_link(name: &str) -> io::Result<()> {
 }
 
 pub fn delete_link(name: &str) -> io::Result<()> {
-    let real = real(name)?;
+    let index = link_index(name).ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?;
+    delete_link_at(name, index)
+}
+
+pub fn delete_link_at(name: &str, index: u32) -> io::Result<()> {
+    let real = real_at(index)?;
     // wireguard-go watches its socket and shuts down when it disappears.
     std::fs::remove_file(socket(&real))?;
-    let _ = std::fs::remove_file(name_file(name));
+    if std::fs::read_to_string(name_file(name)).is_ok_and(|s| s.trim() == real) {
+        let _ = std::fs::remove_file(name_file(name));
+    }
     for _ in 0..50 {
-        if if_index(&real).is_none() {
+        if if_index(&real) != Some(index) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -98,8 +114,8 @@ pub fn delete_link(name: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::TimedOut, format!("{real} is still present")))
 }
 
-pub fn set_link_up(name: &str, mtu: u32) -> io::Result<()> {
-    run("/sbin/ifconfig", &[&real(name)?, "mtu", &mtu.to_string(), "up"])
+pub fn set_link_up(index: u32, mtu: u32) -> io::Result<()> {
+    run("/sbin/ifconfig", &[&real_at(index)?, "mtu", &mtu.to_string(), "up"])
 }
 
 fn prefix_len(mask: IpAddr) -> u8 {
@@ -134,14 +150,18 @@ unsafe fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
     }
 }
 
-pub fn list_addresses(name: &str) -> io::Result<Vec<AllowedIp>> {
-    let real = real(name)?;
+pub fn network_state(index: u32) -> io::Result<NetworkState> {
+    read_network_state(&real_at(index)?, index)
+}
+
+fn read_network_state(real: &str, index: u32) -> io::Result<NetworkState> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs writes a list head to `head`, freed below.
     if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let mut out = Vec::new();
+    let mut link = None;
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: `cur` is a node of the list getifaddrs returned, which
@@ -151,6 +171,19 @@ pub fn list_addresses(name: &str) -> io::Result<Vec<AllowedIp>> {
             let ifa = &*cur;
             cur = ifa.ifa_next;
             if CStr::from_ptr(ifa.ifa_name).to_bytes() != real.as_bytes() {
+                continue;
+            }
+            if !ifa.ifa_addr.is_null()
+                && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_LINK
+                && !ifa.ifa_data.is_null()
+            {
+                // AF_LINK entries carry a sockaddr_dl and the interface's if_data.
+                if u32::from((*ifa.ifa_addr.cast::<libc::sockaddr_dl>()).sdl_index) == index {
+                    link = Some((
+                        ifa.ifa_flags & libc::IFF_UP.unsigned_abs() != 0,
+                        (*ifa.ifa_data.cast::<libc::if_data>()).ifi_mtu,
+                    ));
+                }
                 continue;
             }
             let (Some(addr), Some(mask)) = (sockaddr_ip(ifa.ifa_addr), sockaddr_ip(ifa.ifa_netmask)) else {
@@ -164,7 +197,8 @@ pub fn list_addresses(name: &str) -> io::Result<Vec<AllowedIp>> {
     }
     // SAFETY: `head` came from a successful getifaddrs and is freed once.
     unsafe { libc::freeifaddrs(head) };
-    Ok(out)
+    let (up, mtu) = link.ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?;
+    Ok(NetworkState { up, mtu, addresses: out })
 }
 
 /// The network of `a`: its address with the host bits cleared.
@@ -184,15 +218,15 @@ fn family(a: AllowedIp) -> &'static str {
     if a.addr.is_ipv4() { "inet" } else { "inet6" }
 }
 
-fn route(op: &str, a: AllowedIp, real: &str) -> io::Result<()> {
+fn route(op: &str, a: AllowedIp, index: u32) -> io::Result<()> {
     let net = network(a).to_string();
-    run("/sbin/route", &["-q", "-n", op, &format!("-{}", family(a)), &net, "-interface", real])
+    run("/sbin/route", &["-q", "-n", op, &format!("-{}", family(a)), &net, "-interface", &real_at(index)?])
 }
 
 /// Adds `a` and, as Linux does on its own, a route to its network: a utun
 /// is point-to-point, so macOS adds none.
-pub fn add_address(name: &str, a: AllowedIp) -> io::Result<()> {
-    let real = real(name)?;
+pub fn add_address(index: u32, a: AllowedIp) -> io::Result<()> {
+    let real = real_at(index)?;
     let ip = a.addr.to_string();
     let with_prefix = a.to_string();
     if a.addr.is_ipv4() {
@@ -201,48 +235,119 @@ pub fn add_address(name: &str, a: AllowedIp) -> io::Result<()> {
         run("/sbin/ifconfig", &[&real, "inet6", &with_prefix, "alias"])?;
     }
     if a.cidr < if a.addr.is_ipv4() { 32 } else { 128 } {
-        let _ = route("delete", a, &real);
-        route("add", a, &real)?;
+        let _ = route("delete", a, index);
+        route("add", a, index)?;
     }
     Ok(())
 }
 
-pub fn del_address(name: &str, a: AllowedIp) -> io::Result<()> {
-    let real = real(name)?;
-    let _ = route("delete", a, &real);
-    run("/sbin/ifconfig", &[&real, family(a), &a.addr.to_string(), "-alias"])
+pub fn del_address(index: u32, a: AllowedIp) -> io::Result<()> {
+    let _ = route("delete", a, index);
+    run("/sbin/ifconfig", &[&real_at(index)?, family(a), &a.addr.to_string(), "-alias"])
 }
 
 pub fn get_device(name: &str) -> io::Result<DeviceInfo> {
-    uapi::get_device(&socket(&real(name)?))
+    uapi::get_device(&socket(&real(name)?), None)
+}
+
+pub fn get_device_at(_: &str, index: u32, public_key: fn(&crate::Key) -> crate::Key) -> io::Result<DeviceInfo> {
+    uapi::get_device(&socket(&real_at(index)?), Some(public_key))
 }
 
 pub fn set_device(name: &str, set: &DeviceSet) -> io::Result<()> {
     uapi::set_device(&socket(&real(name)?), set)
 }
 
-pub fn host_route(name: &str, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
-    let real = real(name)?;
-    let family = if destination.is_ipv4() { "-inet" } else { "-inet6" };
-    let destination = destination.to_string();
+pub fn set_device_at(_: &str, index: u32, set: &DeviceSet) -> io::Result<()> {
+    uapi::set_device(&socket(&real_at(index)?), set)
+}
+
+pub fn host_routes(index: u32) -> io::Result<BTreeSet<Ipv4Addr>> {
+    let real = real_at(index)?;
+    let table = route_table("inet")?;
+    Ok(table.static_hosts().filter_map(|(ip, iface)| (iface == real).then_some(ip)).collect())
+}
+
+fn route_table(family: &str) -> io::Result<RouteTable> {
+    let output = Command::new("/usr/sbin/netstat").args(["-nrW", "-f", family]).env("LC_ALL", "C").output()?;
+    RouteTable::parse(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+struct RouteTable {
+    rows: String,
+    destination: usize,
+    flags: usize,
+    netif: usize,
+}
+
+impl RouteTable {
+    fn parse(success: bool, stdout: &str, stderr: &str) -> io::Result<Self> {
+        // netstat can report a denied routing-table read on stderr and still exit successfully.
+        if !stderr.is_empty() {
+            return Err(io::Error::other(stderr.trim_end().to_owned()));
+        }
+        if !success {
+            return Err(io::Error::other("netstat failed"));
+        }
+        let mut rows = stdout.split_inclusive('\n');
+        let (destination, flags, netif) = rows
+            .find_map(|line| {
+                let column = |name| line.split_whitespace().position(|field| field == name);
+                Some((column("Destination")?, column("Flags")?, column("Netif")?))
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing netstat routing table header"))?;
+        Ok(Self { rows: rows.collect(), destination, flags, netif })
+    }
+
+    fn static_hosts<A: std::str::FromStr>(&self) -> impl Iterator<Item = (A, &str)> {
+        self.rows.lines().filter_map(|line| {
+            let field = |index| line.split_whitespace().nth(index);
+            let flags = field(self.flags)?;
+            // Interface-scoped entries cannot pin traffic from an unbound application.
+            if flags.contains('U') && flags.contains('H') && flags.contains('S') && !flags.contains('I') {
+                let ip = field(self.destination)?.split('%').next()?.parse().ok()?;
+                Some((ip, field(self.netif)?))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn owns_host_route(table: &RouteTable, destination: IpAddr, index: u32) -> bool {
+    table.static_hosts::<IpAddr>().any(|(ip, iface)| ip == destination && if_index(iface) == Some(index))
+}
+
+pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
+    let family = if destination.is_ipv4() { "inet" } else { "inet6" };
+    let family_flag = format!("-{family}");
+    let host = destination.to_string();
     let source = source.to_string();
     if present {
         // Both tunnels own the same IPv4 address. Pin the interface as well
         // as the source address, or macOS can select the hub's interface.
-        let args =
-            ["-q", "-n", "add", family, "-host", &destination, "-interface", &real, "-ifp", &real, "-ifa", &source];
-        if run("/sbin/route", &args).is_ok() {
-            Ok(())
-        } else {
-            let mut change = args;
-            change[2] = "change";
-            run("/sbin/route", &change)
-        }
+        let install = |op| {
+            let real = real_at(index)?;
+            run(
+                "/sbin/route",
+                &["-q", "-n", op, &family_flag, "-host", &host, "-interface", &real, "-ifp", &real, "-ifa", &source],
+            )
+        };
+        install("add").or_else(|_| install("change"))
     } else {
+        let real = real_at(index)?;
+        // Darwin selects an unscoped route by destination and mask even with -interface.
+        if !owns_host_route(&route_table(family)?, destination, index) {
+            return Ok(());
+        }
         // The kernel reports ESRCH as "not in table". Every other failure
         // must reach the watcher so it retains the route state and retries.
         let output = Command::new("/sbin/route")
-            .args(["-q", "-n", "delete", family, "-host", &destination, "-interface", &real])
+            .args(["-q", "-n", "delete", &family_flag, "-host", &host, "-interface", &real])
             .env("LC_ALL", "C")
             .output()?;
         deletion_result(output.status.success(), &String::from_utf8_lossy(&output.stderr))
@@ -257,8 +362,8 @@ fn deletion_result(success: bool, stderr: &str) -> io::Result<()> {
     }
 }
 
-pub fn routes_to(name: &str, destination: IpAddr) -> io::Result<bool> {
-    let real = real(name)?;
+pub fn routes_to(index: u32, destination: IpAddr) -> io::Result<bool> {
+    let real = real_at(index)?;
     let family = if destination.is_ipv4() { "-inet" } else { "-inet6" };
     let output = Command::new("/sbin/route").args(["-n", "get", family, &destination.to_string()]).output()?;
     if !output.status.success() {
@@ -270,7 +375,7 @@ pub fn routes_to(name: &str, destination: IpAddr) -> io::Result<bool> {
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "shared platform interface returns I/O failures on Linux")]
-pub fn allow_asymmetric(_: &str) -> io::Result<()> {
+pub fn allow_asymmetric(_: u32) -> io::Result<()> {
     // macOS does not apply Linux's per-interface IPv4 reverse path filter.
     Ok(())
 }
@@ -307,5 +412,69 @@ mod tests {
     fn missing_interface_is_not_found() {
         assert_eq!(link_index("warren-test-none"), None);
         assert_eq!(real("warren-test-none").unwrap_err().raw_os_error(), Some(libc::ENODEV));
+    }
+
+    #[test]
+    fn network_state_requires_the_matching_kernel_index() {
+        let index = if_index("lo0").unwrap();
+        let state = read_network_state("lo0", index).unwrap();
+        assert!(state.up && state.mtu > 0);
+        assert!(state.addresses.iter().any(|a| a.addr == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(read_network_state("lo0", u32::MAX).is_err());
+        assert!(real_at(index).is_err());
+    }
+
+    #[test]
+    fn route_table_rejects_failed_and_headerless_dumps() {
+        let header = "Destination Gateway Flags Netif Expire";
+        let denied = "netstat: sysctl: net.route.0.0.dump estimate: Operation not permitted\n";
+        for stdout in ["Routing tables\n", header] {
+            let result = RouteTable::parse(true, stdout, denied);
+            assert!(matches!(result, Err(error) if error.to_string() == denied.trim_end()));
+        }
+        for stdout in ["Routing tables\n", "Destination Gateway Flags Expire", "Destination Gateway Netif"] {
+            let result = RouteTable::parse(true, stdout, "");
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        }
+        assert!(RouteTable::parse(false, header, "").is_err());
+        assert_eq!(RouteTable::parse(true, header, "").unwrap().static_hosts::<IpAddr>().count(), 0);
+    }
+
+    #[test]
+    fn only_unscoped_static_host_routes_pin_peer_traffic() {
+        let table = "Routing tables
+
+        Internet:
+        Destination Gateway Flags Netif Expire
+        10.77/16 link#28 USc utun0
+        10.77.0.2 link#28 UHS utun0
+        10.77.0.3 link#29 UHS utun1 60
+        10.77.0.4 link#28 UHIS utun0
+        10.77.0.5 link#28 UH utun0";
+        let table = RouteTable::parse(true, table, "").unwrap();
+        assert_eq!(
+            table.static_hosts::<Ipv4Addr>().collect::<Vec<_>>(),
+            [(Ipv4Addr::new(10, 77, 0, 2), "utun0"), (Ipv4Addr::new(10, 77, 0, 3), "utun1")]
+        );
+    }
+
+    #[test]
+    fn withdrawal_requires_the_exact_host_on_the_verified_index() {
+        let index = if_index("lo0").unwrap();
+        let peer = "192.0.2.3".parse().unwrap();
+        // macOS 10.14 reports reference and use counts before the interface.
+        let owned = "Destination Gateway Flags Refs Use Netif Expire
+        192.0.2.3 link#1 UHS 0 42 lo0";
+        let owned = RouteTable::parse(true, owned, "").unwrap();
+        assert!(owns_host_route(&owned, peer, index));
+        assert!(!owns_host_route(&owned, peer, u32::MAX));
+
+        let replaced = "Destination Gateway Flags Refs Use Netif Expire
+        192.0.2/24 link#1 USc 2 10 lo0
+        192.0.2.4 link#1 UHS 0 21 lo0
+        192.0.2.3 link#1 UHIS 0 35 lo0
+        192.0.2.3 link#2 UHS 0 0 utun1";
+        let replaced = RouteTable::parse(true, replaced, "").unwrap();
+        assert!(!owns_host_route(&replaced, peer, index));
     }
 }

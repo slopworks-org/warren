@@ -72,7 +72,7 @@ internal object AgentClient {
             if (reply.status in setOf(403, 409, 410)) throw AgentException(AgentFailure.TOKEN)
             if (reply.status != 200) throw AgentException(AgentFailure.PROTOCOL)
             val fields = Pairs.parse(reply.body)
-            if (!Registration.verify(pending.token, request.nonce, fields) || fields.one("resume") != "1") {
+            if (!Registration.verifyReceipt(pending.token, request, fields)) {
                 throw AgentException(AgentFailure.PROTOCOL)
             }
             Profile(pending.server, pending.privateKey, AgentConfig.parse(fields))
@@ -88,16 +88,19 @@ internal object AgentClient {
     }
 
     suspend fun poll(
-        config: AgentConfig, wait: Int, lan: List<Prefix>, port: Int, onForbidden: () -> Unit,
+        config: AgentConfig, wait: Int, lan: List<Prefix>, port: Int, session: String, onForbidden: () -> Unit,
     ): AgentConfig? {
         val lanReport = if (lan.isNotEmpty() && port > 0) {
             "&mesh=2&port=$port&lan=${encode(lan.joinToString(","))}"
         } else ""
         val path = "/agent/v1/config?v=${config.version}&wait=$wait&agent=${BuildConfig.VERSION_NAME}" +
-            "&hostname=${encode(name)}&os=${encode(os)}&route_peers=1&route_pages=true$lanReport"
+            "&hostname=${encode(name)}&os=${encode(os)}&route_peers=1&route_pages=true&e2ee=1&session=$session&direct_port=$port$lanReport"
         val reply = exchange(config, path, wait)
         return when (reply.status) {
-            200 -> reply.config().also { check(it.deviceId == config.deviceId) }
+            200 -> reply.config().also {
+                check(it.deviceId == config.deviceId)
+                if (config.requiresEncryption && it.relay == null) throw AgentException(AgentFailure.PROTOCOL)
+            }
             204, 304 -> null
             403 -> {
                 onForbidden()

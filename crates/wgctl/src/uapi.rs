@@ -65,7 +65,7 @@ fn parse_endpoint(s: &str) -> Option<SocketAddr> {
     s.parse().ok().filter(|a: &SocketAddr| !a.ip().is_unspecified())
 }
 
-fn parse_get(lines: &[String]) -> io::Result<DeviceInfo> {
+fn parse_get(lines: &[String], public_key: Option<fn(&Key) -> Key>) -> io::Result<DeviceInfo> {
     let mut dev = DeviceInfo::default();
     let mut handshake = (0u64, 0u32);
     let bad = |k: &str, v: &str| invalid(format!("bad {k} value {v:?}"));
@@ -78,8 +78,13 @@ fn parse_get(lines: &[String]) -> io::Result<DeviceInfo> {
             continue;
         }
         let Some(peer) = dev.peers.last_mut() else {
-            if k == "listen_port" {
-                dev.listen_port = v.parse().map_err(|_| bad(k, v))?;
+            match (k, public_key) {
+                ("listen_port", _) => dev.listen_port = v.parse().map_err(|_| bad(k, v))?,
+                ("private_key", Some(derive)) => {
+                    let key = unhex(v).ok_or_else(|| invalid("invalid device private key".into()))?;
+                    dev.public_key = (key != [0; 32]).then(|| derive(&key));
+                }
+                _ => {}
             }
             continue;
         };
@@ -138,10 +143,9 @@ fn set_request(set: &DeviceSet) -> String {
     r
 }
 
-/// Reads the device behind the UAPI socket `sock`. The device's own public
-/// key is not reported: deriving it needs Curve25519, which this crate avoids.
-pub fn get_device(sock: &Path) -> io::Result<DeviceInfo> {
-    parse_get(&exchange(sock, "get=1\n\n")?)
+/// Reads the device behind the UAPI socket and optionally derives its identity.
+pub fn get_device(sock: &Path, public_key: Option<fn(&Key) -> Key>) -> io::Result<DeviceInfo> {
+    parse_get(&exchange(sock, "get=1\n\n")?, public_key)
 }
 
 /// Applies `set` to the device behind the UAPI socket `sock`.
@@ -166,8 +170,8 @@ mod tests {
     #[test]
     fn handshake_fields_require_normalized_nanoseconds() {
         let key = format!("public_key={}", hex(&[1; 32]));
-        assert!(parse_get(&[key.clone(), "last_handshake_time_nsec=999999999".into()]).is_ok());
-        assert!(parse_get(&[key, "last_handshake_time_nsec=1000000000".into()]).is_err());
+        assert!(parse_get(&[key.clone(), "last_handshake_time_nsec=999999999".into()], None).is_ok());
+        assert!(parse_get(&[key, "last_handshake_time_nsec=1000000000".into()], None).is_err());
     }
 
     #[test]
@@ -192,7 +196,15 @@ mod tests {
              public_key={key}\nendpoint=0.0.0.0:0\nlast_handshake_time_sec=0\nlast_handshake_time_nsec=0"
         );
         let lines: Vec<String> = reply.lines().map(String::from).collect();
-        let dev = parse_get(&lines).unwrap();
+        let dev = parse_get(
+            &lines,
+            Some(|private| {
+                assert_eq!(private, &[7; 32]);
+                [9; 32]
+            }),
+        )
+        .unwrap();
+        assert_eq!(dev.public_key, Some([9; 32]));
         assert_eq!(dev.listen_port, 51820);
         assert_eq!(dev.peers.len(), 2);
         let p = &dev.peers[0];
@@ -247,7 +259,7 @@ mod tests {
                 r.get_mut().write_all(reply.as_bytes()).unwrap();
             }
         });
-        assert_eq!(get_device(&sock).unwrap().listen_port, 7);
+        assert_eq!(get_device(&sock, None).unwrap().listen_port, 7);
         let err = set_device(&sock, &DeviceSet::default()).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(22));
         server.join().unwrap();

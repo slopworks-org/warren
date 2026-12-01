@@ -8,9 +8,10 @@
 //! socket. On other systems every call fails with
 //! [`std::io::ErrorKind::Unsupported`], so the workspace still builds there.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::SystemTime;
 
 #[cfg(target_os = "linux")]
@@ -193,12 +194,99 @@ pub fn link_index(name: &str) -> Option<u32> {
     sys::link_index(name)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn if_name(index: u32) -> io::Result<String> {
+    let mut buffer = [0; libc::IF_NAMESIZE];
+    // SAFETY: if_indextoname writes at most IF_NAMESIZE bytes, including the terminator.
+    if unsafe { libc::if_indextoname(index, buffer.as_mut_ptr()) }.is_null() {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    // SAFETY: the successful call NUL-terminated the name in buffer.
+    Ok(unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+/// A link resolved once. Its original name is retained for diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Interface {
+    name: String,
+    index: u32,
+}
+
+impl Interface {
+    /// Resolves a logical interface name to its current kernel index.
+    ///
+    /// # Errors
+    /// When no such interface exists.
+    pub fn lookup(name: &str) -> Result<Self> {
+        let index = link_index(name).ok_or_else(|| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let err = io::Error::from_raw_os_error(libc::ENODEV);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let err = io::Error::new(io::ErrorKind::Unsupported, "unsupported interface operation");
+            Error::new("identifying interface", name, err)
+        })?;
+        Ok(Self { name: name.into(), index })
+    }
+
+    /// The logical name at lookup time.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The kernel index used for every operation on this handle.
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Reconciles addresses, MTU and administrative state on this link.
+    ///
+    /// # Errors
+    /// When the link disappears or the operating system rejects a change.
+    pub fn ensure_addresses(&self, addresses: &[AllowedIp], mtu: u32) -> Result<()> {
+        // Linux drops IPv6 addresses below MTU 1280 and refuses to add them back at that MTU.
+        self.set_link_up(mtu)?;
+        let current = self.network_state()?.addresses;
+        for address in current.iter().filter(|a| !addresses.contains(a)) {
+            self.del_address(*address)?;
+        }
+        for address in addresses.iter().filter(|a| !current.contains(a)) {
+            self.add_address(*address)?;
+        }
+        Ok(())
+    }
+}
+
+/// Kernel network settings for a link, excluding automatic IPv6 link-local addresses.
+pub struct NetworkState {
+    /// Whether the link is administratively up.
+    pub up: bool,
+    /// Current link MTU.
+    pub mtu: u32,
+    /// Addresses and their prefix lengths.
+    pub addresses: Vec<AllowedIp>,
+}
+
 // Keep each platform signature, its contextual error and its fallback together.
 macro_rules! interface_operations {
-    ($($(#[$doc:meta])* fn $op:ident($name:ident: &str $(, $arg:ident: $ty:ty)*) -> $result:ty => $context:literal;)*) => {
+    ($($(#[$doc:meta])* fn $op:ident($name:ident: &str $(, $arg:ident: $ty:ty)*) -> $result:ty => $context:literal;)*
+     indexed { $($(#[$idoc:meta])* fn $method:ident($($param:ident: $pt:ty),*) -> $out:ty => $what:literal;)* }) => {
         $($(#[$doc])*
         pub fn $op($name: &str, $($arg: $ty),*) -> Result<$result> {
             sys::$op($name, $($arg),*).map_err(|e| Error::new($context, $name, e))
+        })*
+
+        impl Interface {
+            $($(#[$idoc])*
+            pub fn $method(&self, $($param: $pt),*) -> Result<$out> {
+                sys::$method(self.index, $($param),*).map_err(|e| Error::new($what, &self.name, e))
+            })*
+        }
+
+        $($(#[$idoc])*
+        pub fn $method(name: &str, $($param: $pt),*) -> Result<$out> {
+            Interface::lookup(name)?.$method($($param),*)
         })*
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -209,6 +297,9 @@ macro_rules! interface_operations {
 
             $(pub fn $op(_: &str, $(_: $ty),*) -> io::Result<$result> {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "WireGuard control needs Linux"))
+            })*
+            $(pub fn $method(_: u32, $(_: $pt),*) -> io::Result<$out> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported interface operation"))
             })*
         }
     };
@@ -229,29 +320,11 @@ interface_operations! {
     /// When it does not exist or the caller lacks `CAP_NET_ADMIN`.
     fn delete_link(name: &str) -> () => "deleting interface";
 
-    /// Sets the MTU of `name` and brings it up.
+    /// Deletes the previously identified interface at `index`.
     ///
     /// # Errors
-    /// When the interface does not exist or the kernel refuses the change.
-    fn set_link_up(name: &str, mtu: u32) -> () => "bringing up interface";
-
-    /// Lists the addresses on `name`, except IPv6 link-local ones.
-    ///
-    /// # Errors
-    /// When the interface does not exist or netlink fails.
-    fn list_addresses(name: &str) -> Vec<AllowedIp> => "listing addresses of";
-
-    /// Adds (or replaces) an address on `name`.
-    ///
-    /// # Errors
-    /// When the interface does not exist or the kernel refuses the address.
-    fn add_address(name: &str, addr: AllowedIp) -> () => "adding address to";
-
-    /// Removes an address from `name`.
-    ///
-    /// # Errors
-    /// When the interface or the address does not exist.
-    fn del_address(name: &str, addr: AllowedIp) -> () => "removing address from";
+    /// When the interface is gone or the caller lacks permission.
+    fn delete_link_at(name: &str, index: u32) -> () => "deleting interface";
 
     /// Reads the WireGuard state of `name`, including per-peer statistics.
     ///
@@ -259,36 +332,80 @@ interface_operations! {
     /// When `name` is not a WireGuard interface or the caller lacks `CAP_NET_ADMIN`.
     fn get_device(name: &str) -> DeviceInfo => "reading WireGuard device";
 
+    /// Reads a specific interface, deriving its public key for userspace WireGuard.
+    ///
+    /// # Errors
+    /// When the interface is gone or its WireGuard state cannot be read.
+    fn get_device_at(name: &str, index: u32, public_key: fn(&Key) -> Key) -> DeviceInfo => "identifying WireGuard device";
+
     /// Applies a WireGuard configuration change to `name`.
     ///
     /// # Errors
     /// When `name` is not a WireGuard interface or the kernel rejects the change.
     fn set_device(name: &str, set: &DeviceSet) -> () => "configuring WireGuard device";
 
-    /// Installs or removes a host route through `name`, using `source` locally.
-    /// Removing a route that is already absent succeeds.
+    /// Applies changes to the previously identified interface at `index`.
     ///
     /// # Errors
-    /// When the interface is absent or the operating system rejects the route.
-    fn host_route(name: &str, destination: IpAddr, source: IpAddr, present: bool) -> () => "updating host route on";
-
-    /// Whether the operating system currently routes `destination` through `name`.
-    ///
-    /// # Errors
-    /// When route lookup fails or the interface does not exist.
-    fn routes_to(name: &str, destination: IpAddr) -> bool => "reading route through";
-
-    /// Permits asymmetric return paths on an interface without disabling source checks.
-    ///
-    /// # Errors
-    /// When the operating system cannot configure loose reverse path validation.
-    fn allow_asymmetric(name: &str) -> () => "allowing asymmetric routing on";
+    /// When the interface is gone or the device rejects the change.
+    fn set_device_at(name: &str, index: u32, set: &DeviceSet) -> () => "configuring WireGuard device";
 
     /// Enables or disables IPv4 forwarding of packets arriving on `name`.
     ///
     /// # Errors
     /// When the sysctl cannot be written.
     fn set_forwarding(name: &str, on: bool) -> () => "setting forwarding on";
+
+    indexed {
+        /// Reads the administrative state, MTU and addresses of the interface.
+        ///
+        /// # Errors
+        /// When the interface disappears or its state cannot be read.
+        fn network_state() -> NetworkState => "reading network settings of";
+
+        /// Sets the MTU of the interface and brings it up.
+        ///
+        /// # Errors
+        /// When the interface does not exist or the kernel refuses the change.
+        fn set_link_up(mtu: u32) -> () => "bringing up interface";
+
+        /// Adds or replaces an address on the interface.
+        ///
+        /// # Errors
+        /// When the interface does not exist or the kernel refuses the address.
+        fn add_address(addr: AllowedIp) -> () => "adding address to";
+
+        /// Removes an address from the interface.
+        ///
+        /// # Errors
+        /// When the interface or the address does not exist.
+        fn del_address(addr: AllowedIp) -> () => "removing address from";
+
+        /// Lists static IPv4 host routes through the interface.
+        ///
+        /// # Errors
+        /// When the routing table cannot be read.
+        fn host_routes() -> BTreeSet<Ipv4Addr> => "reading host routes on";
+
+        /// Installs or removes a host route through the interface, using `source` locally.
+        /// Removing a route that is already absent succeeds.
+        ///
+        /// # Errors
+        /// When the interface is absent or the operating system rejects the route.
+        fn host_route(destination: IpAddr, source: IpAddr, present: bool) -> () => "updating host route on";
+
+        /// Whether the operating system currently routes `destination` through the interface.
+        ///
+        /// # Errors
+        /// When route lookup fails or the interface does not exist.
+        fn routes_to(destination: IpAddr) -> bool => "reading route through";
+
+        /// Permits asymmetric return paths on an interface without disabling source checks.
+        ///
+        /// # Errors
+        /// When the operating system cannot configure loose reverse path validation.
+        fn allow_asymmetric() -> () => "allowing asymmetric routing on";
+    }
 }
 
 /// Whether the kernel can create WireGuard interfaces (built in or as a
@@ -319,7 +436,7 @@ pub fn wireguard_supported() -> Result<bool> {
     }
 }
 
-/// Makes sure `name` carries exactly `addr` (one address), then brings it up.
+/// Brings `name` up at `mtu` and makes sure it carries exactly `addr`.
 ///
 /// # Errors
 /// When any of the underlying address or link operations fails.
@@ -327,19 +444,20 @@ pub fn ensure_address(name: &str, addr: AllowedIp, mtu: u32) -> Result<()> {
     ensure_addresses(name, &[addr], mtu)
 }
 
-/// Makes sure `name` carries exactly `addresses`, then brings it up.
+/// Brings `name` up at `mtu` and makes sure it carries exactly `addresses`.
 ///
 /// # Errors
 /// When any address or link operation fails.
 pub fn ensure_addresses(name: &str, addresses: &[AllowedIp], mtu: u32) -> Result<()> {
-    let current = list_addresses(name)?;
-    for address in current.iter().filter(|a| !addresses.contains(a)) {
-        del_address(name, *address)?;
-    }
-    for address in addresses.iter().filter(|a| !current.contains(a)) {
-        add_address(name, *address)?;
-    }
-    set_link_up(name, mtu)
+    Interface::lookup(name)?.ensure_addresses(addresses, mtu)
+}
+
+/// Lists the addresses on `name`, except IPv6 link-local ones.
+///
+/// # Errors
+/// When the interface disappears or its state cannot be read.
+pub fn list_addresses(name: &str) -> Result<Vec<AllowedIp>> {
+    Ok(network_state(name)?.addresses)
 }
 
 #[cfg(test)]

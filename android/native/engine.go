@@ -23,6 +23,9 @@ type engine struct {
 	tun              tun.Device
 	hubPort, lanPort *packetPort
 	hub, lan         *device.Device
+	relay            *relayBind
+	pinned           map[uint32]bool
+	relayConfig      string
 	local            uint32
 	control          uint32
 	controlPort      uint16
@@ -45,12 +48,13 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 	e.hubPort.toPeer = e.transmitHub
 	e.lanPort.fromPeer = e.receiveLAN
 	e.lanPort.toPeer = e.transmitLAN
-	makeDevice := func(port *packetPort) *device.Device {
-		dev := device.NewDevice(port, conn.NewStdNetBind(), device.NewLogger(device.LogLevelSilent, ""))
+	makeDevice := func(port *packetPort, bind conn.Bind) *device.Device {
+		dev := device.NewDevice(port, bind, device.NewLogger(device.LogLevelSilent, ""))
 		dev.DisableSomeRoamingForBrokenMobileSemantics()
 		return dev
 	}
-	e.hub, e.lan = makeDevice(e.hubPort), makeDevice(e.lanPort)
+	e.relay = &relayBind{Bind: conn.NewStdNetBind(), mu: &e.mu, ip: local, elapsed: elapsed, authorized: e.authorized}
+	e.hub, e.lan = makeDevice(e.hubPort, conn.NewStdNetBind()), makeDevice(e.lanPort, e.relay)
 	for _, dev := range []*device.Device{e.hub, e.lan} {
 		if err := dev.Up(); err != nil {
 			e.close()
@@ -74,14 +78,14 @@ func (e *engine) setForwarding(enabled bool) {
 func (e *engine) receiveHub(packet []byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return ipv4(packet, 16) == e.local &&
+	return !e.pinned[ipv4(packet, 12)] && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
 }
 
 func (e *engine) transmitHub(packet []byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort)
+	return !e.pinned[ipv4(packet, 16)] && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
 }
 
 // During bootstrap only unfragmented IPv4 TCP to/from the control listener
@@ -118,7 +122,7 @@ func (e *engine) dispatch() {
 		}
 		packet := append([]byte(nil), buf[:sizes[0]]...)
 		e.mu.Lock()
-		if e.direct(ipv4(packet, 16), e.elapsed()) {
+		if dst := ipv4(packet, 16); e.pinned[dst] || e.direct(dst, e.elapsed()) {
 			e.lanPort.enqueue(packet)
 		} else if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
 			e.hubPort.enqueue(packet)
@@ -134,6 +138,9 @@ func (e *engine) authorized(now time.Duration) bool {
 func beforeDeadline(now, deadline time.Duration) bool { return now > 0 && now < deadline }
 
 func (e *engine) direct(ip uint32, now time.Duration) bool {
+	if e.pinned[ip] {
+		return e.authorized(now) && e.relay.proved(ip, now)
+	}
 	p := e.peers[ip]
 	return p != nil && e.authorized(now) && now < p.probe.provedUntil
 }
@@ -143,6 +150,9 @@ func (e *engine) transmitLAN(packet []byte) bool {
 	defer e.mu.Unlock()
 	now := e.elapsed()
 	if dst := ipv4(packet, 16); dst != 0 {
+		if e.pinned[dst] {
+			return e.authorized(now) && e.peers[dst] != nil
+		}
 		if e.direct(dst, now) {
 			return true
 		}
@@ -206,7 +216,11 @@ func (e *engine) sendProbes() {
 	if !e.authorized(now) {
 		return
 	}
+	e.relay.tick(now)
 	for ip, p := range e.peers {
+		if e.pinned[ip] {
+			continue
+		}
 		nonce := p.probe.challenge(now)
 		e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
 	}
@@ -215,6 +229,10 @@ func (e *engine) sendProbes() {
 // Keep packet authorization closed during replacement. IpcSet can wait on a
 // peer's receive goroutine, so it must run without the packet path lock.
 func (e *engine) configureLAN(config, addresses string, deadline time.Duration) error {
+	return e.configurePeers(config, addresses, "", deadline)
+}
+
+func (e *engine) configurePeers(config, addresses, relay string, deadline time.Duration) error {
 	e.mu.Lock()
 	now := e.elapsed()
 	if deadline != 0 && !beforeDeadline(now, deadline) {
@@ -222,10 +240,24 @@ func (e *engine) configureLAN(config, addresses string, deadline time.Duration) 
 		e.mu.Unlock()
 		return nil
 	}
-	if deadline != 0 && config == e.lanConfig && e.authorized(now) {
+	if deadline != 0 && config == e.lanConfig && relay == e.relayConfig && e.authorized(now) {
 		e.lease = deadline
 		e.mu.Unlock()
 		return nil
+	}
+	pins, err := e.relay.configure(relay, config)
+	if err != nil {
+		e.forwarding = false
+		e.lease = 0
+		e.mu.Unlock()
+		return err
+	}
+	// Hold both old and new pins closed across IpcSet and expired leases.
+	if e.pinned == nil {
+		e.pinned = make(map[uint32]bool)
+	}
+	for ip := range pins {
+		e.pinned[ip] = true
 	}
 	e.peers = nil
 	e.lease = 0
@@ -247,9 +279,11 @@ func (e *engine) configureLAN(config, addresses string, deadline time.Duration) 
 	e.mu.Lock()
 	if beforeDeadline(e.elapsed(), deadline) {
 		e.peers = peers
+		e.pinned = pins
 		e.lease = deadline
 	}
 	e.lanConfig = config
+	e.relayConfig = relay
 	e.mu.Unlock()
 	return nil
 }

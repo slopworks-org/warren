@@ -216,6 +216,12 @@ pub fn nft_ruleset(iface: &str, acl: &Acl) -> String {
     let mut s = String::new();
     // Creating first makes the delete succeed on the first run.
     let _ = writeln!(s, "table inet warren\ndelete table inet warren\ntable inet warren {{");
+    let _ = writeln!(s, "  set e2ee {{\n    type ipv4_addr . ipv4_addr");
+    if !acl.e2ee.is_empty() {
+        let elems: Vec<_> = acl.e2ee.iter().map(|(a, b)| format!("{a} . {b}")).collect();
+        let _ = writeln!(s, "    elements = {{ {} }}", elems.join(", "));
+    }
+    let _ = writeln!(s, "  }}");
     let _ = writeln!(s, "  set allow_all {{\n    type ipv4_addr . ipv4_addr");
     if !acl.all.is_empty() {
         let elems: Vec<String> = acl.all.iter().map(|(a, b)| format!("{a} . {b}")).collect();
@@ -241,7 +247,9 @@ pub fn nft_ruleset(iface: &str, acl: &Acl) -> String {
     let _ = writeln!(
         s,
         "  }}\n  chain forward {{\n    type filter hook forward priority filter - 1; policy accept;\n    \
-         iifname \"{iface}\" ct state established,related accept\n    \
+         iifname \"{iface}\" ip saddr . ip daddr @e2ee counter drop\n    \
+         iifname \"{iface}\" oifname \"{iface}\" ct state established,related ct original ip saddr . ct original ip daddr @allow_all accept\n    \
+         iifname \"{iface}\" oifname \"{iface}\" ct state established,related ct original ip saddr . ct original ip daddr . ct original protocol . ct original proto-dst @allow_port accept\n    \
          iifname \"{iface}\" oifname \"{iface}\" ip saddr . ip daddr @allow_all accept\n    \
          iifname \"{iface}\" oifname \"{iface}\" ip saddr . ip daddr . meta l4proto . th dport @allow_port accept\n    \
          iifname \"{iface}\" drop\n    oifname \"{iface}\" drop\n  }}\n}}"
@@ -267,7 +275,10 @@ mod tests {
             dst: Subject::Device(1),
             ports: PortSpec::parse_list("tcp:22-23").unwrap(),
         }];
-        let s = nft_ruleset("warren0", &Acl::compile(&nodes, &rules));
+        let mut acl = Acl::compile(&nodes, &rules);
+        acl.e2ee.extend([(ip(2), ip(3)), (ip(3), ip(2))]);
+        let s = nft_ruleset("warren0", &acl);
+        assert!(s.find("@e2ee counter drop").unwrap() < s.find("ct state established").unwrap());
         assert!(s.starts_with("table inet warren\ndelete table inet warren\n"));
         assert!(s.contains("elements = { 10.77.0.2 . 10.77.0.3, 10.77.0.3 . 10.77.0.2 }"));
         assert!(s.contains("elements = { 10.77.0.4 . 10.77.0.2 . tcp . 22-23 }"));

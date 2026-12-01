@@ -1,7 +1,7 @@
 //! Independent direct LAN paths with round-trip liveness and hub fallback.
 
 use crate::{log, mesh_probe};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,15 +37,20 @@ impl Peer {
 
 /// LAN peers, whose inbound authentication never changes with route choice.
 pub struct Links {
-    iface: String,
-    source: Option<Ipv4Addr>,
+    interface: Option<(wg::Interface, Ipv4Addr)>,
     socket: Option<UdpSocket>,
     bind_failed: bool,
     peers: BTreeMap<Key, Peer>,
+    pinned: BTreeSet<Ipv4Addr>,
 }
 
-static LINKS: Mutex<Links> =
-    Mutex::new(Links { iface: String::new(), source: None, socket: None, bind_failed: false, peers: BTreeMap::new() });
+static LINKS: Mutex<Links> = Mutex::new(Links {
+    interface: None,
+    socket: None,
+    bind_failed: false,
+    peers: BTreeMap::new(),
+    pinned: BTreeSet::new(),
+});
 
 /// Serializes configuration and route changes against the watcher.
 pub fn lock() -> MutexGuard<'static, Links> {
@@ -55,19 +60,21 @@ pub fn lock() -> MutexGuard<'static, Links> {
 impl Links {
     /// Forgets routes and the listener after the direct interface disappears.
     pub fn reset(&mut self) {
-        self.iface.clear();
-        self.source = None;
+        self.interface = None;
         self.socket = None;
         self.bind_failed = false;
         self.peers.clear();
+        self.pinned.clear();
     }
 
     /// Tracks the configured direct peers and removes stale application routes.
-    pub fn track(&mut self, iface: &str, source: Ipv4Addr, peers: Vec<(Key, Ipv4Addr)>) -> wg::Result<()> {
-        let reset = self.iface != iface || self.source != Some(source);
-        for (key, peer) in &self.peers {
-            if peer.direct && (reset || !peers.contains(&(*key, peer.ip))) {
-                wg::host_route(&self.iface, peer.ip.into(), self.source.unwrap_or(source).into(), false)?;
+    pub fn track(&mut self, iface: &wg::Interface, source: Ipv4Addr, peers: Vec<(Key, Ipv4Addr)>) -> wg::Result<()> {
+        let reset = self.interface.as_ref().is_none_or(|(old, ip)| old != iface || *ip != source);
+        if let Some((old, ip)) = &self.interface {
+            for (key, peer) in &self.peers {
+                if peer.direct && (reset || !peers.contains(&(*key, peer.ip))) {
+                    old.host_route(peer.ip.into(), (*ip).into(), false)?;
+                }
             }
         }
         if reset {
@@ -75,8 +82,7 @@ impl Links {
             self.socket = None;
             self.bind_failed = false;
         }
-        self.iface = iface.to_string();
-        self.source = Some(source);
+        self.interface = Some((iface.clone(), source));
         self.peers.retain(|key, peer| peers.contains(&(*key, peer.ip)));
         for (key, ip) in peers {
             self.peers.entry(key).or_insert(Peer { ip, direct: false, probe: mesh_probe::Probe::default() });
@@ -85,8 +91,21 @@ impl Links {
         Ok(())
     }
 
+    pub fn pin(&mut self, iface: &wg::Interface, source: Ipv4Addr, wanted: &BTreeSet<Ipv4Addr>) -> wg::Result<()> {
+        for ip in self.pinned.difference(wanted).copied().collect::<Vec<_>>() {
+            iface.host_route(ip.into(), source.into(), false)?;
+            self.pinned.remove(&ip);
+        }
+        // Reinstall even an existing pin when reapplying a config after ifdown.
+        for &ip in wanted {
+            iface.host_route(ip.into(), source.into(), true)?;
+            self.pinned.insert(ip);
+        }
+        Ok(())
+    }
+
     fn listen(&mut self) {
-        let Some(source) = self.source else { return };
+        let Some((_, source)) = self.interface else { return };
         self.listen_with(|| mesh_probe::socket(source));
     }
 
@@ -110,7 +129,7 @@ impl Links {
 
     fn tick(&mut self) {
         self.listen();
-        let (Some(socket), Some(source)) = (&self.socket, self.source) else { return };
+        let (Some(socket), Some((iface, source))) = (&self.socket, &self.interface) else { return };
         let now = Instant::now();
         mesh_probe::drain(socket, |sender, packet| {
             if let Some(peer) = self.peers.values_mut().find(|p| sender.ip() == IpAddr::V6(mesh_probe::address(p.ip))) {
@@ -121,7 +140,7 @@ impl Links {
         for peer in self.peers.values_mut() {
             let alive = peer.probe.alive(now);
             let ip = peer.ip;
-            match peer.route(alive, || wg::host_route(&self.iface, ip.into(), source.into(), alive)) {
+            match peer.route(alive, || iface.host_route(ip.into(), (*source).into(), alive)) {
                 Ok(true) => {
                     let msg =
                         if alive { "direct LAN path up" } else { "direct LAN path down; going through the server" };
@@ -135,17 +154,30 @@ impl Links {
     }
 }
 
-/// Starts the direct path responder and route watcher.
-pub fn spawn_watcher() {
-    let started = std::thread::Builder::new().name("lan".into()).spawn(|| {
-        while !crate::stopping() {
-            std::thread::sleep(TICK);
+/// Joins the LAN watcher before releasing its route and probe state.
+pub struct Watcher {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        lock().reset();
+    }
+}
+
+pub fn spawn_watcher() -> std::io::Result<Watcher> {
+    let (stop, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().name("lan".into()).spawn(move || {
+        while rx.recv_timeout(TICK) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && !crate::stopping() {
             lock().tick();
         }
-    });
-    if let Err(e) = started {
-        log!(Warn, "cannot watch LAN peers", error = e);
-    }
+    })?;
+    Ok(Watcher { stop: Some(stop), worker: Some(worker) })
 }
 
 fn is_virtual(name: &str) -> bool {
@@ -212,11 +244,11 @@ mod tests {
         let blocker = UdpSocket::bind("[::1]:0").unwrap();
         let address = blocker.local_addr().unwrap();
         let mut links = Links {
-            iface: "test".into(),
-            source: Some(Ipv4Addr::LOCALHOST),
+            interface: None,
             socket: None,
             bind_failed: false,
             peers: BTreeMap::new(),
+            pinned: BTreeSet::new(),
         };
         links.listen_with(|| UdpSocket::bind(address));
         assert!(links.socket.is_none() && links.bind_failed);

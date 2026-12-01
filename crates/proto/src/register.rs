@@ -8,6 +8,7 @@
 
 use crate::codec::{b64url_decode, b64url_encode, ct_eq, hex_decode, hex_encode};
 use crate::kv::Kv;
+use crate::mac;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -81,16 +82,6 @@ impl RegToken {
     pub fn id_hex(&self) -> String {
         hex_encode(&self.id)
     }
-}
-
-#[expect(clippy::expect_used, reason = "HMAC accepts keys of any length, so new_from_slice cannot fail")]
-fn mac(secret: &[u8], label: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes any key length");
-    m.update(label);
-    for p in parts {
-        m.update(p);
-    }
-    m
 }
 
 fn tag(m: Hmac<Sha256>) -> String {

@@ -10,13 +10,15 @@
 Connect routers, home servers, laptops, and phones into a private WireGuard overlay network through one small VPS. Devices dial out to the hub, so Warren works behind NAT and CGNAT with no open ports at home.
 
 - **Single-binary hub server** — One Rust binary bundles the WireGuard hub, automatic Let's Encrypt HTTPS, web admin UI, HTTP API, and SQLite.
-- **Tiny router and host agent** — Sub-megabyte static binary for OpenWrt and Linux, also supported on macOS (`wireguard-go`). Agents on the same LAN connect directly and fall back to the VPS if that path breaks.
+- **Tiny router and host agent.** The sub-megabyte static agent runs on OpenWrt and Linux. On macOS it uses `wireguard-go`. Current agents and the Android app encrypt mutually authorized full-access traffic to each other's WireGuard keys. They use a shared LAN when available and a blind UDP relay otherwise. Manual clients, legacy agents, and one-way or port-scoped policies retain hub forwarding.
 - **Mobile and WireGuard clients** — Enroll phones with the native Android app or scan a QR code in the standard WireGuard app.
 - **Access control built in** — Users and roles, TOTP two-factor login, device groups, ACL rules, and an audit log.
 
+The authenticated hub supplies peer public keys and access policy. For E2EE pairs the relay learns device addresses, packet sizes, and timing. Only the two endpoints hold the WireGuard session keys. The admin device list shows the number of E2EE peers, and `warren status` shows which transport each peer uses.
+
 ## Quick start
 
-Requires a Linux VPS with a domain pointed at it and ports `80/tcp`, `443/tcp`, and `51820/udp` open.
+Requires a Linux VPS with a domain pointed at it and ports `80/tcp`, `443/tcp`, `51820/udp`, and `51821/udp` open.
 
 1. Install the server on the VPS:
    ```sh

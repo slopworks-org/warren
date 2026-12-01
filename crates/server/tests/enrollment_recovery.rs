@@ -34,11 +34,16 @@ async fn request(addr: SocketAddr, path: &str, body: &str) -> (StatusCode, Strin
 }
 
 fn signed(token: &RegToken, key: u8, resumable: bool) -> String {
+    signed_key(token, &codec::encode_key(&[key; 32]), resumable)
+}
+
+fn signed_key(token: &RegToken, key: &str, resumable: bool) -> String {
     let mut kv = Kv::new();
     kv.push("token_id", token.id_hex());
-    kv.push("pubkey", codec::encode_key(&[key; 32]));
+    kv.push("pubkey", key);
     kv.push("nonce", NONCE);
     kv.push("os", "android");
+    kv.push("e2ee", "1");
     if resumable {
         kv.push("resume", "1");
         sign_resumable_request(&token.secret, &mut kv);
@@ -48,14 +53,11 @@ fn signed(token: &RegToken, key: u8, resumable: bool) -> String {
     kv.encode()
 }
 
-#[tokio::test]
-async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
+async fn listener(tokens: &[&RegToken]) -> (Arc<AppState>, SocketAddr, tokio::task::JoinHandle<()>) {
     let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
     let db = Db::memory().unwrap();
     let user = db.create_user("alice", "unused", "user").unwrap();
-    let token = RegToken { id: [1; 6], secret: [2; 18] };
-    let legacy = RegToken { id: [3; 6], secret: [4; 18] };
-    for token in [&token, &legacy] {
+    for token in tokens {
         db.create_reg_token(&RegTokenRow {
             id: token.id_hex(),
             user_id: user.id,
@@ -73,8 +75,35 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(warren_server::http::serve_http(Arc::clone(&state), listener));
+    (state, addr, server)
+}
+
+#[tokio::test]
+async fn invalid_keys_leave_both_registration_modes_and_the_token_unused() {
+    let token = RegToken { id: [1; 6], secret: [2; 18] };
+    let (state, addr, server) = listener(&[&token]).await;
+    let mut one = [0; 32];
+    one[0] = 1;
+    for key in [&state.server_public_key, &codec::encode_key(&[0; 32]), &codec::encode_key(&one)] {
+        for (path, resumable) in [(REGISTER_PATH, false), (RESUMABLE, true)] {
+            assert_eq!(request(addr, path, &signed_key(&token, key, resumable)).await.0, StatusCode::BAD_REQUEST);
+        }
+    }
+    assert!(state.db.devices().unwrap().is_empty());
+    assert!(state.db.reg_token(&token.id_hex()).unwrap().unwrap().used_at.is_none());
+    assert_eq!(request(addr, RESUMABLE, &signed(&token, 42, true)).await.0, StatusCode::OK);
+    server.abort();
+}
+
+#[tokio::test]
+async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
+    let token = RegToken { id: [1; 6], secret: [2; 18] };
+    let legacy = RegToken { id: [3; 6], secret: [4; 18] };
+    let (state, addr, server) = listener(&[&token, &legacy]).await;
 
     let enrollment = signed(&token, 42, true);
+    let stripped = Kv::parse(&enrollment.replace("e2ee=1\n", "")).unwrap();
+    assert!(!warren_proto::register::verify_resumable_request(&token.secret, &stripped));
     assert_eq!(request(addr, REGISTER_PATH, &enrollment).await.0, StatusCode::FORBIDDEN);
     let mut abandoned = TcpStream::connect(addr).await.unwrap();
     abandoned
@@ -97,6 +126,7 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     drop(abandoned); // The client never reads the committed response.
 
     let device = state.db.devices().unwrap().pop().unwrap();
+    assert!(device.e2ee);
     state.db.update_device(device.id, Some("Renamed"), None).unwrap();
     assert_eq!(request(addr, RESUMABLE, &signed(&token, 43, true)).await.0, StatusCode::FORBIDDEN);
     assert_eq!(request(addr, RESUMABLE, enrollment.split("mac=").next().unwrap()).await.0, StatusCode::FORBIDDEN);
@@ -104,11 +134,29 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     assert_eq!(status, StatusCode::OK);
     let reply = Kv::parse(&receipt).unwrap();
     assert!(verify_reply(&token.secret, NONCE, &reply));
+    assert_eq!(reply.get("e2ee"), Some("1"));
+    assert!(reply.get("relay_secret").is_none());
+    assert!(!verify_reply(&token.secret, NONCE, &Kv::parse(&receipt.replace("e2ee=1\n", "")).unwrap()));
     let config = AgentConfig::from_kv(&reply).unwrap();
     assert_eq!(config.name, "Lab phone");
     assert_eq!(i64::try_from(config.device_id).unwrap(), device.id);
     assert_eq!(state.db.devices().unwrap().len(), 1);
     assert_eq!(state.db.reg_token(&token.id_hex()).unwrap().unwrap().secret, Vec::<u8>::new());
+
+    let once = signed(&legacy, 44, false);
+    let (status, body) = request(addr, REGISTER_PATH, &once).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = Kv::parse(&body).unwrap();
+    assert!(verify_reply(&legacy.secret, NONCE, &second));
+    assert_eq!(second.get("e2ee"), Some("1"));
+    assert!(second.get("relay_secret").is_none());
+    let snapshot = state.snapshot();
+    let peer = snapshot.devices.get(&second.parse_field("device_id").unwrap()).unwrap();
+    assert!(peer.e2ee);
+    // Neither client has polled. Both directions already require peer encryption.
+    assert!(snapshot.acl.e2ee.contains(&(peer.address, device.address)));
+    assert!(snapshot.acl.e2ee.contains(&(device.address, peer.address)));
+    assert_eq!(request(addr, REGISTER_PATH, &once).await.0, StatusCode::FORBIDDEN);
 
     state.db.update_device(device.id, None, Some(false)).unwrap();
     assert_eq!(request(addr, RESUMABLE, &enrollment).await.0, StatusCode::FORBIDDEN);
@@ -117,8 +165,5 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     state.db.delete_device(device.id).unwrap();
     assert_eq!(request(addr, RESUMABLE, &enrollment).await.0, StatusCode::FORBIDDEN);
 
-    let once = signed(&legacy, 44, false);
-    assert_eq!(request(addr, REGISTER_PATH, &once).await.0, StatusCode::OK);
-    assert_eq!(request(addr, REGISTER_PATH, &once).await.0, StatusCode::FORBIDDEN);
     server.abort();
 }

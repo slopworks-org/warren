@@ -1,14 +1,13 @@
 //! Hub on boringtun and a TUN device, for hosts without the kernel module.
 //!
-//! Packets between devices never reach the kernel: they are decrypted here,
-//! checked against the ACL (with a small connection table for replies) and
-//! re-encrypted for the destination peer. Only packets addressed to the hub
-//! itself are written to the TUN device, where the kernel's TCP stack serves
-//! the control channel.
+//! The hub routes compatibility traffic in memory under the current ACL.
+//! Protected pairs bypass this router and use their own WireGuard sessions.
+//! Only packets addressed to the hub are written to its TUN device.
 
 use super::packet::ipv4_flow;
 use super::{HubSpec, PeerSpec, PeerStats, WgError};
 use crate::acl::Acl;
+use crate::udp::{self, DatagramPath};
 use crate::util::now;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
@@ -17,7 +16,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -40,16 +39,16 @@ struct Peer {
     ip: Ipv4Addr,
     /// Session index prefix; boringtun puts it in the top 24 bits.
     index: u32,
-    tunn: Mutex<Tunn>,
-    endpoint: Mutex<Option<SocketAddr>>,
+    session: Mutex<HubSession>,
+    endpoint: Mutex<Option<DatagramPath>>,
 }
 
 impl Peer {
-    fn tunn(&self) -> std::sync::MutexGuard<'_, Tunn> {
-        self.tunn.lock().unwrap_or_else(PoisonError::into_inner)
+    fn session(&self) -> std::sync::MutexGuard<'_, HubSession> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn endpoint(&self) -> Option<SocketAddr> {
+    fn endpoint(&self) -> Option<DatagramPath> {
         *self.endpoint.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -63,6 +62,67 @@ struct Peers {
 
 /// (src, dst, proto, src port, dst port) of a flow the ACL allowed.
 type FlowKey = (Ipv4Addr, Ipv4Addr, u8, u16, u16);
+
+struct Pending {
+    sender: [u8; 32],
+    flow: FlowKey,
+    packet: Vec<u8>,
+}
+
+struct HubSession {
+    tunnel: Tunn,
+    /// Keep forwarded packets outside boringtun's private handshake queue so
+    /// ACL edits and address reuse take effect before any delayed delivery.
+    pending: Vec<Pending>,
+}
+
+impl HubSession {
+    fn forward<'a>(&mut self, sender: [u8; 32], flow: FlowKey, packet: &[u8], out: &'a mut [u8]) -> TunnResult<'a> {
+        if self.tunnel.time_since_last_handshake().is_some() {
+            return self.tunnel.encapsulate(packet, out);
+        }
+        // Same per-peer queue bound as boringtun.
+        if self.pending.len() < 256 {
+            self.pending.push(Pending { sender, flow, packet: packet.to_vec() });
+        }
+        self.tunnel.format_handshake_initiation(out, false)
+    }
+
+    fn ready(&mut self) -> Vec<Pending> {
+        if !self.pending.is_empty() && self.tunnel.time_since_last_handshake().is_some() {
+            std::mem::take(&mut self.pending)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn allow_flow(acl: &Acl, flows: &mut HashMap<FlowKey, Instant>, key: FlowKey, now: Instant) -> bool {
+    let (src, dst, proto, sport, dport) = key;
+    if acl.e2ee.contains(&(src, dst)) {
+        return false;
+    }
+    let reverse = (dst, src, proto, dport, sport);
+    // A cached reply still needs its originating direction to be authorized
+    // by the current policy. Never resurrect legacy flows after an ACL edit.
+    if flows.get(&reverse).is_some_and(|t| now.duration_since(*t) < FLOW_TTL)
+        && acl.allows(dst, src, proto, Some(sport))
+    {
+        flows.insert(reverse, now);
+        return true;
+    }
+    if !acl.allows(src, dst, proto, Some(dport)) {
+        return false;
+    }
+    if flows.len() >= MAX_FLOWS && !flows.contains_key(&key) {
+        flows.retain(|_, t| now.duration_since(*t) < FLOW_TTL);
+        if flows.len() >= MAX_FLOWS {
+            return false;
+        }
+    }
+    flows.insert(key, now);
+    true
+}
 
 /// The userspace hub.
 pub struct Userspace {
@@ -110,10 +170,10 @@ fn open_tun(name: &str) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn send(udp: &UdpSocket, data: &[u8], to: Option<SocketAddr>) {
+fn send(udp: &UdpSocket, data: &[u8], to: Option<DatagramPath>) {
     if let Some(to) = to {
         // UDP has no delivery guarantee anyway; drop on a full socket buffer.
-        let _ = udp.try_send_to(data, to);
+        udp::send(udp, to, data);
     }
 }
 
@@ -125,11 +185,7 @@ impl Userspace {
         wg::ensure_address(&spec.iface, addr, spec.mtu)?;
         // Packets the kernel would forward are not ours to route.
         wg::set_forwarding(&spec.iface, false)?;
-        let std_udp = std::net::UdpSocket::bind(("0.0.0.0", spec.port))
-            .and_then(|s| s.set_nonblocking(true).map(|()| s))
-            .map_err(|source| WgError::Io { what: "binding WireGuard UDP port", source })?;
-        let udp =
-            UdpSocket::from_std(std_udp).map_err(|source| WgError::Io { what: "registering UDP socket", source })?;
+        let udp = udp::bind(spec.port).map_err(|source| WgError::Io { what: "binding WireGuard UDP port", source })?;
         // SAFETY: `tun` is an OwnedFd, so the descriptor stays open and
         // unchanged until the AsyncFd that now owns it is dropped.
         let tun = unsafe { AsyncFd::register(tun) }
@@ -186,7 +242,7 @@ impl Userspace {
                             key: s.key,
                             ip: s.ip,
                             index,
-                            tunn: Mutex::new(tunn),
+                            session: Mutex::new(HubSession { tunnel: tunn, pending: Vec::new() }),
                             endpoint: Mutex::new(None),
                         })
                     }
@@ -207,13 +263,16 @@ impl Userspace {
             .keys
             .values()
             .map(|p| {
-                let (since, tx, rx, _, _) = p.tunn().stats();
+                let (since, tx, rx, _, _) = p.session().tunnel.stats();
                 let last_handshake = since.and_then(|d| i64::try_from(d.as_secs()).ok()).map(|s| t - s);
                 let stats = PeerStats {
                     last_handshake,
                     rx_bytes: u64::try_from(rx).unwrap_or(u64::MAX),
                     tx_bytes: u64::try_from(tx).unwrap_or(u64::MAX),
-                    endpoint: p.endpoint(),
+                    endpoint: p.endpoint().map(|p| match p.remote.ip().to_canonical() {
+                        IpAddr::V4(ip) => (ip, p.remote.port()).into(),
+                        IpAddr::V6(_) => p.remote,
+                    }),
                 };
                 (p.key, stats)
             })
@@ -244,17 +303,10 @@ impl Userspace {
         let mut buf = vec![0u8; BUF];
         let mut out = vec![0u8; BUF];
         loop {
-            let (n, src) = match self.udp.recv_from(&mut buf).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(error = %e, "WireGuard UDP receive failed");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
+            let (n, src) = udp::next_datagram(&self.udp, &mut buf, "WireGuard").await;
             // Cheap MAC checks (and cookie replies under load) before any
             // public-key work, so forged handshakes cannot pin this loop.
-            match self.limiter.verify_packet(Some(src.ip()), &buf[..n], &mut out) {
+            match self.limiter.verify_packet(Some(src.remote.ip()), &buf[..n], &mut out) {
                 Ok(_) => {}
                 Err(TunnResult::WriteToNetwork(cookie)) => {
                     send(&self.udp, cookie, Some(src));
@@ -263,31 +315,35 @@ impl Userspace {
                 Err(_) => continue,
             }
             let Some(peer) = self.find_peer(&buf[..n]) else { continue };
-            let mut tunn = peer.tunn();
-            match tunn.decapsulate(Some(src.ip()), &buf[..n], &mut out) {
+            let mut session = peer.session();
+            let received = match session.tunnel.decapsulate(Some(src.remote.ip()), &buf[..n], &mut out) {
                 TunnResult::WriteToNetwork(p) => {
                     send(&self.udp, p, Some(src));
-                    // Flush packets queued while the handshake was pending.
-                    while let TunnResult::WriteToNetwork(p) = tunn.decapsulate(None, &[], &mut out) {
+                    // This queue contains only locally generated hub traffic.
+                    while let TunnResult::WriteToNetwork(p) = session.tunnel.decapsulate(None, &[], &mut out) {
                         send(&self.udp, p, Some(src));
                     }
                     *peer.endpoint.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
+                    None
                 }
-                TunnResult::WriteToTunnelV4(p, from) => {
-                    // Cryptokey routing: a peer may only send from its own address.
-                    if from == peer.ip {
-                        *peer.endpoint.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
-                        let packet = p.to_vec();
-                        drop(tunn);
-                        self.route(&peer, &packet, &mut out);
-                    }
+                TunnResult::WriteToTunnelV4(p, from) if from == peer.ip => {
+                    *peer.endpoint.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
+                    Some(p.to_vec())
                 }
-                TunnResult::WriteToTunnelV6(..) | TunnResult::Done | TunnResult::Err(_) => {}
+                _ => None,
+            };
+            let queued = session.ready();
+            drop(session);
+            if let Some(packet) = received {
+                self.route(&peer, &packet, &mut out);
+            }
+            for entry in queued {
+                self.forward(&peer, entry.sender, entry.flow, &entry.packet, &mut out);
             }
         }
     }
 
-    /// Delivers a decrypted packet from `from` to the hub or another peer.
+    /// Delivers a decrypted packet from an authenticated source to the hub or another peer.
     fn route(&self, from: &Peer, packet: &[u8], out: &mut [u8]) {
         let Some(flow) = ipv4_flow(packet) else { return };
         if flow.dst == self.server_ip {
@@ -299,46 +355,27 @@ impl Userspace {
         let Some(to) = self.peers().addresses.get(&flow.dst).cloned() else { return };
         let (sport, dport) = flow.ports.unwrap_or((0, 0));
         let key = (flow.src, flow.dst, flow.proto, sport, dport);
-        let reverse = (flow.dst, flow.src, flow.proto, dport, sport);
-        let allowed = {
-            let mut flows = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
-            let now = Instant::now();
-            let live = |k: &FlowKey, flows: &HashMap<FlowKey, Instant>| {
-                flows.get(k).is_some_and(|t| now.duration_since(*t) < FLOW_TTL)
-            };
-            if live(&reverse, &flows) {
-                flows.insert(reverse, now);
-                true
-            } else if live(&key, &flows) {
-                flows.insert(key, now);
-                true
-            } else if self.acl.read().unwrap_or_else(PoisonError::into_inner).allows(
-                from.ip,
-                flow.dst,
-                flow.proto,
-                flow.ports.map(|p| p.1),
-            ) {
-                // A new flow: keep the table bounded against port sweeps.
-                if flows.len() >= MAX_FLOWS {
-                    flows.retain(|_, t| now.duration_since(*t) < FLOW_TTL);
-                }
-                let room = flows.len() < MAX_FLOWS;
-                if room {
-                    flows.insert(key, now);
-                }
-                room
-            } else {
-                false
-            }
-        };
-        if allowed {
-            self.encapsulate(&to, packet, out);
+        self.forward(&to, from.key, key, packet, out);
+    }
+
+    fn forward(&self, to: &Peer, sender: [u8; 32], flow: FlowKey, packet: &[u8], out: &mut [u8]) {
+        let peers = self.peers();
+        if peers.addresses.get(&flow.0).is_none_or(|p| p.key != sender)
+            || peers.addresses.get(&flow.1).is_none_or(|p| p.key != to.key)
+        {
+            return;
+        }
+        let acl = self.acl.read().unwrap_or_else(PoisonError::into_inner);
+        if allow_flow(&acl, &mut self.flows.lock().unwrap_or_else(PoisonError::into_inner), flow, Instant::now())
+            && let TunnResult::WriteToNetwork(p) = to.session().forward(sender, flow, packet, out)
+        {
+            send(&self.udp, p, to.endpoint());
         }
     }
 
     fn encapsulate(&self, to: &Peer, packet: &[u8], out: &mut [u8]) {
         let endpoint = to.endpoint();
-        if let TunnResult::WriteToNetwork(p) = to.tunn().encapsulate(packet, out) {
+        if let TunnResult::WriteToNetwork(p) = to.session().tunnel.encapsulate(packet, out) {
             send(&self.udp, p, endpoint);
         }
     }
@@ -361,6 +398,9 @@ impl Userspace {
                 continue;
             };
             let Some(flow) = ipv4_flow(&buf[..n]) else { continue };
+            if flow.src != self.server_ip {
+                continue;
+            }
             let Some(peer) = self.peers().addresses.get(&flow.dst).cloned() else { continue };
             self.encapsulate(&peer, &buf[..n], &mut out);
         }
@@ -376,7 +416,7 @@ impl Userspace {
             let peers: Vec<Arc<Peer>> = self.peers().keys.values().cloned().collect();
             for p in peers {
                 let endpoint = p.endpoint();
-                if let TunnResult::WriteToNetwork(pkt) = p.tunn().update_timers(&mut out) {
+                if let TunnResult::WriteToNetwork(pkt) = p.session().tunnel.update_timers(&mut out) {
                     send(&self.udp, pkt, endpoint);
                 }
             }
@@ -391,5 +431,56 @@ impl Userspace {
                     .retain(|_, t| now.duration_since(*t) < FLOW_TTL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_forwarding_returns_to_the_acl_after_a_real_handshake() {
+        let a = StaticSecret::from([9; 32]);
+        let b = StaticSecret::from([7; 32]);
+        let mut hub =
+            HubSession { tunnel: Tunn::new(a.clone(), PublicKey::from(&b), None, None, 1, None), pending: Vec::new() };
+        let mut device = Tunn::new(b, PublicKey::from(&a), None, None, 2, None);
+        let flow = (Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(10, 77, 0, 3), 17, 1000, 8000);
+        let mut acl = Acl::default();
+        acl.all.insert((flow.0, flow.1));
+        let mut flows = HashMap::new();
+        assert!(allow_flow(&acl, &mut flows, flow, Instant::now()));
+        let (mut hbuf, mut dbuf) = ([0; 256], [0; 256]);
+        let TunnResult::WriteToNetwork(init) = hub.forward([8; 32], flow, b"legacy packet", &mut hbuf) else {
+            panic!("missing initiation");
+        };
+        assert!(hub.ready().is_empty());
+        acl.e2ee.insert((flow.0, flow.1));
+        let TunnResult::WriteToNetwork(reply) = device.decapsulate(None, init, &mut dbuf) else {
+            panic!("missing handshake response");
+        };
+        assert!(matches!(hub.tunnel.decapsulate(None, reply, &mut hbuf), TunnResult::WriteToNetwork(_)));
+        assert!(matches!(hub.tunnel.decapsulate(None, &[], &mut hbuf), TunnResult::Done));
+        let delayed = hub.ready().pop().unwrap();
+        assert_eq!((delayed.sender, delayed.packet.as_slice()), ([8; 32], b"legacy packet".as_slice()));
+        assert!(!allow_flow(&acl, &mut flows, delayed.flow, Instant::now()));
+    }
+
+    #[test]
+    fn encrypted_pair_overrides_cached_flows_in_both_directions() {
+        let a = Ipv4Addr::new(10, 77, 0, 2);
+        let b = Ipv4Addr::new(10, 77, 0, 3);
+        let mut acl = Acl::default();
+        acl.all.extend([(a, b), (b, a)]);
+        let mut flows = HashMap::new();
+        let now = Instant::now();
+        let outgoing = (a, b, 6, 12345, 80);
+        let reply = (b, a, 6, 80, 12345);
+        assert!(allow_flow(&acl, &mut flows, outgoing, now));
+        assert!(allow_flow(&acl, &mut flows, reply, now));
+        acl.e2ee = acl.all.clone();
+        assert!(!allow_flow(&acl, &mut flows, outgoing, now));
+        assert!(!allow_flow(&acl, &mut flows, reply, now));
+        assert!(!allow_flow(&Acl::default(), &mut flows, reply, now));
     }
 }

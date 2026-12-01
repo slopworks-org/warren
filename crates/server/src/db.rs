@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS devices (
     agent_version TEXT NOT NULL DEFAULT '',
     last_seen_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS device_e2ee (
+    device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS device_updates (
     device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
     allowed INTEGER NOT NULL,
@@ -294,6 +297,8 @@ pub struct Device {
     pub address: Ipv4Addr,
     /// Agent or manual config.
     pub kind: DeviceKind,
+    /// This agent has negotiated peer-to-peer encryption over its control tunnel.
+    pub e2ee: bool,
     /// Disabled devices are removed from the hub but kept.
     pub enabled: bool,
     /// Creation time.
@@ -479,7 +484,8 @@ const DEVICE_COLS: &str =
      (SELECT allowed FROM device_updates WHERE device_id = devices.id),
      (SELECT target FROM device_updates WHERE device_id = devices.id),
      (SELECT generation FROM device_updates WHERE device_id = devices.id),
-     (SELECT channel FROM device_updates WHERE device_id = devices.id)";
+     (SELECT channel FROM device_updates WHERE device_id = devices.id),
+     EXISTS(SELECT 1 FROM device_e2ee WHERE device_id = devices.id)";
 
 fn device_row(r: &Row<'_>) -> DbResult<Device> {
     let address: String = r.get(4)?;
@@ -492,6 +498,7 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
         address: address.parse().map_err(|_| DbError::Corrupt("devices.address"))?,
         kind: enum_from(&kind, "devices.kind")?,
         enabled: r.get(6)?,
+        e2ee: r.get(16)?,
         created_at: r.get(7)?,
         hostname: r.get(8)?,
         os: r.get(9)?,
@@ -1029,6 +1036,14 @@ impl Db {
 
     // ---- devices ----
 
+    pub(crate) fn enable_e2ee(&self, id: i64, key: &str) -> DbResult<()> {
+        self.c().execute(
+            "INSERT OR IGNORE INTO device_e2ee SELECT id FROM devices WHERE id=?1 AND public_key=?2 AND kind='agent' AND enabled",
+            params![id, key],
+        )?;
+        Ok(())
+    }
+
     fn read_devices(c: &Connection) -> DbResult<Vec<Device>> {
         collect(c, &format!("SELECT {DEVICE_COLS} FROM devices ORDER BY id"), [], device_row)
     }
@@ -1395,7 +1410,7 @@ impl Db {
         public_key: &str,
         address: Ipv4Addr,
     ) -> DbResult<Option<i64>> {
-        self.register_device_inner(token_id, name, public_key, address, None)
+        self.register_device_inner(token_id, name, public_key, address, false, None)
     }
 
     pub(crate) fn register_device_inner(
@@ -1404,6 +1419,7 @@ impl Db {
         name: &str,
         public_key: &str,
         address: Ipv4Addr,
+        e2ee: bool,
         receipt: Option<ReceiptSigner<'_>>,
     ) -> DbResult<Option<i64>> {
         let mut c = self.c();
@@ -1421,6 +1437,9 @@ impl Db {
         let Some((user, group_ids)) = token else { return Ok(None) };
         let group_ids = parse_group_ids(group_ids)?;
         let id = insert_device(&tx, user, name, public_key, address, DeviceKind::Agent, time)?;
+        if e2ee {
+            tx.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [id])?;
+        }
         attach_device_groups(&tx, user, id, group_ids.as_deref())?;
         if let Some(receipt) = receipt {
             let device = read_device(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -1775,6 +1794,7 @@ mod tests {
                 "phone",
                 "key",
                 Ipv4Addr::new(10, 77, 0, 2),
+                false,
                 Some(ReceiptSigner { request_hash: "hash", sign: &|_| "signed reply".into() }),
             )
             .unwrap()

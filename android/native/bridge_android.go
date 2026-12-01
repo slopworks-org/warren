@@ -72,11 +72,11 @@ func warrenSocket(mesh, ipv6 C.int) C.int {
 	if tunnel == nil {
 		return -1
 	}
-	dev := tunnel.hub
+	base := tunnel.hub.Bind()
 	if mesh != 0 {
-		dev = tunnel.lan
+		base = tunnel.relay.Bind
 	}
-	bind := dev.Bind().(conn.PeekLookAtSocketFd)
+	bind := base.(conn.PeekLookAtSocketFd)
 	fd, err := bind.PeekLookAtSocketFd4()
 	if ipv6 != 0 {
 		fd, err = bind.PeekLookAtSocketFd6()
@@ -112,8 +112,8 @@ func warrenSetHub(config *C.char) C.int {
 }
 
 //export warrenSetLAN
-func warrenSetLAN(config, ips *C.char, deadline C.int64_t) C.int {
-	if tunnel == nil || tunnel.configureLAN(C.GoString(config), C.GoString(ips), time.Duration(deadline)) != nil {
+func warrenSetLAN(config, ips, relay *C.char, deadline C.int64_t) C.int {
+	if tunnel == nil || tunnel.configurePeers(C.GoString(config), C.GoString(ips), C.GoString(relay), time.Duration(deadline)) != nil {
 		return 0
 	}
 	return 1

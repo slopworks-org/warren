@@ -30,7 +30,44 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 
+internal const val TEST_RELAY_SESSION = "0123456789abcdef0123456789abcdef"
+
 class LiveRoutesTest {
+    @Test
+    fun consecutiveUnchangedCellularPollsRenewBeforeThePreviousLeaseExpires() = runBlocking {
+        val poll = PeerPoll.NO_LAN
+        listener().use { server ->
+            val config = config(server, revision)
+            val replies = async(Dispatchers.IO) {
+                repeat(4) {
+                    server.accept().use { socket ->
+                        val path = socket.request()
+                        assertTrue(path.contains("&wait=${poll.waitSeconds}&"))
+                        assertTrue(path.contains("&session=$TEST_RELAY_SESSION&"))
+                        socket.respond("304 Not Modified")
+                    }
+                }
+            }
+            var now = 2_000_000_000L
+            var deadline = requireNotNull(poll.renewedDeadline(1_000_000_000L, now))
+            repeat(4) {
+                val start = now
+                val wait = poll.waitWithinLease(start, deadline)
+                assertEquals(50, wait)
+                assertNull(AgentClient.poll(config, wait, emptyList(), 51820, TEST_RELAY_SESSION) {})
+                now += (poll.waitSeconds + 2) * 1_000_000_000L
+                assertTrue("peer traffic must remain authorized throughout the poll", now < deadline)
+                val renewed = requireNotNull(poll.renewedDeadline(start, now))
+                assertTrue(renewed > deadline)
+                deadline = renewed
+            }
+            assertEquals(0, poll.waitWithinLease(deadline - 51_000_000_000L, deadline))
+            assertEquals(0, poll.waitWithinLease(deadline - 1_000_000_000L, deadline))
+            assertNull(poll.renewedDeadline(now, now + 120_000_000_000L))
+            replies.await()
+        }
+    }
+
     @Test
     fun directoryDenialRetiresPendingPollBeforeBackoffAndPreservesIntentUntilStop() = runBlocking {
         listener().use { server ->
@@ -79,7 +116,7 @@ class LiveRoutesTest {
                                 lanAuthorized = false
                             }) {
                                 val current = profile.config
-                                assertNull(AgentClient.poll(current, 0, emptyList(), 0, onForbidden = ::revoke))
+                                assertNull(AgentClient.poll(current, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                                 forwarding = true
                                 lanAuthorized = true
                                 update(current, listOf(lanPeer))
@@ -88,7 +125,7 @@ class LiveRoutesTest {
                                 staleStarted.receive()
                                 update(config(server, revision), listOf(lanPeer))
                                 try {
-                                    AgentClient.poll(current, 50, emptyList(), 0, onForbidden = ::revoke)
+                                    AgentClient.poll(current, 50, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke)
                                     throw AssertionError("a pending poll survived directory denial")
                                 } finally {
                                     assertFalse(forwarding)
@@ -152,10 +189,10 @@ class LiveRoutesTest {
                 statuses.add(it)
                 if (it.peers != null) loaded.complete(Unit)
             }, disableForwarding = { throw AssertionError("conflict withdrew forwarding") }) {
-                assertNull(AgentClient.poll(current, 0, emptyList(), 0, onForbidden = ::revoke))
+                assertNull(AgentClient.poll(current, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                 update(current, listOf(lanPeer))
                 withTimeout(5000) { loaded.await() }
-                assertNull(AgentClient.poll(current, 0, emptyList(), 0, onForbidden = ::revoke))
+                assertNull(AgentClient.poll(current, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                 assertTrue(ready)
             }
             replies.await()

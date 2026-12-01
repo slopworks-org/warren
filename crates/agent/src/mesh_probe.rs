@@ -36,6 +36,10 @@ impl Probe {
 
     /// Sends a new challenge. Failed sends do not prolong the route's lifetime.
     pub fn send(&mut self, socket: &UdpSocket, ip: Ipv4Addr, now: Instant) {
+        self.send_to(socket, SocketAddr::new(IpAddr::V6(address(ip)), PORT), now);
+    }
+
+    pub fn send_to(&mut self, socket: &UdpSocket, target: SocketAddr, now: Instant) {
         // Keep the same outstanding challenge while the other watcher's
         // independently scheduled receive loop is handling it.
         let (nonce, sent) = if let Some(pending) = self.pending.filter(|(_, sent)| now.duration_since(*sent) < SILENCE)
@@ -48,17 +52,23 @@ impl Probe {
         let mut packet = [0; PACKET_LEN];
         packet[0] = 1;
         packet[1..].copy_from_slice(&nonce);
-        if socket.send_to(&packet, SocketAddr::new(IpAddr::V6(address(ip)), PORT)).is_ok() {
+        if socket.send_to(&packet, target).is_ok() {
             self.pending = Some((nonce, sent));
         }
     }
 
     /// Validates a response once, only for an unexpired outstanding challenge.
     pub fn receive(&mut self, packet: &[u8], now: Instant) {
+        self.receive_with(packet, now, |nonce| nonce);
+    }
+
+    pub fn receive_with(&mut self, packet: &[u8], now: Instant, proof: impl FnOnce([u8; 16]) -> [u8; 16]) {
         if packet.len() != PACKET_LEN || packet[0] != 2 {
             return;
         }
-        if self.pending.is_some_and(|(nonce, sent)| now.duration_since(sent) < SILENCE && packet[1..] == nonce) {
+        if self.pending.is_some_and(|(nonce, sent)| {
+            now.duration_since(sent) < SILENCE && warren_proto::codec::ct_eq(&packet[1..], &proof(nonce))
+        }) {
             self.pending = None;
             self.heard = Some(now);
         }

@@ -48,13 +48,15 @@ impl Paths {
 }
 
 /// Everything the agent persists besides its key.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Saved {
     /// Server URL as given to `warren up`.
     pub server: String,
     pub interface: String,
     pub mtu: u32,
     pub tunnel: AgentConfig,
+    /// Once negotiated, every live config must contain peer encryption.
+    pub e2ee_required: bool,
 }
 
 fn format_err(what: &'static str) -> impl FnOnce(warren_proto::Error) -> Error {
@@ -80,20 +82,55 @@ impl Saved {
         let mut text = String::new();
         file.read_to_string(&mut text).map_err(read)?;
         let kv = Kv::parse(&text).map_err(format_err("agent.conf"))?;
+        let tunnel = AgentConfig::from_kv(&kv).map_err(format_err("agent.conf"))?;
         Ok(Saved {
             server: kv.req("server").map_err(format_err("agent.conf"))?.to_string(),
             interface: kv.get("interface").unwrap_or(DEFAULT_INTERFACE).to_string(),
             mtu: kv.get("mtu").and_then(|m| m.parse().ok()).unwrap_or(DEFAULT_MTU),
-            tunnel: AgentConfig::from_kv(&kv).map_err(format_err("agent.conf"))?,
+            e2ee_required: kv.get("e2ee_required") == Some("1") || tunnel.relay.is_some(),
+            tunnel,
+        })
+    }
+
+    /// The saved hub identity authorizes only contacting its control listener.
+    pub fn bootstrap(&self) -> Result<Self> {
+        let config = &self.tunnel;
+        let control = config
+            .control
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| Error::InvalidConfig("invalid control address"))?;
+        let host_prefix = if control.is_ipv4() { 32 } else { 128 };
+        let mut peers = config.peers.clone();
+        for peer in &mut peers {
+            peer.allowed_ips = vec![format!("{}/{host_prefix}", control.ip())];
+        }
+        Ok(Self {
+            server: self.server.clone(),
+            interface: self.interface.clone(),
+            mtu: self.mtu,
+            e2ee_required: self.e2ee_required || config.relay.is_some(),
+            tunnel: AgentConfig {
+                version: u64::MAX,
+                device_id: config.device_id,
+                name: config.name.clone(),
+                address: config.address.clone(),
+                control: config.control.clone(),
+                peers,
+                ..AgentConfig::default()
+            },
         })
     }
 
     pub fn store(&self, path: &Path) -> Result<()> {
+        let bootstrap = self.bootstrap()?;
         let mut kv = Kv::new();
         kv.push("server", &self.server);
         kv.push("interface", &self.interface);
         kv.push("mtu", self.mtu.to_string());
-        self.tunnel.write_kv(&mut kv);
+        bootstrap.tunnel.write_kv(&mut kv);
+        if bootstrap.e2ee_required {
+            kv.push("e2ee_required", "1");
+        }
         let text = format!("# Managed by warren.\n{}", kv.encode());
         write_private(path, text.as_bytes())
     }
@@ -448,26 +485,62 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("warren-agent-test-{}", std::process::id()));
         let paths = Paths { config_dir: dir.clone(), run_dir: dir.clone() };
         assert!(matches!(Saved::load(&paths.config()), Err(Error::NotRegistered)));
-        let saved = Saved {
+        let mut saved = Saved {
             server: "https://vpn.example.com".into(),
             interface: "warren0".into(),
             mtu: 1420,
+            e2ee_required: false,
             tunnel: AgentConfig {
                 version: 1,
                 device_id: 2,
                 name: "r".into(),
                 address: "10.77.0.2/16".into(),
                 control: "10.77.0.1:7180".into(),
-                peers: vec![],
+                peers: vec![warren_proto::PeerConfig {
+                    public_key: codec::encode_key(&[1; 32]),
+                    endpoint: "vpn.example.com:51820".into(),
+                    allowed_ips: vec!["10.77.0.0/16".into()],
+                    keepalive: 25,
+                }],
                 lan_peers: vec![],
+                relay: None,
                 update: String::new(),
                 update_generation: None,
             },
         };
         saved.store(&paths.config()).unwrap();
         let back = Saved::load(&paths.config()).unwrap();
-        assert_eq!(back.tunnel, saved.tunnel);
+        assert_eq!(back.tunnel, saved.bootstrap().unwrap().tunnel);
+        assert!(!back.e2ee_required);
         assert_eq!(back.server, saved.server);
+        let peer = |key, ip: &str| warren_proto::PeerConfig {
+            public_key: codec::encode_key(&[key; 32]),
+            endpoint: String::new(),
+            allowed_ips: vec![ip.into()],
+            keepalive: 0,
+        };
+        saved.tunnel.lan_peers.push(peer(2, "10.77.0.3/32"));
+        saved.tunnel.relay = Some(warren_proto::RelayConfig {
+            secret: [9; 32],
+            port: 51821,
+            hub_ips: vec![[10, 77, 0, 4].into()],
+            peers: vec![peer(3, "10.77.0.5/32")],
+        });
+        saved.tunnel.update = "9.0.0".into();
+        // Earlier agents wrote the whole live policy. Reading it must retain the
+        // downgrade protection when the bootstrap is rewritten.
+        fs::write(paths.config(), format!("server={}\n{}", saved.server, saved.tunnel.to_kv().encode())).unwrap();
+        let legacy = Saved::load(&paths.config()).unwrap();
+        assert!(legacy.e2ee_required);
+        legacy.store(&paths.config()).unwrap();
+        let text = fs::read_to_string(paths.config()).unwrap();
+        for field in ["relay_secret", "relay_port", "e2ee_peer", "hub_ip", "lan_peer_v2", "update="] {
+            assert!(!text.contains(field), "persisted {field}");
+        }
+        let back = Saved::load(&paths.config()).unwrap();
+        assert!(back.e2ee_required);
+        assert_eq!(back.tunnel.version, u64::MAX);
+        assert_eq!(back.tunnel.peers[0].allowed_ips, ["10.77.0.1/32"]);
         let (sk, _) = generate_keypair().unwrap();
         store_key(&paths.key(), &sk).unwrap();
         assert_eq!(fs::metadata(paths.key()).unwrap().permissions().mode() & 0o777, 0o600);

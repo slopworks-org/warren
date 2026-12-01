@@ -66,6 +66,16 @@ fn server_error(r: &http::Response) -> Error {
     Error::Server { status: r.status, message }
 }
 
+fn enrollment_config(token: &RegToken, nonce: &str, reply: &Kv) -> Result<AgentConfig> {
+    if !register::verify_reply(&token.secret, nonce, reply) {
+        return Err(Error::BadReply("registration reply failed authentication"));
+    }
+    if !reply.get_all("e2ee").eq(["1"]) {
+        return Err(Error::BadReply("registration reply did not acknowledge peer encryption"));
+    }
+    AgentConfig::from_kv(reply).map_err(|source| Error::Format { what: "registration reply", source })
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let (Some(server), Some(token)) = (&args.server, &args.token) else {
         return Err(Error::Usage("`warren up` needs --server and --token".into()));
@@ -90,6 +100,7 @@ pub fn run(args: &Args) -> Result<()> {
     req.push("os", os_tag());
     req.push("version", warren_proto::VERSION);
     req.push("nonce", &nonce);
+    req.push("e2ee", "1");
     register::sign_request(&token.secret, &mut req);
 
     crate::log!(Info, "registering", server = addr, token = token.id_hex());
@@ -99,20 +110,34 @@ pub fn run(args: &Args) -> Result<()> {
         return Err(server_error(&resp));
     }
     let reply = Kv::parse(&resp.body).map_err(|source| Error::Format { what: "registration reply", source })?;
-    if !register::verify_reply(&token.secret, &nonce, &reply) {
-        return Err(Error::BadReply("registration reply failed authentication"));
-    }
-    let tunnel_cfg =
-        AgentConfig::from_kv(&reply).map_err(|source| Error::Format { what: "registration reply", source })?;
+    let tunnel_cfg = enrollment_config(&token, &nonce, &reply)?;
 
-    let saved =
-        Saved { server: server.clone(), interface: args.interface.clone(), mtu: DEFAULT_MTU, tunnel: tunnel_cfg };
+    let saved = Saved {
+        server: server.clone(),
+        interface: args.interface.clone(),
+        mtu: DEFAULT_MTU,
+        tunnel: tunnel_cfg,
+        e2ee_required: true,
+    }
+    .bootstrap()?;
+    let previous = if args.force
+        && let Ok(old) = Saved::load(&paths.config())
+        && let Ok(key) = state::load_key(&paths.key())
+    {
+        Some((old.interface, state::public_key(&key)))
+    } else {
+        None
+    };
     state::store_key(&paths.key(), &private)?;
     saved.store(&paths.config())?;
+    if let Some((old, public)) = previous {
+        tunnel::remove_owned(&old, public)?;
+        tunnel::remove_owned(&crate::lan::interface(&old), public)?;
+    }
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 
-    match tunnel::apply(&saved, &private) {
-        Ok(()) => println!("Interface {} is configured.", saved.interface),
+    match tunnel::Interfaces::default().apply(&saved, &private, &std::collections::BTreeSet::new()) {
+        Ok(_) => println!("Interface {} is configured.", saved.interface),
         Err(e) => println!("Could not configure the interface yet: {e}"),
     }
     println!(
@@ -128,6 +153,19 @@ pub fn run(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_enrollment_requires_a_single_encryption_acknowledgment() {
+        let token = RegToken { id: [1; 6], secret: [2; 18] };
+        for acks in [&[][..], &["0"], &["1", "1"], &["1", "0"], &["1"]] {
+            let mut receipt = AgentConfig::default().to_kv();
+            for ack in acks {
+                receipt.push("e2ee", *ack);
+            }
+            register::sign_reply(&token.secret, "nonce", &mut receipt);
+            assert_eq!(enrollment_config(&token, "nonce", &receipt).is_ok(), acks == ["1"]);
+        }
+    }
 
     #[test]
     fn register_targets() {

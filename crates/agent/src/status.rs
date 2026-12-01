@@ -73,12 +73,19 @@ fn tunnel_status(saved: &Saved) {
             let (rx, tx) = dev.peers.iter().fold((0, 0), |(r, t), p| (r + p.rx_bytes, t + p.tx_bytes));
             println!("Handshake:  {hs}");
             println!("Traffic:    received {}, sent {}", bytes(rx), bytes(tx));
-            for p in &t.lan_peers {
-                let direct = p.allowed_ips.first().and_then(|ip| ip.parse::<wg::AllowedIp>().ok()).is_some_and(|ip| {
-                    wg::routes_to(&crate::lan::interface(&saved.interface), ip.addr).unwrap_or(false)
-                });
-                let path = if direct { "direct" } else { "through the server" };
-                println!("LAN peer:   {} at {}, {path}", p.allowed_ips.join(","), p.endpoint);
+            let mesh = crate::lan::interface(&saved.interface);
+            if let Ok(device) = wg::get_device(&mesh) {
+                for p in &device.peers {
+                    // Legacy LAN peers have both a host route and a private IPv6 probe address.
+                    if let Some(ip) = p.allowed_ips.iter().find(|ip| ip.addr.is_ipv4())
+                        && p.allowed_ips.iter().any(|ip| ip.addr.is_ipv6())
+                        && let Some(endpoint) = p.endpoint
+                    {
+                        let direct = wg::routes_to(&mesh, ip.addr).unwrap_or(false);
+                        let path = if direct { "direct" } else { "through the server" };
+                        println!("LAN peer:   {ip} at {endpoint}, {path}");
+                    }
+                }
             }
         }
         Err(e) if wg::link_index(&saved.interface).is_none() => println!("Tunnel:     down ({e})"),
@@ -107,6 +114,11 @@ fn control_status(path: &std::path::Path) {
         println!("Control:    agent is not running");
         return;
     }
+    for path in kv.get_all("e2ee_path") {
+        if let Some((ip, path)) = path.split_once(' ') {
+            println!("E2EE peer:  {ip} via {path}");
+        }
+    }
     let state = kv.get("state").unwrap_or("unknown");
     let contact = kv.get("last_contact").and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0).map_or_else(
         || "never".to_string(),
@@ -132,13 +144,18 @@ pub fn down(args: &Args) -> Result<()> {
         Saved::load(&args.paths.config()).ok()
     };
     let iface = saved.map_or_else(|| args.interface.clone(), |s| s.interface);
-    if wg::link_index(&iface).is_some() {
-        wg::delete_link(&iface)?;
-        println!("Removed interface {iface}.");
+    let public = if args.forget {
+        registration.as_ref().and_then(|r| r.public_key().ok())
     } else {
-        println!("Interface {iface} is not present.");
+        crate::state::load_key(&args.paths.key()).ok().map(|key| crate::state::public_key(&key))
+    };
+    if let Some(public) = public {
+        for name in [&iface, &crate::lan::interface(&iface)] {
+            if tunnel::remove_owned(name, public)? {
+                println!("Removed interface {name}.");
+            }
+        }
     }
-    crate::tunnel::remove_direct(&iface)?;
     if let Some(registration) = registration {
         registration.revoke()?;
     }

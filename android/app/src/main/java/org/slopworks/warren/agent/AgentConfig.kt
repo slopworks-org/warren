@@ -48,17 +48,38 @@ internal data class Endpoint(val host: String, val port: Int) {
     }
 }
 
+private fun peerKey(encoded: String): String {
+    val decoded = Base64.getDecoder().decode(encoded)
+    require(decoded.size == 32 && decoded.any { it != 0.toByte() })
+    return decoded.hex()
+}
+
 internal data class Peer(val key: String, val endpoint: Endpoint, val allowed: List<Prefix>, val keepalive: Int) {
     companion object {
         fun parse(text: String): Peer {
             val (key, endpoint, allowed, keepalive) = text.split(' ').also { require(it.size == 4) }
-            val decoded = Base64.getDecoder().decode(key)
-            require(decoded.size == 32 && decoded.any { it != 0.toByte() })
-            return Peer(decoded.hex(), Endpoint.parse(endpoint), allowed.split(',').map(Prefix::parse),
+            return Peer(peerKey(key), Endpoint.parse(endpoint), allowed.split(',').map(Prefix::parse),
                 keepalive.toInt().also { require(it in 0..65535) })
         }
     }
 }
+
+internal data class EncryptedPeer(val key: String, val address: Ipv4, val direct: Endpoint?, val keepalive: Int) {
+    companion object {
+        fun parse(row: String): EncryptedPeer {
+            val (key, endpoint, route, interval) = row.split(' ').also { require(it.size == 4) }
+            val host = Prefix.parse(route).also { require(it.bits == 32) }.ip
+            val direct = endpoint.takeUnless { it == "-" }?.let(Endpoint::parse)
+            require(direct == null || Ipv4.parse(direct.host).isPrivate)
+            return EncryptedPeer(peerKey(key), host, direct, interval.toInt().also { require(it in 0..65535) })
+        }
+    }
+}
+
+internal class RelayConfig(val port: Int, val secret: String, val peers: List<EncryptedPeer>, val hubIps: List<Ipv4>)
+
+private fun Pairs.requiresEncryption() =
+    all("e2ee") == listOf("1") || all("e2ee_required") == listOf("1") || all("relay_secret").isNotEmpty()
 
 internal data class RoutePeer(val id: String, val address: Ipv4, val name: String?) {
     companion object {
@@ -85,7 +106,9 @@ internal class AgentConfig(
     val lan: List<Peer>,
     val routePeers: List<RoutePeer>?,
     val routePage: RoutePage?,
+    val relay: RelayConfig? = null,
 ) {
+    val requiresEncryption = relay != null || Pairs.parse(wire).requiresEncryption()
     val isBootstrap get() = version == BOOTSTRAP_VERSION
 
     // A legacy server can omit rows at its count or byte limit. At most
@@ -107,7 +130,9 @@ internal class AgentConfig(
                 "address" to fields.one("address"),
                 "control" to fields.one("control"),
                 "peer" to fields.one("peer"),
-            ).encode()
+            ).encode() + if (fields.requiresEncryption()) {
+                "e2ee_required=1\n"
+            } else ""
         }
 
         fun parse(fields: Pairs): AgentConfig {
@@ -125,6 +150,18 @@ internal class AgentConfig(
                 route.ip
             }
             require(addresses.distinct().size == lan.size && lan.map(Peer::key).distinct().size == lan.size)
+            val relay = if (listOf("relay_port", "relay_secret", "e2ee_peer", "hub_ip").any { fields.all(it).isNotEmpty() }) {
+                val port = fields.one("relay_port").toInt().also { require(it in 1..65535) }
+                val secret = fields.one("relay_secret").also { require(it.matches(Regex("[0-9a-f]{64}"))) }
+                val peers = fields.all("e2ee_peer").map(EncryptedPeer::parse)
+                val hubIps = fields.all("hub_ip").map(Ipv4::parse)
+                val pins = peers.map { it.address }.toSet()
+                require(pins.size == peers.size && peers.map { it.key }.distinct().size == peers.size)
+                require(peers.none { it.key == hub.key || lan.any { l -> l.key == it.key } })
+                require(pins.none { it in addresses || it in hubIps })
+                require((pins + hubIps).all { ip -> ip != address.ip && ip != controlIp && hub.allowed.any { it.contains(ip) } })
+                RelayConfig(port, secret, peers, hubIps)
+            } else null
             val marker = fields.all("route_peers")
             require(marker in listOf(emptyList(), listOf("1"), listOf("2")))
             val targets = RouteTargets(address.ip, controlIp, hub.allowed)
@@ -132,7 +169,7 @@ internal class AgentConfig(
             val routePage = if (marker == listOf("2")) RoutePage.parse(fields, targets) else null
             require(marker.isNotEmpty() || fields.all("route_peer").isEmpty())
             return AgentConfig(fields.encode("mac"), fields.one("version").toULong(),
-                fields.one("device_id").toULong(), fields.one("name"), address, control, hub, lan, routePeers, routePage)
+                fields.one("device_id").toULong(), fields.one("name"), address, control, hub, lan, routePeers, routePage, relay)
         }
     }
 }

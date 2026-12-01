@@ -421,7 +421,7 @@ install_server() {
       echo "Create an admin with 'warren-server create-admin <name>'"
       echo "or set a new password with 'warren-server reset-password <name>'."
     fi
-    echo "Open ports 80/tcp, 443/tcp and 51820/udp if a firewall is in front of this server."
+    echo "Open ports 80/tcp, 443/tcp, 51820/udp and 51821/udp if a firewall is in front of this server."
   fi
 }
 

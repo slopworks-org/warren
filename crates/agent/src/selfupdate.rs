@@ -327,6 +327,11 @@ impl<'a> Forget<'a> {
         Saved::load_at(&self.dir, &self.paths.config())
     }
 
+    pub fn public_key(&self) -> io::Result<[u8; 32]> {
+        let key = state::open_at(&self.dir, c"private.key", libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0)?;
+        state::parse_key(&key).map(|key| state::public_key(&key))
+    }
+
     pub fn revoke(self) -> Result<()> {
         let failed = |e| Self::error(self.paths, e);
         if read_consent(&self.dir).is_ok_and(|state| state.is_some_and(|s| s.generation.is_some())) {

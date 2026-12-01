@@ -66,10 +66,22 @@ internal object Registration {
             "os" to os,
             "version" to version,
             "nonce" to nonce,
+            "e2ee" to "1",
             "resume" to "1",
         ).encode()
         val signature = mac(token, "warren-register-resumable-request-v1\n$fields").hex()
         return SignedRequest(nonce, "${fields}mac=$signature\n")
+    }
+
+    fun verifyReceipt(token: ByteArray, request: SignedRequest, reply: Pairs): Boolean {
+        if (!verify(token, request.nonce, reply) || reply.all("resume") != listOf("1")) return false
+        val requested = Pairs.parse(request.body).all("e2ee")
+        val acknowledged = reply.all("e2ee")
+        return when (requested) {
+            emptyList<String>() -> acknowledged.isEmpty() || acknowledged == listOf("1")
+            listOf("1") -> acknowledged == listOf("1")
+            else -> false
+        }
     }
 
     fun verify(token: ByteArray, nonce: String, reply: Pairs): Boolean {

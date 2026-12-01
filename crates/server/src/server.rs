@@ -87,7 +87,7 @@ pub enum Stop {
 ///
 /// # Errors
 /// When storage, keys, certificates, the tunnel or a listener cannot be set up.
-pub async fn run(config: Config) -> Result<Stop, ServerError> {
+pub async fn run(mut config: Config) -> Result<Stop, ServerError> {
     let db = open_db(&config)?;
     let dir = config.data_dir.clone();
     let server_key = load_or_create_key(&dir.join("wg.key")).map_err(io("loading wg.key"))?;
@@ -106,6 +106,14 @@ pub async fn run(config: Config) -> Result<Stop, ServerError> {
         network: config.network(),
         private_key: server_key,
         mtu: config.wireguard.mtu,
+    };
+    let relay = if config.wireguard.backend == crate::config::WgBackendKind::None {
+        None
+    } else {
+        let port = config.relay_port();
+        let socket = crate::udp::bind(port).map_err(io("binding blind UDP relay"))?;
+        config.wireguard.relay_port = Some(socket.local_addr().map_err(io("reading relay port"))?.port());
+        Some(socket)
     };
     let backend = Backend::start(config.wireguard.backend, hub).await?;
     let plain_listener = bind(config.listen_http, "HTTP").await?;
@@ -144,6 +152,9 @@ pub async fn run(config: Config) -> Result<Stop, ServerError> {
         tokio::spawn(crate::http::serve_http(Arc::clone(&state), plain_listener)),
         tokio::spawn(crate::http::serve_https(Arc::clone(&state), admin, tls_listener)),
     ];
+    if let Some(socket) = relay {
+        tasks.push(tokio::spawn(crate::relay::serve(Arc::clone(&state), socket)));
+    }
     if state.config.tls.mode == TlsMode::Acme {
         tasks.push(tokio::spawn(crate::acme::task(Arc::clone(&state))));
     }

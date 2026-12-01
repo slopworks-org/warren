@@ -38,6 +38,23 @@ class ProfileDirectoryPersistenceTest {
     @Test
     fun configDenialReloadsBootstrapAndFetchesFreshRows() = verifyDenial(directory = false)
 
+    @Test
+    fun enrolledBootstrapRejectsAFirstPollWithoutEncryption() = runBlocking {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5000
+            val plain = config(server.localPort, 42, oldRevision, "Peer")
+            val bootstrap = AgentConfig.parse(Pairs.parse(AgentConfig.bootstrapWire(plain + "e2ee=1\n")))
+            val reply = async(Dispatchers.IO) { server.reply(bootstrapPoll, "200 OK", plain) }
+            try {
+                AgentClient.poll(bootstrap.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION) {}
+                fail("Signed enrollment requires encryption on the first poll")
+            } catch (e: AgentException) {
+                assertEquals(AgentFailure.PROTOCOL, e.failure)
+            }
+            reply.await()
+        }
+    }
+
     private fun verifyDenial(directory: Boolean) = runBlocking {
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5000
@@ -71,14 +88,14 @@ class ProfileDirectoryPersistenceTest {
 
             try {
                 withLiveRoutes(false, { emptySet() }, statuses::add, disableForwarding = {}) {
-                    val current = checkNotNull(AgentClient.poll(initial.config.onHostLoopback(), 0, emptyList(), 0, onForbidden = ::revoke))
+                    val current = checkNotNull(AgentClient.poll(initial.config.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                     stale = initial.withConfig(current)
                     store().saveConfig(stale)
                     if (directory) {
                         update(current.onHostLoopback(), emptyList())
                         withTimeout(5000) { awaitCancellation() }
                     } else {
-                        AgentClient.poll(current.onHostLoopback(), 0, emptyList(), 0, onForbidden = ::revoke)
+                        AgentClient.poll(current.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke)
                     }
                 }
                 fail("A 403 must retire the live directory")
@@ -108,14 +125,14 @@ class ProfileDirectoryPersistenceTest {
                 it.peers?.let(loaded::complete)
             }, disableForwarding = { fail("Fresh config denied") }) {
                 val bootstrap = retry.config.onHostLoopback()
-                assertNull(AgentClient.poll(bootstrap, 0, emptyList(), 0, onForbidden = ::revoke))
+                assertNull(AgentClient.poll(bootstrap, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                 assertFalse(ready)
-                val fresh = checkNotNull(AgentClient.poll(bootstrap, 0, emptyList(), 0, onForbidden = ::revoke))
+                val fresh = checkNotNull(AgentClient.poll(bootstrap, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                 store().saveConfig(retry.withConfig(fresh))
                 update(fresh.onHostLoopback(), emptyList())
                 assertEquals(listOf("Fresh private device", "Fresh continuation"),
                     withTimeout(5000) { loaded.await() }.map(PeerPath::name))
-                assertNull(AgentClient.poll(fresh.onHostLoopback(), 0, emptyList(), 0, onForbidden = ::revoke))
+                assertNull(AgentClient.poll(fresh.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
             }
             replies.await()
             assertTrue(statuses.flatMap { it.peers.orEmpty() }.none { it.name == "Old private device" })

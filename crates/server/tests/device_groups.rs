@@ -117,16 +117,73 @@ async fn api_call(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-async fn route_peer_names(control: &Router, ip: Ipv4Addr) -> Vec<String> {
-    let req = Request::get(format!("{CONFIG_PATH}?route_peers=1"))
+async fn control_config(control: &Router, ip: Ipv4Addr, query: &str) -> Kv {
+    let req = Request::get(format!("{CONFIG_PATH}?{query}"))
         .extension(ConnectInfo(SocketAddr::from((ip, 50505))))
         .body(Body::empty())
         .unwrap();
     let resp = control.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
-    let kv = Kv::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
-    kv.get_all("route_peer").map(|row| row.splitn(3, ' ').nth(2).unwrap_or_default().to_string()).collect()
+    Kv::parse(std::str::from_utf8(&bytes).unwrap()).unwrap()
+}
+
+async fn route_peer_names(control: &Router, ip: Ipv4Addr) -> Vec<String> {
+    control_config(control, ip, "route_peers=1")
+        .await
+        .get_all("route_peer")
+        .map(|row| row.splitn(3, ' ').nth(2).unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
+    use warren_proto::{AgentConfig, codec::encode_key};
+    use warren_server::db::DeviceKind;
+
+    let (state, path) = file_state("historical-device-keys");
+    let owner = state.db.create_user("owner", "unused", "user").unwrap().id;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let address = |n| Ipv4Addr::new(10, 77, 0, n);
+    let mut one = [0; 32];
+    one[0] = 1;
+    let valid = [11, 12].map(|n| encode_key(&x25519_dalek::x25519([n; 32], x25519_dalek::X25519_BASEPOINT_BYTES)));
+    let invalid = [encode_key(&[0; 32]), encode_key(&one), encode_key(&[0xff; 32]), "malformed".into()];
+    for (n, key) in (2..).zip(valid.iter().chain(&invalid)) {
+        let id = state.db.create_device(owner, "agent", key, address(n), DeviceKind::Agent).unwrap();
+        db.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [id]).unwrap();
+    }
+    state.rebuild().unwrap();
+    assert_eq!(state.snapshot().peers.iter().map(|p| p.ip).collect::<Vec<_>>(), [address(2), address(3)]);
+    let control = control_router(state);
+    for (source, peer, key) in [(2, 3, &valid[1]), (3, 2, &valid[0])] {
+        let kv = control_config(&control, address(source), "e2ee=1&session=0123456789abcdef0123456789abcdef").await;
+        let relay = AgentConfig::from_kv(&kv).unwrap().relay.unwrap();
+        assert_eq!(relay.hub_ips, Vec::<Ipv4Addr>::new());
+        assert_eq!(relay.peers.len(), 1);
+        assert_eq!(&relay.peers[0].public_key, key);
+        assert_eq!(relay.peers[0].host_ip(), Some(address(peer)));
+    }
+    drop((db, control));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn manual_devices_reject_the_hub_and_low_order_keys_before_allocation() {
+    let state = make_state();
+    let owner = state.db.create_user("alice", "unused", "user").unwrap().id;
+    state.db.create_api_token(owner, "test", &sha256_hex(b"alice-tok")).unwrap();
+    state.rebuild().unwrap();
+    let app = api::router(state.clone());
+    let mut one = [0; 32];
+    one[0] = 1;
+    for key in
+        [&state.server_public_key, &warren_proto::codec::encode_key(&[0; 32]), &warren_proto::codec::encode_key(&one)]
+    {
+        let body = json!({ "name": "phone", "public_key": key });
+        assert_eq!(api_call(&app, "alice-tok", Method::POST, "/devices", Some(body)).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert!(state.db.devices().unwrap().is_empty());
 }
 
 #[tokio::test]

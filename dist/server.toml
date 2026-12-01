@@ -18,6 +18,7 @@ acme_email = "admin@example.com"     # Let's Encrypt account contact
 # [wireguard]
 # backend = "auto"                   # auto | kernel | userspace
 # port = 51820                       # open this UDP port in the VPS firewall
+# relay_port = 51821                 # open this UDP port for encrypted peer traffic (default: hub port + 1)
 # network = "10.77.0.0/16"
 # endpoint = "warren.example.com:51820"
 # lan_peers = true                   # agents on one LAN connect directly, not through this server
