@@ -66,19 +66,30 @@ fn server_error(r: &http::Response) -> Error {
     Error::Server { status: r.status, message }
 }
 
+fn enrollment_config(token: &RegToken, nonce: &str, reply: &Kv) -> Result<AgentConfig> {
+    if !register::verify_reply(&token.secret, nonce, reply) {
+        return Err(Error::BadReply("registration reply failed authentication"));
+    }
+    if !reply.get_all("e2ee").eq(["1"]) {
+        return Err(Error::BadReply("registration reply did not acknowledge peer encryption"));
+    }
+    AgentConfig::from_kv(reply).map_err(|source| Error::Format { what: "registration reply", source })
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let (Some(server), Some(token)) = (&args.server, &args.token) else {
         return Err(Error::Usage("`warren up` needs --server and --token".into()));
     };
     let token = RegToken::parse(token).ok_or_else(|| Error::Usage("malformed token".into()))?;
     let paths = &args.paths;
-    if paths.config().exists() && !args.force {
+    let (addr, host) = register_target(server)?;
+    let _registration = crate::update_service::claim_enrollment(&paths.config_dir)?;
+    if !args.force && paths.config().try_exists().map_err(Error::io("checking for a previous registration"))? {
         return Err(Error::Usage(format!(
             "already registered ({} exists); pass --force to register again",
             paths.config().display()
         )));
     }
-    let (addr, host) = register_target(server)?;
 
     let (private, public) = state::generate_keypair()?;
     let nonce = codec::hex_encode(&state::random_bytes::<16>()?);
@@ -90,8 +101,12 @@ pub fn run(args: &Args) -> Result<()> {
     req.push("os", os_tag());
     req.push("version", warren_proto::VERSION);
     req.push("nonce", &nonce);
+    req.push("e2ee", "1");
     register::sign_request(&token.secret, &mut req);
 
+    if args.force {
+        prepare_replacement(args)?;
+    }
     crate::log!(Info, "registering", server = addr, token = token.id_hex());
     let resp = http::request(&addr, &host, "POST", REGISTER_PATH, Some(&req.encode()), Duration::from_secs(30))
         .map_err(Error::io(format!("contacting {addr}")))?;
@@ -99,20 +114,22 @@ pub fn run(args: &Args) -> Result<()> {
         return Err(server_error(&resp));
     }
     let reply = Kv::parse(&resp.body).map_err(|source| Error::Format { what: "registration reply", source })?;
-    if !register::verify_reply(&token.secret, &nonce, &reply) {
-        return Err(Error::BadReply("registration reply failed authentication"));
-    }
-    let tunnel_cfg =
-        AgentConfig::from_kv(&reply).map_err(|source| Error::Format { what: "registration reply", source })?;
+    let tunnel_cfg = enrollment_config(&token, &nonce, &reply)?;
 
-    let saved =
-        Saved { server: server.clone(), interface: args.interface.clone(), mtu: DEFAULT_MTU, tunnel: tunnel_cfg };
+    let saved = Saved {
+        server: server.clone(),
+        interface: args.interface.clone(),
+        mtu: DEFAULT_MTU,
+        tunnel: tunnel_cfg,
+        e2ee_required: true,
+    }
+    .bootstrap()?;
     state::store_key(&paths.key(), &private)?;
     saved.store(&paths.config())?;
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 
-    match tunnel::apply(&saved, &private) {
-        Ok(()) => println!("Interface {} is configured.", saved.interface),
+    match tunnel::Interfaces::default().apply(&saved, &private, &std::collections::BTreeSet::new()) {
+        Ok(_) => println!("Interface {} is configured.", saved.interface),
         Err(e) => println!("Could not configure the interface yet: {e}"),
     }
     println!(
@@ -125,9 +142,39 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Finish cleanup before the server can spend the token. A failed cleanup can retry with the old files.
+pub(crate) fn prepare_replacement(args: &Args) -> Result<()> {
+    let paths = &args.paths;
+    let old = match Saved::load(&paths.config()) {
+        Ok(saved) => Some(saved.interface),
+        Err(Error::NotRegistered) => None,
+        Err(e) => return Err(e),
+    };
+    let public = match state::load_key(&paths.key()) {
+        Ok(key) => Some(state::public_key(&key)),
+        Err(Error::NotRegistered) if old.is_none() => None,
+        Err(e) => return Err(e),
+    };
+    let hubs = [old.as_deref().unwrap_or(&args.interface), &args.interface];
+    tunnel::remove_registration(&hubs, || public.ok_or(Error::NotRegistered))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_enrollment_requires_a_single_encryption_acknowledgment() {
+        let token = RegToken { id: [1; 6], secret: [2; 18] };
+        for acks in [&[][..], &["0"], &["1", "1"], &["1", "0"], &["1"]] {
+            let mut receipt = AgentConfig::default().to_kv();
+            for ack in acks {
+                receipt.push("e2ee", *ack);
+            }
+            register::sign_reply(&token.secret, "nonce", &mut receipt);
+            assert_eq!(enrollment_config(&token, "nonce", &receipt).is_ok(), acks == ["1"]);
+        }
+    }
 
     #[test]
     fn register_targets() {

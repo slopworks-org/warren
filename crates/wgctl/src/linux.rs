@@ -1,12 +1,13 @@
 //! Linux implementation over raw netlink sockets.
 
 pub(super) use crate::if_index as link_index;
-use crate::{AllowedIp, DeviceInfo, DeviceSet, PeerInfo, PeerSet};
+use crate::{AllowedIp, DeviceInfo, DeviceSet, NetworkState, PeerInfo, PeerSet};
 use libc::{
     IFA_ADDRESS, IFA_LOCAL, IFLA_IFNAME, IFLA_INFO_KIND, IFLA_LINKINFO, IFLA_MTU, RTM_DELADDR, RTM_DELLINK,
     RTM_GETADDR, RTM_NEWADDR, RTM_NEWLINK,
 };
-use std::io;
+use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, SystemTime};
@@ -32,7 +33,7 @@ const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
 const WG_CMD_GET_DEVICE: u8 = 0;
 const WG_CMD_SET_DEVICE: u8 = 1;
-const WGDEVICE_A_IFNAME: u16 = 2;
+const WGDEVICE_A_IFINDEX: u16 = 1;
 const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
 const WGDEVICE_A_PUBLIC_KEY: u16 = 4;
 const WGDEVICE_A_FLAGS: u16 = 5;
@@ -290,13 +291,17 @@ pub fn create_wireguard_link(name: &str) -> io::Result<()> {
 }
 
 pub fn delete_link(name: &str) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
-    s.request(Msg::new(&ifinfomsg(index(name)?, 0, 0)), RTM_DELLINK, 0).map(drop)
+    delete_link_at(name, index(name)?)
 }
 
-pub fn set_link_up(name: &str, mtu: u32) -> io::Result<()> {
+pub fn delete_link_at(_: &str, index: u32) -> io::Result<()> {
     let mut s = Socket::open(libc::NETLINK_ROUTE)?;
-    let mut m = Msg::new(&ifinfomsg(index(name)?, IFF_UP, IFF_UP));
+    s.request(Msg::new(&ifinfomsg(index, 0, 0)), RTM_DELLINK, 0).map(drop)
+}
+
+pub fn set_link_up(index: u32, mtu: u32) -> io::Result<()> {
+    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
+    let mut m = Msg::new(&ifinfomsg(index, IFF_UP, IFF_UP));
     m.attr(IFLA_MTU, &mtu.to_ne_bytes());
     s.request(m, RTM_NEWLINK, 0).map(drop)
 }
@@ -328,16 +333,22 @@ fn ip_from(d: &[u8]) -> Option<IpAddr> {
     }
 }
 
-pub fn list_addresses(name: &str) -> io::Result<Vec<AllowedIp>> {
-    let idx = index(name)?;
+pub fn network_state(index: u32) -> io::Result<NetworkState> {
     let mut s = Socket::open(libc::NETLINK_ROUTE)?;
+    let links = s.request(Msg::new(&ifinfomsg(index, 0, 0)), libc::RTM_GETLINK, 0)?;
+    let link = links.first().filter(|l| l.len() >= 16).ok_or_else(|| invalid("missing link information"))?;
+    let up = ne_u32(&link[8..]).is_some_and(|flags| flags & IFF_UP != 0);
+    let mtu = Attrs(&link[16..])
+        .find(|(t, _)| *t == IFLA_MTU)
+        .and_then(|(_, d)| ne_u32(d))
+        .ok_or_else(|| invalid("missing link MTU"))?;
     let replies = s.request(Msg::new(&[0u8; 8]), RTM_GETADDR, NLM_F_DUMP)?;
     let mut out = Vec::new();
     for r in replies {
         let (Some(&fam), Some(&cidr), Some(ifindex)) = (r.first(), r.get(1), r.get(4..).and_then(ne_u32)) else {
             continue;
         };
-        if ifindex != idx {
+        if ifindex != index {
             continue;
         }
         let want = if u16::from(fam) == AF_INET { IFA_LOCAL } else { IFA_ADDRESS };
@@ -350,62 +361,107 @@ pub fn list_addresses(name: &str) -> io::Result<Vec<AllowedIp>> {
         }
         out.push(AllowedIp { addr, cidr });
     }
-    Ok(out)
+    Ok(NetworkState { up, mtu, addresses: out })
 }
 
-pub fn add_address(name: &str, a: AllowedIp) -> io::Result<()> {
+pub fn add_address(index: u32, a: AllowedIp) -> io::Result<()> {
     let mut s = Socket::open(libc::NETLINK_ROUTE)?;
-    let mut m = Msg::new(&ifaddrmsg(&a, index(name)?));
+    let mut m = Msg::new(&ifaddrmsg(&a, index));
     let ip = ip_bytes(&a.addr);
     m.attr(IFA_LOCAL, &ip).attr(IFA_ADDRESS, &ip);
     s.request(m, RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE).map(drop)
 }
 
-pub fn del_address(name: &str, a: AllowedIp) -> io::Result<()> {
+pub fn del_address(index: u32, a: AllowedIp) -> io::Result<()> {
     let mut s = Socket::open(libc::NETLINK_ROUTE)?;
-    let mut m = Msg::new(&ifaddrmsg(&a, index(name)?));
+    let mut m = Msg::new(&ifaddrmsg(&a, index));
     m.attr(IFA_LOCAL, &ip_bytes(&a.addr));
     s.request(m, RTM_DELADDR, 0).map(drop)
 }
 
-pub fn host_route(name: &str, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
-    let mut socket = Socket::open(libc::NETLINK_ROUTE)?;
-    let family = if destination.is_ipv4() { AF_INET } else { AF_INET6 };
-    let prefix = if destination.is_ipv4() { 32 } else { 128 };
-    // rtmsg: main table, static protocol, link scope, unicast route.
-    let header = [u8::try_from(family).unwrap_or_default(), prefix, 0, 0, 254, 4, 253, 1, 0, 0, 0, 0];
-    let mut msg = Msg::new(&header);
-    msg.attr(1, &ip_bytes(&destination)).attr(4, &index(name)?.to_ne_bytes());
-    if present {
-        msg.attr(7, &ip_bytes(&source));
+fn host_route_header(destination: IpAddr) -> [u8; 12] {
+    let mut header = [0; 12];
+    header[0] = u8::try_from(family(&destination)).unwrap_or_default();
+    header[1] = if destination.is_ipv4() { 32 } else { 128 };
+    header[4..8].copy_from_slice(&[libc::RT_TABLE_MAIN, libc::RTPROT_STATIC, libc::RT_SCOPE_LINK, libc::RTN_UNICAST]);
+    header
+}
+
+pub fn host_routes(index: u32) -> io::Result<BTreeSet<Ipv4Addr>> {
+    let header = host_route_header(Ipv4Addr::UNSPECIFIED.into());
+    let mut query = [0; 12];
+    query[0] = header[0];
+    let routes = Socket::open(libc::NETLINK_ROUTE)?.request(Msg::new(&query), libc::RTM_GETROUTE, NLM_F_DUMP)?;
+    let mut ips = BTreeSet::new();
+    for r in routes {
+        let Some(attrs) = r.get(12..) else { continue };
+        if r[..8] == header[..8]
+            && Attrs(attrs).any(|(t, v)| t == libc::RTA_OIF && ne_u32(v) == Some(index))
+            && let Some(IpAddr::V4(ip)) = Attrs(attrs).find(|(t, _)| *t == libc::RTA_DST).and_then(|(_, v)| ip_from(v))
+        {
+            ips.insert(ip);
+        }
     }
-    let result =
-        socket.request(msg, if present { 24 } else { 25 }, if present { NLM_F_CREATE | NLM_F_REPLACE } else { 0 });
+    Ok(ips)
+}
+
+pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
+    let mut socket = Socket::open(libc::NETLINK_ROUTE)?;
+    let mut msg = Msg::new(&host_route_header(destination));
+    msg.attr(libc::RTA_DST, &ip_bytes(&destination)).attr(libc::RTA_OIF, &index.to_ne_bytes());
+    if present {
+        msg.attr(libc::RTA_PREFSRC, &ip_bytes(&source));
+    }
+    let result = socket.request(
+        msg,
+        if present { libc::RTM_NEWROUTE } else { libc::RTM_DELROUTE },
+        if present { NLM_F_CREATE | NLM_F_REPLACE } else { 0 },
+    );
     match result {
         Err(e) if !present && e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         other => other.map(drop),
     }
 }
 
-pub fn routes_to(name: &str, destination: IpAddr) -> io::Result<bool> {
+pub fn routes_to(index: u32, destination: IpAddr) -> io::Result<bool> {
     let family = if destination.is_ipv4() { AF_INET } else { AF_INET6 };
     let prefix = if destination.is_ipv4() { 32 } else { 128 };
     let header = [u8::try_from(family).unwrap_or_default(), prefix, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut msg = Msg::new(&header);
     msg.attr(1, &ip_bytes(&destination));
     let replies = Socket::open(libc::NETLINK_ROUTE)?.request(msg, 26, 0)?;
-    let wanted = index(name)?;
     Ok(replies.iter().any(|reply| {
-        reply
-            .get(12..)
-            .is_some_and(|attrs| Attrs(attrs).any(|(kind, value)| kind == 4 && ne_u32(value) == Some(wanted)))
+        reply.get(12..).is_some_and(|attrs| {
+            Attrs(attrs).any(|(kind, value)| kind == libc::RTA_OIF && ne_u32(value) == Some(index))
+        })
     }))
 }
 
-pub fn allow_asymmetric(name: &str) -> io::Result<()> {
+pub fn allow_asymmetric(index: u32) -> io::Result<()> {
     // Loose mode accepts authenticated packets whose return route uses the other
     // tunnel. Value 2 also overrides a strict global rp_filter value of 1.
-    std::fs::write(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"), "2")
+    let name = crate::if_name(index)?;
+    let mut entry =
+        std::fs::OpenOptions::new().write(true).open(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"))?;
+    // Pin the sysctl file before checking that its name still belongs to this link.
+    if link_index(&name) != Some(index) {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    entry.write_all(b"2")
+}
+
+pub fn ipv6_enabled(index: u32) -> io::Result<bool> {
+    let name = crate::if_name(index)?;
+    let disabled = std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"));
+    if link_index(&name) != Some(index) {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    match disabled {
+        Ok(value) => Ok(value.trim() == "0"),
+        // The sysctl is absent without an IPv6 stack or below its minimum MTU.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn genl_header(cmd: u8) -> [u8; 4] {
@@ -504,10 +560,18 @@ fn parse_peer(d: &[u8]) -> Option<PeerInfo> {
 }
 
 pub fn get_device(name: &str) -> io::Result<DeviceInfo> {
+    read_device(index(name)?)
+}
+
+pub fn get_device_at(_: &str, index: u32, _: fn(&crate::Key) -> crate::Key) -> io::Result<DeviceInfo> {
+    read_device(index)
+}
+
+fn read_device(index: u32) -> io::Result<DeviceInfo> {
     let mut s = Socket::open(libc::NETLINK_GENERIC)?;
     let family = wireguard_family(&mut s)?;
     let mut m = Msg::new(&genl_header(WG_CMD_GET_DEVICE));
-    m.str(WGDEVICE_A_IFNAME, name);
+    m.attr(WGDEVICE_A_IFINDEX, &index.to_ne_bytes());
     let replies = s.request(m, family, NLM_F_DUMP)?;
     let mut dev = DeviceInfo::default();
     for (t, v) in replies.iter().filter_map(|r| r.get(4..)).flat_map(Attrs) {
@@ -608,9 +672,9 @@ fn write_peer(m: &mut Msg, index: u16, e: &Entry<'_>) {
     m.end();
 }
 
-fn set_message(name: &str, set: &DeviceSet, batch: &[Entry<'_>], first: bool) -> Msg {
+fn set_message(index: u32, set: &DeviceSet, batch: &[Entry<'_>], first: bool) -> Msg {
     let mut m = Msg::new(&genl_header(WG_CMD_SET_DEVICE));
-    m.str(WGDEVICE_A_IFNAME, name);
+    m.attr(WGDEVICE_A_IFINDEX, &index.to_ne_bytes());
     if first {
         if let Some(k) = &set.private_key {
             m.attr(WGDEVICE_A_PRIVATE_KEY, k);
@@ -633,11 +697,15 @@ fn set_message(name: &str, set: &DeviceSet, batch: &[Entry<'_>], first: bool) ->
 }
 
 pub fn set_device(name: &str, set: &DeviceSet) -> io::Result<()> {
+    set_device_at(name, index(name)?, set)
+}
+
+pub fn set_device_at(_: &str, index: u32, set: &DeviceSet) -> io::Result<()> {
     let mut s = Socket::open(libc::NETLINK_GENERIC)?;
     let family = wireguard_family(&mut s)?;
     let entries = entries(&set.peers);
     for (i, batch) in batches(&entries).into_iter().enumerate() {
-        s.request(set_message(name, set, batch, i == 0), family, 0)?;
+        s.request(set_message(index, set, batch, i == 0), family, 0)?;
     }
     Ok(())
 }
@@ -690,7 +758,7 @@ mod tests {
         for (i, b) in batches(&e).iter().enumerate() {
             assert!(b.len() <= PEERS_PER_MSG);
             assert!(b.iter().map(|x| x.ips.map_or(0, <[AllowedIp]>::len)).sum::<usize>() <= IPS_PER_MSG);
-            assert!(set_message("wg0", &set, b, i == 0).finish(1, 0, 1).is_ok(), "fits in netlink lengths");
+            assert!(set_message(5, &set, b, i == 0).finish(1, 0, 1).is_ok(), "fits in netlink lengths");
         }
     }
 

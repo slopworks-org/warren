@@ -67,8 +67,12 @@ async fn update_requests_are_per_device_and_require_current_local_consent() {
     for (user, secret) in [(owner, "owner-secret"), (other, "other-secret")] {
         state.db.create_api_token(user, "test", &sha256_hex(secret.as_bytes())).unwrap();
     }
-    let add =
-        |host: u16| state.db.create_device(owner, "router", &host.to_string(), ip(host), DeviceKind::Agent).unwrap();
+    let add = |host: u8| {
+        state
+            .db
+            .create_device(owner, "router", &codec::encode_key(&[host; 32]), ip(u16::from(host)), DeviceKind::Agent)
+            .unwrap()
+    };
     let first = add(2);
     let second = add(3);
     state.rebuild().unwrap();
@@ -144,7 +148,7 @@ async fn changing_the_channel_clears_queued_targets_and_uses_the_new_catalog() {
     let state = state();
     let owner = state.db.create_user("owner", "unused", "user").unwrap().id;
     state.db.create_api_token(owner, "test", &sha256_hex(b"secret")).unwrap();
-    let id = state.db.create_device(owner, "router", "key", ip(2), DeviceKind::Agent).unwrap();
+    let id = state.db.create_device(owner, "router", &codec::encode_key(&[2; 32]), ip(2), DeviceKind::Agent).unwrap();
     state.rebuild().unwrap();
     let main = "0.4.0-main.65.g0012345";
     *state.latest_main.write().unwrap() =
@@ -445,4 +449,90 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
         record(PAGED_CONFIG, 200, &empty);
         std::fs::write(path, transcript).unwrap();
     }
+}
+
+const E2EE_POLL: &str = "e2ee=1&session=0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_credentials() {
+    let mut state = state();
+    let user = state.db.create_user("owner", "unused", "user").unwrap();
+    let new = |n: u8| {
+        state
+            .db
+            .create_device(user.id, "agent", &codec::encode_key(&[n; 32]), ip(u16::from(n)), DeviceKind::Agent)
+            .unwrap()
+    };
+    let a = new(2);
+    let b = new(3);
+    device(&state, user.id, "manual", 4);
+    let future_hub = codec::encode_key(&x25519_dalek::x25519([17; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
+    let collision =
+        state.db.create_device(user.id, "old hub collision", &future_hub, ip(5), DeviceKind::Agent).unwrap();
+    state.rebuild().unwrap();
+    poll(&control_router(Arc::clone(&state)), 5, E2EE_POLL, StatusCode::OK).await;
+    assert!(state.db.device(collision).unwrap().unwrap().e2ee);
+    Arc::get_mut(&mut state).unwrap().server_public_key = future_hub;
+    state.rebuild().unwrap();
+    let control = control_router(Arc::clone(&state));
+    let live = |kv| AgentConfig::from_kv(&kv).unwrap();
+    poll(&control, 5, E2EE_POLL, StatusCode::FORBIDDEN).await;
+    assert!(state.snapshot().peers.iter().all(|peer| peer.ip != ip(5)));
+    for query in ["e2ee=1", "e2ee=1&session=", "e2ee=1&session=1234", "e2ee=1&session=0123456789abcdef0123456789abcdeg"]
+    {
+        poll(&control, 2, query, StatusCode::BAD_REQUEST).await;
+    }
+    assert!(!state.db.device(a).unwrap().unwrap().e2ee);
+    let config = live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await);
+    assert_eq!(config.relay.unwrap().peers, []);
+    assert!(live(poll(&control, 4, E2EE_POLL, StatusCode::OK).await).relay.is_none());
+    assert!(live(poll(&control, 3, "agent=old", StatusCode::OK).await).relay.is_none());
+    let other = live(poll(&control, 3, E2EE_POLL, StatusCode::OK).await).relay.unwrap();
+    assert_eq!(other.peers[0].allowed_ips, ["10.77.0.2/32"]);
+    assert_eq!(other.peers[0].endpoint, "", "remote peer without LAN");
+    assert_eq!(other.hub_ips, [ip(4)]);
+    // Ordinary probes and restarts of the snapshot cannot negotiate a downgrade.
+    poll(&control, 2, "agent=old", StatusCode::UPGRADE_REQUIRED).await;
+    state.rebuild().unwrap();
+    assert!(state.snapshot().acl.e2ee.contains(&(ip(2), ip(3))));
+    let mine = live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await).relay.unwrap();
+    assert_ne!(mine.secret, other.secret);
+    let d = state.db.device(a).unwrap().unwrap();
+    assert!(d.e2ee);
+    assert_eq!(state.device_view(&state.snapshot(), &d).e2ee_peer_count, 1);
+    assert!(state.agent_config(&state.snapshot(), &d).relay.is_none());
+    state.db.set_device_groups(b, user.id, &[]).unwrap();
+    state.rebuild().unwrap();
+    assert_eq!(live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await).relay.unwrap().peers, []);
+    assert!(!state.snapshot().acl.e2ee.contains(&(ip(2), ip(3))));
+    assert_eq!(state.device_view(&state.snapshot(), &d).e2ee_peer_count, 0);
+}
+
+#[tokio::test]
+async fn only_a_fresh_poll_reissues_an_evicted_credential_after_reenable() {
+    let state = state();
+    let user = state.db.create_user("owner", "unused", "user").unwrap();
+    let id = state.db.create_device(user.id, "agent", &codec::encode_key(&[8; 32]), ip(2), DeviceKind::Agent).unwrap();
+    state.rebuild().unwrap();
+    let control = control_router(Arc::clone(&state));
+    let original = poll(&control, 2, E2EE_POLL, StatusCode::OK).await;
+    let query = format!("{E2EE_POLL}&wait=50&v={}", original.req("version").unwrap());
+    let waiting = poll(&control, 2, &query, StatusCode::CONFLICT);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("unchanged poll returned before disable"),
+        () = tokio::task::yield_now() => {}
+    }
+    for enabled in [false, true] {
+        state.db.update_device(id, None, Some(enabled)).unwrap();
+        state.rebuild().unwrap();
+    }
+    let conflict = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap();
+    assert_eq!(conflict.get("error"), Some("relay session superseded"));
+    let fresh = poll(&control, 2, E2EE_POLL, StatusCode::OK).await;
+    assert_ne!(fresh.req("relay_secret").unwrap(), original.req("relay_secret").unwrap());
+    assert_ne!(fresh.req("version").unwrap(), original.req("version").unwrap());
+    let query = format!("{E2EE_POLL}&v={}", fresh.req("version").unwrap());
+    poll(&control, 2, &query, StatusCode::NOT_MODIFIED).await;
 }

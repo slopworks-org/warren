@@ -5,7 +5,8 @@
 //! agents are taken to share a LAN when the hub sees them behind the same
 //! public address (or sees both by their LAN addresses) and one has an
 //! address inside a subnet of the other. A wrong guess costs nothing: the
-//! agents route through the hub until a direct handshake succeeds.
+//! encrypted peers use the blind relay until a direct round trip succeeds.
+//! Legacy peers keep their existing hub route while probing.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
@@ -34,6 +35,8 @@ pub struct LanReport {
     pub addrs: Vec<LanAddr>,
     /// UDP port of its WireGuard interface.
     pub port: u16,
+    /// Underlay port for encrypted peer traffic and direct reachability probes.
+    pub direct_port: u16,
 }
 
 impl LanReport {
@@ -50,7 +53,7 @@ impl LanReport {
             })
             .take(MAX_ADDRESSES)
             .collect();
-        (port != 0 && !addrs.is_empty()).then_some(LanReport { addrs, port })
+        (port != 0 && !addrs.is_empty()).then_some(LanReport { addrs, port, direct_port: 0 })
     }
 
     /// The address of `self` that `other` can reach on a shared subnet,

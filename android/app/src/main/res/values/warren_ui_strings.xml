@@ -18,6 +18,8 @@
     <string name="warren_ui_direct">Direct</string>
     <string name="warren_ui_direct_wifi">Direct over Wi-Fi</string>
     <string name="warren_ui_relay">Via server</string>
+    <string name="warren_ui_blind_relay">Blind relay</string>
+    <string name="warren_ui_e2ee_path">%1$s · E2EE</string>
     <string name="warren_ui_path_unavailable">Unavailable</string>
     <string name="warren_ui_expanded">Expanded</string>
     <string name="warren_ui_collapsed">Collapsed</string>

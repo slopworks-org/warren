@@ -9,7 +9,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-const mtu = 1420
+const mtu = 1376
 
 type packetPort struct {
 	tun      tun.Device

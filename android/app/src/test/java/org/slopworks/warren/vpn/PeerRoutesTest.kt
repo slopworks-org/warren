@@ -42,6 +42,18 @@ class PeerRoutesTest {
     }
 
     @Test
+    fun keepsEncryptionStatusAcrossTransportChanges() {
+        val cfg = config(display + nas + remote + "relay_port=51821\nrelay_secret=" + "ab".repeat(32) + "\n" +
+            lanPeer.replace("lan_peer_v2", "e2ee_peer") + "hub_ip=10.77.0.5\n")
+        val routes = PeerRoutes(cfg, emptyList())
+        val relayed = routes.paths(emptySet(), wifi = true)
+        assertTrue(relayed.first().encrypted && !relayed.first().direct)
+        assertFalse(relayed.last().encrypted)
+        val direct = routes.paths(setOf("10.77.0.4"), wifi = true).first()
+        assertTrue(direct.encrypted && direct.direct)
+    }
+
+    @Test
     fun olderServerUsesOnlyCurrentlyEligibleLanCandidates() {
         val old = config(lanPeer)
         val proof = setOf("10.77.0.4")

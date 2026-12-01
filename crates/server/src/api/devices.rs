@@ -139,18 +139,24 @@ pub async fn create_manual(caller: Caller, Json(req): Json<ManualReq>) -> JsonRe
     let owner = owner_for(&caller.state, &caller.auth, req.user_id)?;
     let name = required_name(&req.name, "device")?;
     let (public, private) = if let Some(k) = req.public_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        (codec::decode_key(k).ok_or_else(|| ApiError::bad("that is not a WireGuard public key"))?, None)
+        (k.to_owned(), None)
     } else {
         let mut sk = random::<32>();
         sk[0] &= 0xf8;
         sk[31] = (sk[31] & 0x7f) | 0x40;
-        (x25519_dalek::x25519(sk, x25519_dalek::X25519_BASEPOINT_BYTES), Some(codec::encode_key(&sk)))
+        (
+            codec::encode_key(&x25519_dalek::x25519(sk, x25519_dalek::X25519_BASEPOINT_BYTES)),
+            Some(codec::encode_key(&sk)),
+        )
     };
+    if caller.state.device_key(&public).is_none() {
+        return Err(ApiError::bad("invalid device public key"));
+    }
     let id = caller.state.allocate(|addr| {
         caller.state.db.create_device_in_groups(
             owner,
             &name,
-            &codec::encode_key(&public),
+            &public,
             addr,
             DeviceKind::Manual,
             req.group_ids.as_deref(),

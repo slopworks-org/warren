@@ -8,9 +8,24 @@ pub mod codec;
 mod error;
 pub mod kv;
 pub mod register;
+pub mod relay;
 
 pub use error::Error;
 pub use kv::Kv;
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::net::Ipv4Addr;
+
+#[expect(clippy::expect_used, reason = "HMAC accepts keys of every length")]
+fn mac(secret: &[u8], label: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes any key length");
+    m.update(label);
+    for p in parts {
+        m.update(p);
+    }
+    m
+}
 
 /// Version string reported by both binaries.
 pub const VERSION: &str = match option_env!("WARREN_BUILD_VERSION") {
@@ -279,6 +294,13 @@ pub struct PeerConfig {
 }
 
 impl PeerConfig {
+    /// The peer address when its only allowed prefix is an IPv4 host route.
+    #[must_use]
+    pub fn host_ip(&self) -> Option<Ipv4Addr> {
+        let [route] = self.allowed_ips.as_slice() else { return None };
+        route.strip_suffix("/32")?.parse().ok()
+    }
+
     /// `key endpoint ips keepalive`, with `-` for an empty endpoint.
     fn encode(&self) -> String {
         let endpoint = if self.endpoint.is_empty() { "-" } else { &self.endpoint };
@@ -298,6 +320,25 @@ impl PeerConfig {
             allowed_ips: ips.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             keepalive: ka.parse().map_err(|_| Error::BadField(field))?,
         })
+    }
+}
+
+/// A short-lived relay credential issued only on the WireGuard control channel.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayConfig {
+    /// Public UDP port on the same host as the hub.
+    pub port: u16,
+    /// Per-device, per-client-session envelope authentication key.
+    pub secret: [u8; 32],
+    /// Compatibility peer addresses that may still use the hub (in addition to control).
+    pub hub_ips: Vec<Ipv4Addr>,
+    /// Peer keys and pinned host routes, with an optional direct LAN endpoint.
+    pub peers: Vec<PeerConfig>,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig").field("port", &self.port).field("peers", &self.peers).finish_non_exhaustive()
     }
 }
 
@@ -321,6 +362,8 @@ pub struct AgentConfig {
     /// address to it only while the direct path works, and through the server
     /// otherwise.
     pub lan_peers: Vec<PeerConfig>,
+    /// Blind relay configuration for negotiated end-to-end sessions.
+    pub relay: Option<RelayConfig>,
     /// Requested agent version, empty when there is no dashboard request.
     /// This is a hint. The agent's local policy and official release decide what runs.
     pub update: String,
@@ -351,6 +394,16 @@ impl AgentConfig {
         for p in &self.lan_peers {
             kv.push("lan_peer_v2", p.encode());
         }
+        if let Some(relay) = &self.relay {
+            kv.push("relay_port", relay.port.to_string());
+            kv.push("relay_secret", codec::hex_encode(&relay.secret));
+            for ip in &relay.hub_ips {
+                kv.push("hub_ip", ip.to_string());
+            }
+            for p in &relay.peers {
+                kv.push("e2ee_peer", p.encode());
+            }
+        }
         if !self.update.is_empty() {
             kv.push("update", &self.update);
             if let Some(generation) = &self.update_generation {
@@ -365,7 +418,8 @@ impl AgentConfig {
     /// When a field is missing or malformed.
     pub fn from_kv(kv: &Kv) -> Result<Self, Error> {
         let peers = |field| kv.get_all(field).map(|l| PeerConfig::parse(l, field)).collect::<Result<Vec<_>, _>>();
-        Ok(AgentConfig {
+        let mut cfg = AgentConfig {
+            relay: None,
             version: kv.parse_field("version")?,
             device_id: kv.parse_field("device_id")?,
             name: kv.req("name")?.to_string(),
@@ -375,7 +429,9 @@ impl AgentConfig {
             lan_peers: peers("lan_peer_v2")?,
             update: kv.get("update").unwrap_or_default().to_string(),
             update_generation: kv.get("update_generation").map(str::to_string),
-        })
+        };
+        cfg.relay = relay::parse_config(kv, &cfg)?;
+        Ok(cfg)
     }
 }
 
@@ -410,6 +466,7 @@ mod tests {
                 allowed_ips: vec!["10.77.0.6/32".into()],
                 keepalive: LAN_KEEPALIVE,
             }],
+            relay: None,
             update: String::new(),
             update_generation: None,
         };
@@ -417,6 +474,31 @@ mod tests {
         assert!(!text.contains("update"));
         let back = AgentConfig::from_kv(&Kv::parse(&text).unwrap()).unwrap();
         assert_eq!(cfg, back);
+        let host = "10.77.0.7";
+        let encrypted = AgentConfig {
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [9; 32],
+                hub_ips: vec!["10.77.0.6".parse().unwrap()],
+                peers: vec![PeerConfig {
+                    public_key: codec::encode_key(&[9; 32]),
+                    endpoint: String::new(),
+                    allowed_ips: vec![format!("{host}/32")],
+                    keepalive: LAN_KEEPALIVE,
+                }],
+            }),
+            ..cfg.clone()
+        };
+        assert_eq!(AgentConfig::from_kv(&encrypted.to_kv()).unwrap(), encrypted);
+        let mut overlap = encrypted.to_kv();
+        overlap.push("hub_ip", host);
+        assert_eq!(AgentConfig::from_kv(&overlap), Err(Error::BadField("e2ee_peer")));
+        let mut duplicate = encrypted.to_kv();
+        duplicate.push("relay_secret", codec::hex_encode(&[0; 32]));
+        assert_eq!(AgentConfig::from_kv(&duplicate), Err(Error::BadField("relay_secret")));
+        let mut partial = cfg.to_kv();
+        partial.push("hub_ip", host);
+        assert_eq!(AgentConfig::from_kv(&partial), Err(Error::MissingField("relay_port")));
         let legacy = text.replace("lan_peer_v2=", "lan_peer=");
         assert_eq!(AgentConfig::from_kv(&Kv::parse(&legacy).unwrap()).unwrap().lan_peers, []);
         let with_update = AgentConfig { update: "0.2.0".into(), ..cfg.clone() };

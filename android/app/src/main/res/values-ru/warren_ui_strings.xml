@@ -16,6 +16,8 @@
     <string name="warren_ui_direct">Напрямую</string>
     <string name="warren_ui_direct_wifi">Напрямую по Wi-Fi</string>
     <string name="warren_ui_relay">Через сервер</string>
+    <string name="warren_ui_blind_relay">Через ретранслятор</string>
+    <string name="warren_ui_e2ee_path">%1$s · E2EE</string>
     <string name="warren_ui_path_unavailable">Недоступен</string>
     <string name="warren_ui_expanded">Развёрнуто</string>
     <string name="warren_ui_collapsed">Свёрнуто</string>

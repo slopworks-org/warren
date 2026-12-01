@@ -169,6 +169,8 @@ pub struct Node {
 pub struct Acl {
     /// Pairs allowed to exchange any traffic.
     pub all: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
+    /// Mutually allowed pairs that must never be forwarded by the hub, including existing flows.
+    pub e2ee: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
     /// Pairs allowed only on specific ports.
     pub ports: BTreeMap<(Ipv4Addr, Ipv4Addr), BTreeSet<PortSpec>>,
 }

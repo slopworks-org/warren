@@ -15,6 +15,7 @@ import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Peer
+import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import java.io.IOException
@@ -26,6 +27,21 @@ internal data class VpnStatus(
     val failed: Boolean = false,
     val routesLoading: Boolean = false,
 )
+
+internal enum class PeerPoll(val waitSeconds: Int, private val leaseSeconds: Int) {
+    LAN(5, 12),
+    NO_LAN(50, 120);
+
+    // Both 200 and 304 renew the lease. Bound it to the request so a reply
+    // delivered after suspend cannot revive a stale authorization.
+    fun renewedDeadline(startNanos: Long, receivedNanos: Long): Long? =
+        (startNanos + leaseSeconds * 1_000_000_000L).takeIf { receivedNanos < it }
+
+    // Half a lease covers a normal poll and its network overhead. After a
+    // longer scheduling delay, ask for confirmation immediately.
+    fun waitWithinLease(now: Long, deadline: Long): Int =
+        if (deadline - now >= leaseSeconds * 1_000_000_000L / 2) waitSeconds else 0
+}
 
 internal class TunnelSession(
     private val service: WarrenVpnService,
@@ -41,7 +57,8 @@ internal class TunnelSession(
         var profile = store.activeProfile() ?: return@withContext
         val ip = profile.config.address.ip
         var installed = profile.config
-        val mtu = 1420
+        val mtu = 1376
+        val relaySession = java.util.UUID.randomUUID().toString().replace("-", "")
         val builder = service.Builder()
             .setSession("Warren")
             .setMtu(mtu)
@@ -63,7 +80,7 @@ internal class TunnelSession(
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
             // The saved config gives us enough information to reach the control
             // listener. Only a live poll can authorize receiving or sending LAN traffic.
-            check(WireGuard.setLan(emptyLan, "", 0))
+            check(WireGuard.setLan(emptyLan, "", 0, ""))
             // Serialize publication with LAN replacement so the ticker cannot
             // publish obsolete proof after an ACL edit or during recovery.
             withContext(Dispatchers.IO.limitedParallelism(1)) {
@@ -74,27 +91,21 @@ internal class TunnelSession(
                     disableForwarding = { WireGuard.setForwarding(false) },
                 ) {
                     var first = true
-                    var refresh = false
+                    var lanDeadline = 0L
                     var failures = 0
+                    val poll = if (underlay.lan.isEmpty()) PeerPoll.NO_LAN else PeerPoll.LAN
                     while (currentCoroutineContext().isActive) {
                         val before = SystemClock.elapsedRealtime()
-                        val wait = when {
-                            first || refresh || failures > 0 -> 0
-                            underlay.lan.isEmpty() -> 50
-                            else -> 5
-                        }
-                        // Keep LAN polls shorter than the lease. Their deadline starts before
-                        // the request and uses the same suspend-inclusive clock as native code.
-                        val lanDeadline = if (underlay.lan.isEmpty()) 0L
-                            else SystemClock.elapsedRealtimeNanos() + LAN_AUTHORIZATION_NANOS
+                        val requestNanos = SystemClock.elapsedRealtimeNanos()
+                        val wait = if (first || failures > 0) 0 else poll.waitWithinLease(requestNanos, lanDeadline)
                         val updated = try {
-                            AgentClient.poll(profile.config, wait, underlay.lan, port, onForbidden = ::revoke)
+                            AgentClient.poll(profile.config, wait, underlay.lan, port, relaySession, onForbidden = ::revoke)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: IOException) {
                             if (e is AgentException && e.failure == AgentFailure.REVOKED) throw e
                             clear()
-                            check(WireGuard.setLan(emptyLan, "", 0))
+                            check(WireGuard.setLan(emptyLan, "", 0, ""))
                             publish(VpnStatus(Phase.RECOVERING, failed = true))
                             // Give a working endpoint time to recover from a transient control failure.
                             // A candidate that has never reached control can yield immediately.
@@ -112,29 +123,48 @@ internal class TunnelSession(
                         }
                         failures = 0
                         first = false
-                        refresh = lanDeadline != 0L && SystemClock.elapsedRealtimeNanos() >= lanDeadline
-                        if (refresh) continue
+                        lanDeadline = poll.renewedDeadline(requestNanos, SystemClock.elapsedRealtimeNanos()) ?: 0L
+                        if (lanDeadline == 0L) continue
                         if (updated != null) {
                             profile = profile.withConfig(updated)
                             if (updated.address != installed.address || updated.hub.allowed != installed.hub.allowed ||
                                 updated.control != installed.control
                             ) {
-                                check(WireGuard.setLan(emptyLan, "", 0))
+                                check(WireGuard.setLan(emptyLan, "", 0, ""))
                                 store.saveConfig(profile)
                                 return@withLiveRoutes
                             }
                         }
-                        WireGuard.setForwarding(true)
                         val peers = profile.config.eligibleLan(underlay.lan)
+                        val relay = profile.config.relay
+                        val relayConfig = relay?.let { r ->
+                            val server = endpoints.select(profile.config.hub.endpoint).copy(port = r.port)
+                            buildString {
+                                appendLine("$server ${r.secret}")
+                                r.peers.forEach { p ->
+                                    val direct = p.direct?.takeIf { at ->
+                                        val host = Ipv4.parse(at.host)
+                                        underlay.lan.any { it.contains(host) && it.ip != host }
+                                    }
+                                    appendLine("${p.address} ${direct ?: "-"} ${p.key}")
+                                }
+                            }
+                        }.orEmpty()
                         val directConfig = buildString {
                             append(emptyLan)
                             peers.forEach { peer ->
                                 appendPeer(peer, peer.endpoint.toString())
                                 appendLine("allowed_ip=${peer.allowed.single().ip.probeAddress()}/128")
                             }
+                            relay?.peers?.forEach { p ->
+                                appendLine("public_key=${p.key}")
+                                appendLine("endpoint=e2ee/${p.address}")
+                                appendLine("allowed_ip=${p.address}/32")
+                                appendLine("persistent_keepalive_interval=${p.keepalive}")
+                            }
                         }
-                        val addresses = peers.joinToString("\n") { it.allowed.single().ip.toString() }
-                        check(WireGuard.setLan(directConfig, addresses, lanDeadline))
+                        val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
+                        check(WireGuard.setLan(directConfig, addresses, lanDeadline, relayConfig))
                         if (!ready || updated != null) {
                             update(profile.config, peers)
                         }
@@ -148,6 +178,7 @@ internal class TunnelSession(
                             }
                             installed = updated
                         }
+                        WireGuard.setForwarding(true)
                         val elapsed = SystemClock.elapsedRealtime() - before
                         if (elapsed < 1000) delay(1000 - elapsed)
                     }
@@ -159,7 +190,6 @@ internal class TunnelSession(
     }
 
     companion object {
-        private const val LAN_AUTHORIZATION_NANOS = 12_000_000_000L
         val lifetime = TunnelLifetime()
     }
 
@@ -188,7 +218,11 @@ internal class TunnelSession(
         return buildString {
             appendLine("private_key=${profile.privateKey}")
             appendLine("replace_peers=true")
-            appendPeer(peer, endpoint)
+            val relay = profile.config.relay
+            val hubPeer = if (relay == null) peer else peer.copy(
+                allowed = (listOf(Ipv4.parse(profile.config.control.host)) + relay.hubIps).map { Prefix(it, 32) },
+            )
+            appendPeer(hubPeer, endpoint)
         }
     }
 

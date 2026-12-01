@@ -13,6 +13,7 @@ mod lan;
 mod log;
 mod mesh_probe;
 mod privilege;
+mod relay;
 mod selfupdate;
 mod service;
 mod state;

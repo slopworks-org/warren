@@ -468,8 +468,14 @@ async function devicesPage(el) {
           showOwner ? h('th', { class: 'hide-sm', text: 'Owner' }) : null, h('th'))),
         h('tbody', {}, devices.map((d) => {
           const names = (d.group_ids || []).map((id) => groupById.get(id)).filter(Boolean);
+          const encryption = d.e2ee_peer_count
+            ? `E2EE required · ${d.e2ee_peer_count} ${d.e2ee_peer_count === 1 ? 'peer' : 'peers'}`
+            : d.e2ee ? 'E2EE capable' : 'Hub terminated';
           return h('tr', {},
-            h('td', {}, h('div', { text: d.name }), h('div', { class: 'sub', text: [d.kind === 'agent' ? 'agent' : 'WireGuard config', d.os].filter(Boolean).join(' · ') })),
+            h('td', {}, h('div', { text: d.name }),
+              h('span', { class: d.e2ee_peer_count ? 'badge ok' : 'badge plain', text: encryption,
+                title: d.e2ee ? 'Policy requires end-to-end encryption between mutually allowed, capable peers.' : 'The hub terminates WireGuard for this device.' }),
+              h('div', { class: 'sub', text: [d.kind === 'agent' ? 'agent' : 'WireGuard config', d.os].filter(Boolean).join(' · ') })),
             h('td', {}, names.length
               ? h('div', { class: 'chips' }, names.map((g) => h('span', { class: 'badge plain', text: g.name })))
               : h('span', { class: 'sub', text: 'None (isolated)' })),

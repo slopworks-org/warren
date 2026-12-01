@@ -36,6 +36,63 @@ class ProtocolTest {
         }
     }
 
+    @Test
+    fun enrollmentNegotiatesEncryptionBeforeTheFirstPoll() {
+        val request = Registration.request(ByteArray(24), ByteArray(32) { 7 }, "phone", "android", "1")
+        val fields = Pairs.parse(request.body)
+        assertEquals("1", fields.one("e2ee"))
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+            init(javax.crypto.spec.SecretKeySpec(ByteArray(18), "HmacSHA256"))
+        }
+        assertEquals(fields.one("mac"), mac.doFinal(
+            ("warren-register-resumable-request-v1\n" + fields.encode("mac")).toByteArray(),
+        ).hex())
+        val bootstrap = AgentConfig.bootstrapWire(config + "e2ee=1\n")
+        assertEquals("1", Pairs.parse(bootstrap).one("e2ee_required"))
+        assertTrue(AgentConfig.parse(Pairs.parse(bootstrap)).requiresEncryption)
+        assertEquals(bootstrap, AgentConfig.bootstrapWire(bootstrap))
+    }
+
+    @Test
+    fun recoveryEnforcesTheOriginalRequestsEncryptionOptIn() {
+        val token = ByteArray(24)
+        val current = Registration.request(token, ByteArray(32) { 7 }, "phone", "android", "1")
+        fun sign(message: String): String = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+            init(javax.crypto.spec.SecretKeySpec(ByteArray(18), "HmacSHA256"))
+        }.doFinal(message.toByteArray()).hex()
+        val oldFields = Pairs.parse(current.body).encode("mac").replace("e2ee=1\n", "")
+        val oldMac = sign("warren-register-resumable-request-v1\n$oldFields")
+        val legacy = SignedRequest(current.nonce, "${oldFields}mac=$oldMac\n")
+        fun receipt(acks: String): Pairs {
+            val body = config + "resume=1\n" + acks
+            val signature = sign("warren-register-reply-v1\n${current.nonce}\n$body")
+            return Pairs.parse(body + "mac=$signature\n")
+        }
+        assertTrue(Registration.verifyReceipt(token, legacy, receipt("")))
+        assertTrue(Registration.verifyReceipt(token, current, receipt("e2ee=1\n")))
+        for (fields in listOf("", "e2ee=0\n", "e2ee=1\ne2ee=1\n", "e2ee=0\ne2ee=1\n")) {
+            assertFalse(Registration.verifyReceipt(token, current, receipt(fields)))
+        }
+    }
+
+    @Test
+    fun parsesPinnedPeersWithOrWithoutLanAndKeepsCredentialsOutOfBootstrap() {
+        val key = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 8 })
+        val base = config + "relay_port=51821\nrelay_secret=" + "ab".repeat(32) + "\nhub_ip=10.77.0.4\n"
+        for (endpoint in listOf("-", "192.168.1.3:52000")) {
+            val wire = base + "e2ee_peer=$key $endpoint 10.77.0.7/32 10\n"
+            val relay = requireNotNull(AgentConfig.parse(Pairs.parse(wire)).relay)
+            assertEquals(51821, relay.port)
+            assertEquals("10.77.0.7", relay.peers.single().address.toString())
+            assertEquals(endpoint.takeUnless { it == "-" }, relay.peers.single().direct?.toString())
+            assertFalse(AgentConfig.bootstrapWire(wire).contains("relay_secret"))
+            assertThrows(IllegalArgumentException::class.java) {
+                AgentConfig.parse(Pairs.parse(wire + "hub_ip=10.77.0.7\n"))
+            }
+        }
+        assertEquals(null, AgentConfig.parse(Pairs.parse(config)).relay)
+    }
+
     private companion object {
         const val token = "wrt_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"
         const val config =

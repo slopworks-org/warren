@@ -73,6 +73,9 @@ fn receipt_response(
     pubkey: &str,
 ) -> Result<Option<Response<Body>>, DbError> {
     let Some((id, receipt)) = state.db.registration_receipt(token_id, request_hash)? else { return Ok(None) };
+    if state.device_key(pubkey).is_none() {
+        return Ok(Some(error(StatusCode::BAD_REQUEST, "invalid device public key")));
+    }
     // A previous attempt may have committed before it could update the hub.
     if state.snapshot().devices.get(&id).is_none_or(|d| d.public_key != pubkey) {
         state.rebuild()?;
@@ -84,9 +87,12 @@ fn receipt_response(
 
 fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> Response<Body> {
     let Some(token_id) = kv.get("token_id") else { return denied() };
+    let Some(pubkey) = kv.get("pubkey").filter(|k| kv.get_all("pubkey").eq([*k])) else {
+        return error(StatusCode::BAD_REQUEST, "invalid device public key");
+    };
     let request_hash = resumable.then(|| sha256_hex(kv.encode().as_bytes()));
     let recover = || {
-        let (Some(hash), Some(pubkey)) = (&request_hash, kv.get("pubkey")) else { return None };
+        let hash = request_hash.as_ref()?;
         receipt_response(state, token_id, hash, pubkey).unwrap_or_else(|e| {
             tracing::error!(error = %e, "recovering registration receipt");
             Some(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
@@ -105,24 +111,32 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
         tracing::warn!(%ip, token = token_id, "registration with a bad MAC");
         return denied();
     }
-    let (Some(pubkey), Some(nonce)) = (kv.get("pubkey"), kv.get("nonce")) else {
-        return error(StatusCode::BAD_REQUEST, "missing pubkey or nonce");
-    };
-    if codec::decode_key(pubkey).is_none() {
-        return error(StatusCode::BAD_REQUEST, "invalid public key");
+    if state.device_key(pubkey).is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid device public key");
     }
+    let Some(nonce) = kv.get("nonce") else { return error(StatusCode::BAD_REQUEST, "missing nonce") };
     let name =
         clean_name(&token.name).or_else(|| kv.get("name").and_then(clean_name)).unwrap_or_else(|| "device".to_string());
 
     let sign = |device: &crate::db::Device| {
-        let mut receipt = state.enrollment_config(device).to_kv();
-        receipt.push("resume", "1");
+        let mut receipt = if resumable || device.e2ee {
+            state.enrollment_config(device)
+        } else {
+            state.agent_config(&state.snapshot(), device)
+        }
+        .to_kv();
+        if resumable {
+            receipt.push("resume", "1");
+        }
+        if device.e2ee {
+            receipt.push("e2ee", "1");
+        }
         register::sign_reply(&token.secret, nonce, &mut receipt);
         receipt.encode()
     };
     let created = state.allocate(|addr| {
         let receipt = request_hash.as_deref().map(|request_hash| ReceiptSigner { request_hash, sign: &sign });
-        state.db.register_device_inner(token_id, &name, pubkey, addr, receipt)
+        state.db.register_device_inner(token_id, &name, pubkey, addr, kv.get("e2ee") == Some("1"), receipt)
     });
     let id = match created {
         Ok(Some(id)) => id,
@@ -163,9 +177,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
     if resumable {
         return recover().unwrap_or_else(denied);
     }
-    let mut reply = state.agent_config(&snap, &device).to_kv();
-    register::sign_reply(&token.secret, nonce, &mut reply);
-    text(StatusCode::OK, reply.encode())
+    text(StatusCode::OK, sign(&device))
 }
 
 // Includes room for four u64 numbers and a full commit hash in a main version.
@@ -189,6 +201,9 @@ struct PollQuery {
     lan: String,
     port: u16,
     mesh: u8,
+    e2ee: u8,
+    session: String,
+    direct_port: u16,
     route_peers: u8,
     route_pages: bool,
 }
@@ -244,8 +259,10 @@ fn config_body(
     snap: &Snapshot,
     device: &Device,
     q: &PollQuery,
+    credential: Option<[u8; 32]>,
 ) -> (u64, String, Option<HeaderValue>) {
-    let mut cfg = state.agent_config(snap, device);
+    let mut cfg = credential
+        .map_or_else(|| state.agent_config(snap, device), |secret| state.encrypted_config(snap, device, secret));
     if let Some((true, generation)) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
@@ -298,6 +315,21 @@ async fn config(
         return error(StatusCode::FORBIDDEN, "unknown device");
     };
     let (id, key) = (device.id, device.public_key.clone());
+    let client = if q.e2ee == 1 {
+        let Some(token) = codec::hex_decode(&q.session).and_then(|v| v.try_into().ok()) else {
+            return error(StatusCode::BAD_REQUEST, "invalid relay session");
+        };
+        if device.kind == crate::db::DeviceKind::Agent {
+            if !device.e2ee && state.db.enable_e2ee(id, &key).and_then(|()| state.rebuild()).is_err() {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "cannot persist peer encryption capability");
+            }
+            Some(token)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     drop(snap);
     if !q.agent.is_empty() {
         state.record_agent_report(
@@ -309,31 +341,65 @@ async fn config(
             q.channel(),
         );
         // Legacy single-interface agents cannot safely accept asymmetric paths.
-        state.record_lan(id, if q.mesh == 2 { LanReport::parse(&q.lan, q.port) } else { None });
+        let mut report = (q.mesh == 2).then(|| LanReport::parse(&q.lan, q.port)).flatten();
+        if let Some(r) = &mut report {
+            r.direct_port = q.direct_port;
+        }
+        state.record_lan(id, report);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(LONG_POLL_SECS + 5));
     let mut rx = state.subscribe();
+    let mut new_poll = true;
     loop {
-        let snap = state.snapshot();
-        let active = snap.active_device(id).filter(|d| d.address == ip && d.public_key == key);
-        let Some(device) = active else { return error(StatusCode::FORBIDDEN, "device disabled or revoked") };
-        let (version, body, page_header) = config_body(&state, &snap, device, &q);
+        let config = {
+            // Rebuild publishes the snapshot and evicts revoked sessions under this lock.
+            let mut relay = client.map(|_| state.relay.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let snap = state.snapshot();
+            let Some(device) = snap.active_device(id).filter(|d| d.address == ip && d.public_key == key) else {
+                return error(StatusCode::FORBIDDEN, "device disabled or revoked");
+            };
+            let credential = match (relay.as_mut(), client) {
+                (Some(relay), Some(client)) => {
+                    if !device.e2ee {
+                        return error(StatusCode::SERVICE_UNAVAILABLE, "peer encryption capability unavailable");
+                    }
+                    let Some(secret) = relay.credential(device, client, new_poll) else {
+                        return error(StatusCode::CONFLICT, "relay session superseded");
+                    };
+                    Some(secret)
+                }
+                _ if device.e2ee => {
+                    return error(StatusCode::UPGRADE_REQUIRED, "this enrollment requires an E2EE-capable client");
+                }
+                _ => None,
+            };
+            drop(relay);
+            (credential.is_none() || state.policy_installed(&snap))
+                .then(|| config_body(&state, &snap, device, &q, credential))
+        };
+        new_poll = false;
+        let Some((version, body, page_header)) = config else {
+            if tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.is_err() {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "waiting for hub policy");
+            }
+            continue;
+        };
         if q.route_pages && body.len() > MAX_CONFIG_BYTES {
             return error(StatusCode::SERVICE_UNAVAILABLE, "tunnel configuration exceeds the response limit");
         }
         if version != q.v {
             let mut reply = text(StatusCode::OK, body);
+            reply.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if let Some(header) = page_header {
                 reply.headers_mut().insert("warren-route-page", header);
             }
             return reply;
         }
-        tokio::select! {
-            changed = rx.changed() => if changed.is_err() { break },
-            () = tokio::time::sleep_until(deadline) => break,
+        if tokio::time::Instant::now() >= deadline {
+            return text(StatusCode::NOT_MODIFIED, String::new());
         }
+        let _ = tokio::time::timeout_at(deadline, rx.changed()).await;
     }
-    text(StatusCode::NOT_MODIFIED, String::new())
 }
 
 /// Router for the control listener.

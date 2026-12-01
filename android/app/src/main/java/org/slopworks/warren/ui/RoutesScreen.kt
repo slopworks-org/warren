@@ -143,7 +143,7 @@ private fun PeerHeader(peer: WarrenPeer, expanded: Boolean) {
     val subtitle = when (peer.path) {
         WarrenPath.DIRECT -> R.string.warren_ui_direct
         WarrenPath.DIRECT_WIFI -> R.string.warren_ui_direct_wifi
-        WarrenPath.RELAY -> R.string.warren_ui_relay
+        WarrenPath.RELAY -> if (peer.encrypted) R.string.warren_ui_blind_relay else R.string.warren_ui_relay
         WarrenPath.UNAVAILABLE -> R.string.warren_ui_path_unavailable
     }
     Row(
@@ -159,7 +159,7 @@ private fun PeerHeader(peer: WarrenPeer, expanded: Boolean) {
         }
         Column(Modifier.weight(1f)) {
             Text(peer.name ?: peer.address, style = MaterialTheme.typography.titleMedium)
-            val path = stringResource(subtitle)
+            val path = if (peer.encrypted) stringResource(R.string.warren_ui_e2ee_path, stringResource(subtitle)) else stringResource(subtitle)
             val detail = if (peer.name == null) path else stringResource(R.string.warren_ui_route_detail, peer.address, path)
             Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }

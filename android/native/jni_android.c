@@ -8,7 +8,7 @@ extern void warrenSetForwarding(int enabled);
 extern int warrenSocket(int mesh, int ipv6);
 extern int warrenLanPort(void);
 extern int warrenSetHub(char *config);
-extern int warrenSetLAN(char *config, char *ips, int64_t deadline);
+extern int warrenSetLAN(char *config, char *ips, char *relay, int64_t deadline);
 extern char *warrenDirectPaths(void);
 extern void warrenClose(void);
 
@@ -51,12 +51,15 @@ JNIEXPORT jboolean JNICALL BRIDGE(setHub)(JNIEnv *env, jobject self, jstring con
     return ok;
 }
 
-JNIEXPORT jboolean JNICALL BRIDGE(setLan)(JNIEnv *env, jobject self, jstring config, jstring ips, jlong deadline) {
+JNIEXPORT jboolean JNICALL BRIDGE(setLan)(JNIEnv *env, jobject self, jstring config, jstring ips, jlong deadline, jstring relay) {
     const char *text = (*env)->GetStringUTFChars(env, config, NULL);
     if (!text)
         return JNI_FALSE;
     const char *addresses = (*env)->GetStringUTFChars(env, ips, NULL);
-    int ok = addresses ? warrenSetLAN((char *)text, (char *)addresses, (int64_t)deadline) : JNI_FALSE;
+    const char *transport = addresses ? (*env)->GetStringUTFChars(env, relay, NULL) : NULL;
+    int ok = transport ? warrenSetLAN((char *)text, (char *)addresses, (char *)transport, (int64_t)deadline) : JNI_FALSE;
+    if (transport)
+        (*env)->ReleaseStringUTFChars(env, relay, transport);
     if (addresses)
         (*env)->ReleaseStringUTFChars(env, ips, addresses);
     (*env)->ReleaseStringUTFChars(env, config, text);

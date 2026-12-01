@@ -10,6 +10,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
+#[path = "e2e/relay.rs"]
+mod relay;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -303,6 +306,8 @@ fn scenario(s: &Scenario) {
     fs::copy(agent_bin, &test_agent_bin).unwrap();
     let agent_bin = test_agent_bin.to_str().unwrap();
     let dev = Netns::new(&format!("wd{}", s.tag), s.subnet);
+    // This router must carry encrypted application traffic over both IPv4 relay and direct paths.
+    dev.must(&["sysctl", "-qw", "net.ipv6.conf.default.disable_ipv6=1", "net.ipv6.conf.all.disable_ipv6=1"]);
     let hub_ip = format!("{}.1", s.subnet);
     let server_iface = format!("wrs{}", s.tag);
 
@@ -353,7 +358,7 @@ fn scenario(s: &Scenario) {
     }));
     if let Err(panic) = result {
         eprintln!("---- server log ----\n{}", fs::read_to_string(dir.join("server.log")).unwrap_or_default());
-        for f in ["agent.log", "agent2.log", "nas.log"] {
+        for f in ["agent.log", "agent2.log", "nas.log", "remote.log"] {
             eprintln!("---- {f} ----\n{}", fs::read_to_string(dir.join(f)).unwrap_or_default());
         }
         std::panic::resume_unwind(panic);
@@ -390,9 +395,71 @@ fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &
     check_mandatory_2fa(dir, admin, s.https_port);
     check_api_token(dir, admin, s.https_port);
     check_agentless_and_acl(s, dir, admin, &bob, bob_id, &agent);
+    relay::remote(s, dir, dev, admin, agent_bin, &agent);
     check_lan_peers(s, dir, dev, admin, agent_bin, &agent);
     check_failures_restart_revoke(s, dir, dev, admin, &mut agent);
     check_audit(admin, &bob);
+}
+
+fn check_legacy_trial(dev: &Netns, admin: &Client, agent_bin: &str, dir: &Path, iface: &str, url: &str) {
+    use warren_proto::{AgentConfig, CONFIG_PATH, Kv, REGISTER_PATH, codec, register};
+
+    let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "legacy" })));
+    let token = register::RegToken::parse(token["token"].as_str().unwrap()).unwrap();
+    let key = [42; 32];
+    let public = x25519_dalek::x25519(key, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let mut request = Kv::new();
+    request.push("token_id", token.id_hex());
+    request.push("pubkey", codec::encode_key(&public));
+    request.push("nonce", "legacy-enrollment");
+    register::sign_request(&token.secret, &mut request);
+    let receipt = must(&["curl", "-fsS", "--data-binary", &request.encode(), &format!("{url}{REGISTER_PATH}")]);
+    let receipt = Kv::parse(&receipt).unwrap();
+    assert!(register::verify_reply(&token.secret, "legacy-enrollment", &receipt));
+    let mut config = AgentConfig::from_kv(&receipt).unwrap().to_kv();
+    config.push("server", url);
+    config.push("interface", iface);
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("agent.conf"), config.encode()).unwrap();
+    let keyfile = dir.join("private.key");
+    fs::write(&keyfile, codec::encode_key(&key)).unwrap();
+    fs::set_permissions(&keyfile, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // EOF on the supervisor pipe fails the trial after the candidate has fetched and applied the live policy.
+    let worker = format!("WARREN_DAEMON_BINARY={agent_bin}");
+    let config_dir = dir.to_str().unwrap();
+    let trial = dev.exec(&["env", &worker, "WARREN_DAEMON_TRIAL=1", agent_bin, "run", "--config-dir", config_dir]);
+    assert!(!trial.status.success());
+    assert_eq!(trial.stdout, b"R", "{}", String::from_utf8_lossy(&trial.stderr));
+    assert!(String::from_utf8_lossy(&trial.stderr).contains("waiting for the supervisor to commit"));
+
+    // Restore the old worker's tunnel from disk and poll with its pre-E2EE wire protocol.
+    let rollback = fs::read_to_string(dir.join("agent.conf")).unwrap();
+    let legacy = AgentConfig::from_kv(&Kv::parse(&rollback).unwrap()).unwrap();
+    let hub = &legacy.peers[0];
+    dev.must(&["ip", "link", "add", iface, "type", "wireguard"]);
+    dev.must(&[
+        "wg",
+        "set",
+        iface,
+        "private-key",
+        keyfile.to_str().unwrap(),
+        "peer",
+        &hub.public_key,
+        "endpoint",
+        &hub.endpoint,
+        "allowed-ips",
+        &hub.allowed_ips.join(","),
+    ]);
+    dev.must(&["ip", "address", "add", &legacy.address, "dev", iface]);
+    dev.must(&["ip", "link", "set", iface, "up"]);
+    let url = format!("http://{}{CONFIG_PATH}?agent=old", legacy.control);
+    let poll = dev.exec(&["curl", "-sS", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", &url]);
+    assert_eq!(poll.stdout, b"200", "{}", String::from_utf8_lossy(&poll.stderr));
+    assert_eq!(rollback, config.encode());
+    let device = format!("/devices/{}", legacy.device_id);
+    assert_eq!(admin.ok("GET", &device, None)["e2ee"], false);
+    admin.ok("DELETE", &device, None);
 }
 
 /// Registers over plain HTTP with a token, then runs the daemon.
@@ -414,8 +481,17 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     .map(ToString::to_string)
     .collect();
     let server_url = format!("http://{}.1:{}", s.subnet, s.http_port);
+    check_legacy_trial(dev, admin, agent_bin, &cfg_dir, &iface, &server_url);
     let up = agent_args(&common, &[agent_bin, "up", "--server", &server_url, "--token", token]);
-    let out = dev.exec(&up);
+    let mut force = up.clone();
+    force.push("--force");
+    dev.must(&["wg", "set", &iface, "private-key", "/dev/null"]);
+    let refused = dev.exec(&force);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("does not match the registration key"));
+    assert_eq!(admin.ok("GET", "/devices", None), json!([]));
+    dev.must(&["wg", "set", &iface, "private-key", cfg_dir.join("private.key").to_str().unwrap()]);
+    let out = dev.exec(&force);
     let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "warren up: {output}");
     assert!(!dev.exec(&up).status.success(), "a second `up` without --force must fail");
@@ -449,6 +525,9 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     assert!(status.contains("Version:    v") && status.contains("Automatic and dashboard updates:"), "{status}");
     assert!(status.contains(&addr) && status.contains("Handshake:"), "status output: {status}");
     assert!(status.contains("Control:    connected"), "first poll is immediate: {status}");
+    let busy = dev.exec(&force);
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("another Warren process is using this registration"));
     assert_eq!(fs::metadata(agent_dir.join("runtime")).unwrap().permissions().mode() & 0o777, 0o755);
     assert_status_permissions(&agent_dir.join("runtime/run"), 0o755);
     let unprivileged = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", agent_bin, "status"];
@@ -723,7 +802,7 @@ fn check_agentless_and_acl(s: &Scenario, dir: &Path, admin: &Client, bob: &Clien
 }
 
 /// A second agent behind the first one, which acts as a NAT router, talks
-/// to it directly over their LAN, and through the hub once that path breaks.
+/// to it directly over their LAN, and through the blind relay once that path breaks.
 fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, agent_bin: &str, agent: &Agent) {
     let nas = Netns::behind(&format!("wl{}", s.tag), router, s.lan_subnet);
     router.must(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
@@ -734,27 +813,12 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
     );
     router.must(&["nft", &nat]);
 
-    let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "nas" })));
-    let nas_dir = dir.join("nas");
-    let iface = format!("wrn{}", s.tag);
-    let (cfg_dir, run_dir) = (nas_dir.join("etc"), nas_dir.join("run"));
-    let common =
-        ["--config-dir", cfg_dir.to_str().unwrap(), "--run-dir", run_dir.to_str().unwrap(), "--interface", &iface];
-    let server_url = format!("http://{}.1:{}", s.subnet, s.http_port);
-    let mut up = vec![agent_bin, "up", "--server", &server_url, "--token", token["token"].as_str().unwrap()];
-    up.extend(common);
-    nas.must(&up);
-    let mut run_args = vec![agent_bin, "run"];
-    run_args.extend(common);
-    let mut daemon = nas.spawn(&run_args, &dir.join("nas.log"));
-    nas.serve(8000);
-    let device = || {
-        let devices = admin.ok("GET", "/devices", None);
-        devices.as_array().unwrap().iter().find(|d| d["name"] == "nas").unwrap().clone()
+    let mut nas_peer = relay::enroll(s, dir, &nas, admin, agent_bin, "nas");
+    let (nas_id, nas_addr, iface) = (nas_peer.id, nas_peer.ip.clone(), nas_peer.iface.clone());
+    let paths = |path| {
+        relay::path_is(&dir.join("agent/runtime/run/status"), &nas_addr, path)
+            && relay::path_is(&dir.join("nas/run/status"), &agent.addr, path)
     };
-    wait_for("the NAS to come online", Duration::from_secs(30), || device()["online"] == json!(true));
-    let (nas_id, nas_addr) = (device()["id"].as_i64().unwrap(), device()["address"].as_str().unwrap().to_string());
-
     let has_route = |ns: &Netns, iface: &str, addr: &str| {
         let out = ns.exec(&["ip", "route", "get", addr]);
         let route = String::from_utf8_lossy(&out.stdout);
@@ -765,7 +829,7 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
         String::from_utf8_lossy(&out.stdout).contains("hello from device")
     };
     wait_for("a direct path between the router and the NAS", Duration::from_secs(90), || {
-        has_route(router, &agent.iface, &nas_addr) && has_route(&nas, &iface, &agent.addr)
+        paths("direct") && has_route(router, &agent.iface, &nas_addr) && has_route(&nas, &iface, &agent.addr)
     });
     wait_for("the NAS to answer over the direct path", Duration::from_secs(10), reach_nas);
 
@@ -779,22 +843,7 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
         router.must(&["ping", "-q", "-c", "3", "-W", "2", &nas_addr]);
         nas.must(&["ping", "-q", "-c", "3", "-W", "2", &agent.addr]);
     };
-    let direct_iface = |ns: &Netns, addr: &str| {
-        let out = ns.exec(&["ip", "route", "get", addr]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        let words: Vec<_> = text.split_whitespace().collect();
-        words[words.iter().position(|word| *word == "dev").unwrap() + 1].to_string()
-    };
-    let router_direct = direct_iface(router, &nas_addr);
-    let nas_direct = direct_iface(&nas, &agent.addr);
-    // Hold opposite route choices while probes continue. Both interfaces
-    // must accept authenticated application sources throughout each mismatch.
-    router.must(&["ip", "route", "del", &format!("{nas_addr}/32"), "dev", &router_direct]);
-    ping_both();
-    restore_mesh_route(router, &router_direct, &nas_addr, &agent.addr);
-    nas.must(&["ip", "route", "del", &format!("{}/32", agent.addr), "dev", &nas_direct]);
-    ping_both();
-    restore_mesh_route(&nas, &nas_direct, &agent.addr, &nas_addr);
+    relay::observe_http(s, dir, router, agent, &nas_peer, false);
 
     // Drop only one underlay direction. Neither receiving requests nor
     // receiving unrelated WireGuard traffic may keep an unusable route alive.
@@ -805,17 +854,19 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
     );
     nas.must(&["nft", &block]);
     wait_for("both peers to fall back after one-way LAN loss", Duration::from_secs(20), || {
-        !has_route(router, &agent.iface, &nas_addr) && !has_route(&nas, &iface, &agent.addr)
+        paths("relay") && has_route(router, &agent.iface, &nas_addr) && has_route(&nas, &iface, &agent.addr)
     });
     ping_both();
     assert!(reach_nas());
+    relay::observe_http(s, dir, router, agent, &nas_peer, true);
     nas.must(&["nft", "delete table ip block"]);
     wait_for("direct paths to recover", Duration::from_secs(20), || {
-        has_route(router, &agent.iface, &nas_addr) && has_route(&nas, &iface, &agent.addr)
+        paths("direct") && has_route(router, &agent.iface, &nas_addr) && has_route(&nas, &iface, &agent.addr)
     });
     ping_both();
 
-    daemon.terminate();
+    relay::observe_http(s, dir, router, agent, &nas_peer, false);
+    nas_peer.daemon.terminate();
     admin.ok("DELETE", &format!("/devices/{nas_id}"), None);
 }
 

@@ -73,12 +73,19 @@ fn tunnel_status(saved: &Saved) {
             let (rx, tx) = dev.peers.iter().fold((0, 0), |(r, t), p| (r + p.rx_bytes, t + p.tx_bytes));
             println!("Handshake:  {hs}");
             println!("Traffic:    received {}, sent {}", bytes(rx), bytes(tx));
-            for p in &t.lan_peers {
-                let direct = p.allowed_ips.first().and_then(|ip| ip.parse::<wg::AllowedIp>().ok()).is_some_and(|ip| {
-                    wg::routes_to(&crate::lan::interface(&saved.interface), ip.addr).unwrap_or(false)
-                });
-                let path = if direct { "direct" } else { "through the server" };
-                println!("LAN peer:   {} at {}, {path}", p.allowed_ips.join(","), p.endpoint);
+            let mesh = crate::lan::interface(&saved.interface);
+            if let Ok(device) = wg::get_device(&mesh) {
+                for p in &device.peers {
+                    // Legacy LAN peers have both a host route and a private IPv6 probe address.
+                    if let Some(ip) = p.allowed_ips.iter().find(|ip| ip.addr.is_ipv4())
+                        && p.allowed_ips.iter().any(|ip| ip.addr.is_ipv6())
+                        && let Some(endpoint) = p.endpoint
+                    {
+                        let direct = wg::routes_to(&mesh, ip.addr).unwrap_or(false);
+                        let path = if direct { "direct" } else { "through the server" };
+                        println!("LAN peer:   {ip} at {endpoint}, {path}");
+                    }
+                }
             }
         }
         Err(e) if wg::link_index(&saved.interface).is_none() => println!("Tunnel:     down ({e})"),
@@ -102,10 +109,14 @@ fn control_status(path: &std::path::Path) {
         println!("Control:    status unavailable");
         return;
     };
-    #[cfg(target_os = "macos")]
-    if !status_is_current(&kv) {
+    if (cfg!(target_os = "macos") || kv.get("boot_id").is_some()) && !status_is_current(&kv) {
         println!("Control:    agent is not running");
         return;
+    }
+    for path in crate::relay::status_paths(&kv) {
+        if let Some((ip, path)) = path.split_once(' ') {
+            println!("E2EE peer:  {ip} via {path}");
+        }
     }
     let state = kv.get("state").unwrap_or("unknown");
     let contact = kv.get("last_contact").and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0).map_or_else(
@@ -119,7 +130,6 @@ fn control_status(path: &std::path::Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn status_is_current(kv: &Kv) -> bool {
     crate::state::boot_id().is_ok_and(|boot_id| kv.get("boot_id") == Some(boot_id.as_str()))
 }
@@ -132,13 +142,17 @@ pub fn down(args: &Args) -> Result<()> {
         Saved::load(&args.paths.config()).ok()
     };
     let iface = saved.map_or_else(|| args.interface.clone(), |s| s.interface);
-    if wg::link_index(&iface).is_some() {
-        wg::delete_link(&iface)?;
-        println!("Removed interface {iface}.");
-    } else {
-        println!("Interface {iface} is not present.");
-    }
-    crate::tunnel::remove_direct(&iface)?;
+    tunnel::remove_registration(&[&iface], || {
+        if args.forget {
+            registration
+                .as_ref()
+                .ok_or(Error::NotRegistered)?
+                .public_key()
+                .map_err(Error::io("reading registration key"))
+        } else {
+            crate::state::load_key(&args.paths.key()).map(|key| crate::state::public_key(&key))
+        }
+    })?;
     if let Some(registration) = registration {
         registration.revoke()?;
     }
@@ -147,7 +161,6 @@ pub fn down(args: &Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     #[test]
     fn status_from_another_boot_is_stale() {
         let mut kv = Kv::new();
@@ -206,6 +219,13 @@ mod tests {
         std::fs::write(args.paths.config(), "test config").unwrap();
         std::fs::write(args.paths.key(), "test key").unwrap();
         std::fs::write(args.paths.update_policy(), "on\n").unwrap();
+
+        let mesh = crate::lan::interface(&args.interface);
+        wg::create_wireguard_link(&mesh).unwrap();
+        assert!(down(&args).is_err());
+        assert!(wg::link_index(&mesh).is_some());
+        assert!(args.paths.config().exists() && args.paths.key().exists() && args.paths.update_policy().exists());
+        wg::delete_link(&mesh).unwrap();
 
         let result = down(&args);
         let forgotten =

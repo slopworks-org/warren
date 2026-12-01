@@ -121,6 +121,25 @@ pub struct Installation {
     backup: PathBuf,
 }
 
+fn config_id(dir: &Path) -> Result<String> {
+    let meta = fs::metadata(dir).map_err(config_error)?;
+    Ok(format!("{}-{}", meta.dev(), meta.ino()))
+}
+
+fn registration_locks(runtime: &Path, id: &str) -> [PathBuf; 2] {
+    ["registration", "registration-worker"].map(|role| runtime.join(format!("{id}.{role}")))
+}
+
+/// Keep another enrollment or a service worker from recreating links with the old key during registration.
+pub fn claim_enrollment(dir: &Path) -> Result<[File; 2]> {
+    fs::create_dir_all(dir).map_err(Error::io(format!("creating {}", dir.display())))?;
+    let [service, worker] = registration_locks(&runtime_dir()?, &config_id(dir)?);
+    let claim = |path: &Path| {
+        try_lock(path)?.ok_or_else(|| Error::Usage("another Warren process is using this registration".into()))
+    };
+    Ok([claim(&service)?, claim(&worker)?])
+}
+
 impl Installation {
     pub fn current(config_dir: &Path) -> Result<Self> {
         let exe = std::env::current_exe().map_err(Error::io("finding the agent binary"))?;
@@ -141,8 +160,8 @@ impl Installation {
         let canonical = fs::canonicalize(config_dir).map_err(config_error)?;
         #[cfg(target_os = "macos")]
         let config_dir = canonical.as_path();
-        let meta = fs::metadata(config_dir).map_err(config_error)?;
-        let config_id = format!("{}-{}", meta.dev(), meta.ino());
+        let config_id = config_id(config_dir)?;
+        let [registration_lock, registration_worker_lock] = registration_locks(runtime, &config_id);
         let failed = || Error::io("identifying the agent installation");
         let (Some(directory), Some(basename)) = (exe.parent(), exe.file_name()) else {
             return Err(failed()(io::Error::other("missing executable directory or name")));
@@ -170,8 +189,8 @@ impl Installation {
             trial_lock: runtime.join(format!("{exe_id}.trial")),
             service_lock: runtime.join(format!("{exe_id}.service")),
             worker_lock: runtime.join(format!("{exe_id}.worker")),
-            registration_lock: runtime.join(format!("{config_id}.registration")),
-            registration_worker_lock: runtime.join(format!("{config_id}.registration-worker")),
+            registration_lock,
+            registration_worker_lock,
             registration,
             legacy_registration,
             service_owner,
@@ -1111,7 +1130,12 @@ pub fn acknowledge_ready() -> Result<()> {
     send_ack(READY)?;
     receive_commit()?;
     watch_supervisor()?;
-    send_ack(ACTIVE)
+    send_ack(ACTIVE)?;
+    // The coordinator discards the trial and starts a fresh worker from the committed binary.
+    while !stopping() {
+        std::thread::sleep(TICK);
+    }
+    Ok(())
 }
 
 /// Result of activating a live agent update.
@@ -1189,6 +1213,10 @@ mod unit_tests {
         fs::write(&path, "pid=4242\nstate=error\nlast_error=boom\n").unwrap();
         assert!(status_is_error(&path, 4242));
         assert!(!status_is_error(&path, 9999));
+
+        // A control outage can leave the old worker's peer routes usable.
+        fs::write(&path, "pid=4242\nstate=disconnected\n").unwrap();
+        assert!(!status_is_error(&path, 4242));
 
         fs::write(&path, "pid=4242\nstate=connected\n").unwrap();
         assert!(!status_is_error(&path, 4242));

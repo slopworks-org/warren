@@ -111,6 +111,8 @@ pub struct WgConfig {
     pub interface: String,
     /// UDP port the hub listens on.
     pub port: u16,
+    /// Public UDP port of the blind relay. Zero selects an ephemeral port.
+    pub relay_port: Option<u16>,
     /// Internal network, e.g. `10.77.0.0/16`. The server takes the first host address.
     pub network: String,
     /// `host:port` devices connect to; defaults to the admin host and `port`.
@@ -129,6 +131,7 @@ impl Default for WgConfig {
             backend: WgBackendKind::Auto,
             interface: "warren0".into(),
             port: DEFAULT_WG_PORT,
+            relay_port: None,
             network: "10.77.0.0/16".into(),
             endpoint: None,
             control_port: DEFAULT_CTL_PORT,
@@ -334,6 +337,14 @@ impl Config {
                 Some(normalize_host(h).ok_or_else(|| ConfigError::Invalid(format!("admin_host {h:?} is not valid")))?);
         }
         Net4::parse(&cfg.wireguard.network)?;
+        if cfg.wireguard.backend != WgBackendKind::None {
+            if cfg.wireguard.port == u16::MAX && cfg.wireguard.relay_port.is_none() {
+                return Err(ConfigError::Invalid("set wireguard.relay_port when wireguard.port is 65535".into()));
+            }
+            if cfg.relay_port() != 0 && cfg.relay_port() == cfg.wireguard.port {
+                return Err(ConfigError::Invalid("wireguard.relay_port must differ from the hub port".into()));
+            }
+        }
         if cfg.wireguard.interface.is_empty() || cfg.wireguard.interface.len() > 15 {
             return Err(ConfigError::Invalid("wireguard.interface must be 1 to 15 characters".into()));
         }
@@ -374,6 +385,13 @@ impl Config {
     #[must_use]
     pub fn wg_endpoint(&self) -> String {
         self.wireguard.endpoint.clone().unwrap_or_else(|| format!("{}:{}", self.admin_host(), self.wireguard.port))
+    }
+
+    /// UDP relay port. By default use the next port, or an ephemeral port for an ephemeral hub.
+    #[must_use]
+    pub fn relay_port(&self) -> u16 {
+        let port = self.wireguard.port;
+        self.wireguard.relay_port.unwrap_or(if port == 0 { 0 } else { port.saturating_add(1) })
     }
 
     /// HTTPS port as seen by browsers.
@@ -419,6 +437,18 @@ mod tests {
         assert_eq!(c.network().server_ip(), Ipv4Addr::new(10, 77, 0, 1));
         assert_eq!(c.https_origin("x.w.example.com"), "https://x.w.example.com");
         assert!(c.update.check);
+    }
+
+    #[test]
+    fn relay_port_at_the_end_of_the_udp_range() {
+        let config =
+            |ports| Config::from_toml(&format!("domain = 'x.test'\n[tls]\nmode = 'self-signed'\n[wireguard]\n{ports}"));
+        assert_eq!(config("port = 65534").unwrap().relay_port(), 65535);
+        assert!(config("port = 65535").is_err());
+        assert_eq!(config("port = 65535\nrelay_port = 51821").unwrap().relay_port(), 51821);
+        assert_eq!(config("port = 65535\nrelay_port = 0").unwrap().relay_port(), 0);
+        assert!(config("port = 65535\nrelay_port = 65535").is_err());
+        assert!(config("backend = 'none'\nport = 65535").is_ok());
     }
 
     #[test]
