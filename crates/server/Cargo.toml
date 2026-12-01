@@ -4,6 +4,8 @@ description = "Warren server: WireGuard hub, ACME and web admin in one binary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "warren-server"
