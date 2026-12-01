@@ -1,12 +1,13 @@
 #!/bin/sh
 # Installs or upgrades Warren from the GitHub release, on a VPS or a device:
-#   curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh \
-#     | sudo sh -s -- server --domain warren.example.com --email you@example.com
-#   curl -fsSL …/install.sh | sudo sh -s -- agent --server https://warren.example.com --token wrt_…
+#   curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh
+# On OpenWrt, which has no curl by default:
+#   wget -qO- https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh
 # On macOS the agent needs wireguard-go: brew install wireguard-go.
-# On OpenWrt, which has no curl by default: wget -qO- …/install.sh | sh -s -- agent …
-# Run it again to upgrade a server or an older agent; config and registration are kept.
-# For agents that support it, use warren update. Pass --remote on to opt in locally.
+# Run it again to upgrade an existing server or agent; config and registration are kept.
+# For non-interactive installs, pass options after 'sh -s --':
+#   … | sh -s -- server --domain warren.example.com --email you@example.com
+#   … | sh -s -- agent --server https://warren.example.com --token wrt_…
 # Select commit builds with --channel main or WARREN_CHANNEL=main (default: release).
 # The main channel installer is at releases/download/channel-main/install.sh.
 # WARREN_VERSION=v0.2.0 (or --version) pins a release instead of the latest;
@@ -14,56 +15,104 @@
 set -eu
 
 repo=slopworks-org/warren
-usage="usage: install.sh server --domain <domain> --email <email> [--channel <release|main> | --version <tag>]
-       install.sh agent [--server <url> --token <token> [--name <name>]] [--remote <on|off>] [--channel <release|main> | --version <tag>]"
+usage="usage: install.sh [server|agent] [options]
+  Interactive (recommended):
+    curl -fsSL https://github.com/$repo/releases/latest/download/install.sh | sh
+  Server options:
+    server --domain <domain> --email <email> [--channel <release|main> | --version <tag>]
+  Agent options:
+    agent [--server <url> --token <token> [--name <name>]] [--remote <on|off>] [--channel <release|main> | --version <tag>]"
+
+work=''
+root_ready=''
 
 die() { echo "warren install: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 
-mode=${1:-}
-[ $# -gt 0 ] && shift
-version=${WARREN_VERSION:-latest}
-version_set=${WARREN_VERSION:+1}
-channel=${WARREN_CHANNEL-release}
-channel_set=${WARREN_CHANNEL+1}
-domain='' email='' server='' token='' name='' remote=''
-while [ $# -gt 0 ]; do
-  [ $# -ge 2 ] || die "$1 needs a value"
-  case "$1" in
-    --domain) domain=$2 ;;
-    --email) email=$2 ;;
-    --server) server=$2 ;;
-    --token) token=$2 ;;
-    --name) name=$2 ;;
-    --version) version=$2; version_set=1 ;;
-    --channel) channel=$2; channel_set=1 ;;
-    --remote)
-      [ "$mode" = agent ] || die "--remote is only for agent installs"
-      case "$2" in on | off) remote=$2 ;; *) die "--remote needs on or off" ;; esac ;;
-    *) die "unknown option $1
+main() {
+  mode=''
+  version=${WARREN_VERSION:-latest}
+  version_set=${WARREN_VERSION:+1}
+  channel=${WARREN_CHANNEL-release}
+  channel_set=${WARREN_CHANNEL+1}
+  domain='' email='' server='' token='' name='' remote=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h | --help) printf '%s\n' "$usage"; exit 0 ;;
+      server | agent)
+        [ -z "$mode" ] || die "mode already set to $mode"
+        mode=$1; shift ;;
+      --domain | --email | --server | --token | --name | --version | --channel | --remote)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        case "$1" in
+          --domain) domain=$2 ;;
+          --email) email=$2 ;;
+          --server) server=$2 ;;
+          --token) token=$2 ;;
+          --name) name=$2 ;;
+          --version) version=$2; version_set=1 ;;
+          --channel) channel=$2; channel_set=1 ;;
+          --remote)
+            case "$2" in on | off) remote=$2 ;; *) die "--remote needs on or off" ;; esac ;;
+        esac
+        shift 2 ;;
+      *) die "unknown option $1
 $usage" ;;
+    esac
+  done
+  server_opts='' agent_opts=''
+  if [ -n "$domain" ] || [ -n "$email" ]; then server_opts=1; fi
+  if [ -n "$server" ] || [ -n "$token" ] || [ -n "$name" ] || [ -n "$remote" ]; then agent_opts=1; fi
+  [ -z "$server_opts" ] || [ -z "$agent_opts" ] || die "cannot combine server options (--domain, --email) with agent options"
+  if [ -n "$server_opts" ]; then
+    [ -z "$mode" ] && mode=server
+    [ "$mode" = server ] || die "--domain and --email are only for server installs"
+  fi
+  if [ -n "$agent_opts" ]; then
+    [ -z "$mode" ] && mode=agent
+    [ "$mode" = agent ] || die "--server, --token, --name and --remote are only for agent installs"
+  fi
+  case "$channel" in
+    release | main) ;;
+    *) die "--channel needs release or main" ;;
   esac
-  shift 2
-done
-case "$mode" in
-  server | agent) ;;
-  *) die "$usage" ;;
-esac
-case "$channel" in
-  release | main) ;;
-  *) die "--channel needs release or main" ;;
-esac
-[ -z "$channel_set" ] || [ -z "$version_set" ] || die "--channel and --version cannot be combined"
-os=$(uname -s)
-case "$os-$mode" in
-  Linux-* | Darwin-agent) ;;
-  Darwin-*) die "the server runs on Linux only" ;;
-  *) die "Warren runs on Linux and macOS only" ;;
-esac
-[ "$(id -u)" -eq 0 ] || die "run as root (pipe to 'sudo sh -s -- …')"
+  [ -z "$channel_set" ] || [ -z "$version_set" ] || die "--channel and --version cannot be combined"
+  os=$(uname -s)
+  case "$os" in
+    Linux | Darwin) ;;
+    *) die "Warren runs on Linux and macOS only" ;;
+  esac
+  [ -n "$mode" ] || select_mode
+  case "$os-$mode" in
+    Linux-* | Darwin-agent) ;;
+    Darwin-*) die "the server runs on Linux only" ;;
+  esac
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+  work=$(mktemp -d)
+  trap 'rm -rf "${work:-}"' EXIT
+
+  if [ -n "${WARREN_BASE_URL:-}" ]; then
+    base=$WARREN_BASE_URL
+  elif [ "$channel" = main ]; then
+    fetch "https://github.com/$repo/releases/download/channel-main/channel.kv" "$work/channel.kv" ||
+      die "cannot fetch the main channel manifest"
+    tag=$(LC_ALL=C awk -F= '
+      /^tag=/ {
+        if (++count != 1 || $0 !~ /^tag=main-[0-9]+-g[0-9a-f]+$/) exit 1
+        tag=$2
+      }
+      END { if (count != 1) exit 1; print tag }
+    ' "$work/channel.kv") || die "invalid main channel tag"
+    version=$tag
+    base="https://github.com/$repo/releases/download/$tag"
+  elif [ "$version" = latest ]; then
+    base="https://github.com/$repo/releases/latest/download"
+  else
+    base="https://github.com/$repo/releases/download/$version"
+  fi
+
+  "install_$mode"
+}
 
 fetch() { # <url> <file>
   if command -v curl >/dev/null 2>&1; then
@@ -74,26 +123,6 @@ fetch() { # <url> <file>
     die "need curl or wget"
   fi
 }
-
-if [ -n "${WARREN_BASE_URL:-}" ]; then
-  base=$WARREN_BASE_URL
-elif [ "$channel" = main ]; then
-  fetch "https://github.com/$repo/releases/download/channel-main/channel.kv" "$work/channel.kv" ||
-    die "cannot fetch the main channel manifest"
-  tag=$(LC_ALL=C awk -F= '
-    /^tag=/ {
-      if (++count != 1 || $0 !~ /^tag=main-[0-9]+-g[0-9a-f]+$/) exit 1
-      tag=$2
-    }
-    END { if (count != 1) exit 1; print tag }
-  ' "$work/channel.kv") || die "invalid main channel tag"
-  version=$tag
-  base="https://github.com/$repo/releases/download/$tag"
-elif [ "$version" = latest ]; then
-  base="https://github.com/$repo/releases/latest/download"
-else
-  base="https://github.com/$repo/releases/download/$version"
-fi
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -116,10 +145,152 @@ download() {
 
 # install(1) without the coreutils one, which OpenWrt's busybox lacks.
 put() { # <mode> <from> <to>
-  mkdir -p "$(dirname "$3")" && cp "$2" "$3.new" && chmod "$1" "$3.new" && mv -f "$3.new" "$3"
+  run_root mkdir -p "$(dirname "$3")" &&
+    run_root cp "$2" "$3.new" &&
+    run_root chmod "$1" "$3.new" &&
+    run_root mv -f "$3.new" "$3"
 }
 
 has_systemd() { [ -d /run/systemd/system ]; }
+
+has_tty() { [ -r /dev/tty ] && [ -w /dev/tty ] && (: </dev/tty) 2>/dev/null; }
+
+# Prompts on /dev/tty so interactive input works even when piped via 'curl … | sh'.
+ask() { # <prompt>
+  printf '%s' "$1" >/dev/tty
+  if ! IFS= read -r reply </dev/tty; then
+    printf '\n' >/dev/tty
+    die "aborted"
+  fi
+  while :; do
+    case "$reply" in
+      ' '* | '	'*) reply=${reply#?} ;;
+      *' ' | *'	') reply=${reply%?} ;;
+      *) break ;;
+    esac
+  done
+}
+
+ensure_root() {
+  if [ "$(id -u)" -eq 0 ] || [ -n "$root_ready" ]; then return 0; fi
+  command -v sudo >/dev/null 2>&1 || die "run as root (sudo is not installed)"
+  if ! sudo -n -v 2>/dev/null; then
+    has_tty || die "run as root or with passwordless sudo"
+    say "Requesting root privileges via sudo"
+    sudo -v </dev/tty || die "root privileges are required"
+  fi
+  root_ready=1
+}
+
+run_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+file_exists() { # <path>
+  dir=$(dirname "$1")
+  if [ "$(id -u)" -eq 0 ] || [ -x "$dir" ]; then
+    [ -f "$1" ]
+  elif [ ! -e "$dir" ]; then
+    return 1
+  else
+    ensure_root
+    run_root test -f "$1"
+  fi
+}
+
+select_mode() {
+  if [ "$os" = Darwin ] || [ -f /etc/openwrt_release ] || ! has_systemd; then
+    mode=agent
+    return 0
+  fi
+  has_server='' has_agent=''
+  if file_exists /etc/warren/server.toml; then has_server=1; fi
+  if file_exists /etc/warren/agent.conf; then has_agent=1; fi
+  if [ -n "$has_server" ] && [ -z "$has_agent" ]; then
+    mode=server
+    say "Detected existing Warren server; upgrading"
+    return 0
+  fi
+  if [ -n "$has_agent" ] && [ -z "$has_server" ]; then
+    mode=agent
+    say "Detected existing Warren agent; upgrading"
+    return 0
+  fi
+  has_tty || die "$usage"
+  printf '%s\n' \
+    "What would you like to install?" \
+    "  1) Server (VPS hub and web admin)" \
+    "  2) Agent (connect this device to a Warren server)" >/dev/tty
+  while [ -z "$mode" ]; do
+    ask "Select [1-2]: "
+    case "$reply" in
+      1 | server | Server) mode=server ;;
+      2 | agent | Agent) mode=agent ;;
+      *) echo "Please enter 1 (server) or 2 (agent)." >/dev/tty ;;
+    esac
+  done
+}
+
+prompt_server_config() {
+  if [ -z "$domain" ]; then
+    has_tty || die "a first install needs --domain and --email"
+    while [ -z "$domain" ]; do
+      ask "Domain name (e.g. warren.example.com): "
+      reply=${reply#https://}
+      reply=${reply#http://}
+      reply=${reply%%/*}
+      case "$reply" in
+        '') echo "Domain name is required." >/dev/tty ;;
+        *[!A-Za-z0-9.-]* | .* | *. | *..*)
+          echo "Enter a plain domain name, e.g. warren.example.com." >/dev/tty ;;
+        *.*) domain=$reply ;;
+        *) echo "Enter a full domain name, e.g. warren.example.com." >/dev/tty ;;
+      esac
+    done
+  fi
+  if [ -z "$email" ]; then
+    has_tty || die "a first install needs --domain and --email"
+    while [ -z "$email" ]; do
+      ask "Email for Let's Encrypt certificates: "
+      case "$reply" in
+        '') echo "Email is required." >/dev/tty ;;
+        *\"* | *\\* | *' '* | *'	'*) echo "Enter a valid email address." >/dev/tty ;;
+        ?*@?*.?*) email=$reply ;;
+        *) echo "Enter a valid email address, e.g. you@example.com." >/dev/tty ;;
+      esac
+    done
+  fi
+}
+
+prompt_agent_registration() {
+  has_tty || return 0
+  if [ -n "$token" ] && [ -z "$server" ]; then
+    while [ -z "$server" ]; do
+      ask "Server URL (e.g. https://warren.example.com): "
+      [ -n "$reply" ] && server=$reply || echo "Server URL is required." >/dev/tty
+    done
+    return 0
+  fi
+  if [ -z "$token" ]; then
+    if [ -z "$server" ]; then
+      printf '%s\n' "Register this device now? (Leave empty to skip and run 'warren up' later.)" >/dev/tty
+      ask "Server URL (e.g. https://warren.example.com): "
+      [ -n "$reply" ] || return 0
+      server=$reply
+    fi
+    ask "Registration token (wrt_…): "
+    if [ -z "$reply" ]; then
+      say "Skipping registration"
+      server=''
+      return 0
+    fi
+    token=$reply
+    if [ -z "$name" ]; then
+      ask "Device name (leave empty for hostname): "
+      name=$reply
+    fi
+  fi
+}
 
 rewrite_server_channel() { # <file> <channel|empty-to-remove>
   LC_ALL=C awk -v ch="$2" '
@@ -172,7 +343,7 @@ rewrite_server_channel() { # <file> <channel|empty-to-remove>
 }
 
 set_server_channel() { # <config> <channel>
-  cfg=$1 target=$2 tmp=$work/server.toml.new probe=$work/channel-probe.toml
+  cfg=$1 target=$2 orig=$work/server.toml.orig tmp=$work/server.toml.new probe=$work/channel-probe.toml
   printf 'domain = "example.com"\n[tls]\nmode = "self-signed"\n[update]\nchannel = "release"\n' > "$probe"
   if /usr/local/bin/warren-server --config "$probe" check-config >/dev/null 2>&1; then
     want=$target
@@ -183,7 +354,8 @@ set_server_channel() { # <config> <channel>
     echo "warning: this warren-server build does not support update channels; leaving $cfg unchanged" >&2
     return 0
   fi
-  rewrite_server_channel "$cfg" "$want" > "$tmp"
+  run_root cat "$cfg" > "$orig" || die "cannot read $cfg"
+  rewrite_server_channel "$orig" "$want" > "$tmp"
   if ! /usr/local/bin/warren-server --config "$tmp" check-config >/dev/null 2>&1; then
     if [ -n "$want" ]; then
       echo "warning: could not update $cfg; set [update] channel = \"$want\" manually" >&2
@@ -192,9 +364,11 @@ set_server_channel() { # <config> <channel>
     fi
     return 0
   fi
-  if [ "$(sha256 "$cfg")" != "$(sha256 "$tmp")" ]; then
-    cp -p "$cfg" "$cfg.new" && cat "$tmp" > "$cfg.new" && mv -f "$cfg.new" "$cfg" || {
-      rm -f "$cfg.new"
+  if [ "$(sha256 "$orig")" != "$(sha256 "$tmp")" ]; then
+    run_root cp -p "$cfg" "$cfg.new" &&
+      run_root sh -c 'cat "$1" > "$2"' _ "$tmp" "$cfg.new" &&
+      run_root mv -f "$cfg.new" "$cfg" || {
+      run_root rm -f "$cfg.new"
       die "cannot update $cfg"
     }
     say "Updated $cfg (update channel: $target)"
@@ -209,25 +383,24 @@ install_server() {
   esac
   has_systemd || die "the server installer needs systemd"
   upgrade=''
-  [ -f /etc/warren/server.toml ] && upgrade=1
-  if [ -z "$upgrade" ] && { [ -z "$domain" ] || [ -z "$email" ]; }; then
-    die "a first install needs --domain and --email"
-  fi
+  if file_exists /etc/warren/server.toml; then upgrade=1; fi
+  if [ -z "$upgrade" ]; then prompt_server_config; fi
 
+  ensure_root
   say "Downloading warren-server ($version, $arch)"
   download "warren-server-linux-$arch" warren-server.service
   put 0755 "$work/warren-server-linux-$arch" /usr/local/bin/warren-server
   put 0644 "$work/warren-server.service" /etc/systemd/system/warren-server.service
   if [ -z "$upgrade" ]; then
-    mkdir -p /etc/warren
-    printf 'domain = "%s"\nacme_email = "%s"\n' "$domain" "$email" > /etc/warren/server.toml
+    printf 'domain = "%s"\nacme_email = "%s"\n' "$domain" "$email" > "$work/server.toml"
     if [ "$channel" = main ]; then
-      printf '\n[update]\nchannel = "main"\n' >> /etc/warren/server.toml
+      printf '\n[update]\nchannel = "main"\n' >> "$work/server.toml"
     fi
+    put 0644 "$work/server.toml" /etc/warren/server.toml
     say "Wrote /etc/warren/server.toml; more options: https://github.com/$repo/blob/main/dist/server.toml"
     # Before the start, so that the server never logs a setup link; the
     # log can be unreadable (journald without storage, a changed machine-id).
-    if admin=$(/usr/local/bin/warren-server --config /etc/warren/server.toml create-admin admin 2>&1); then
+    if admin=$(run_root /usr/local/bin/warren-server --config /etc/warren/server.toml create-admin admin 2>&1); then
       created=1
     else
       created=''
@@ -236,9 +409,9 @@ install_server() {
   elif [ -n "$channel_set" ]; then
     set_server_channel /etc/warren/server.toml "$channel"
   fi
-  systemctl daemon-reload
-  systemctl enable warren-server >/dev/null 2>&1
-  systemctl restart warren-server
+  run_root systemctl daemon-reload
+  run_root systemctl enable warren-server >/dev/null 2>&1
+  run_root systemctl restart warren-server
   say "$(/usr/local/bin/warren-server --version) is running"
   if [ -z "$upgrade" ]; then
     if [ -n "$created" ]; then
@@ -271,11 +444,13 @@ install_agent() {
     # Homebrew refuses to run as root, so the installer cannot do this itself.
     has_wireguard_go || die "the agent needs wireguard-go; install it first: brew install wireguard-go"
     bin=/usr/local/bin/warren asset=warren-macos-$arch
+    ensure_root
     say "Downloading the agent ($version, macOS $arch)"
     download "$asset" org.slopworks.warren.plist
     put 0644 "$work/org.slopworks.warren.plist" "$plist"
   elif [ -f /etc/openwrt_release ]; then
     bin=/usr/bin/warren
+    ensure_root
     packages=kmod-wireguard
     if [ "$remote" = on ]; then
       packages="$packages curl ca-bundle"
@@ -283,67 +458,75 @@ install_agent() {
     missing=''
     if command -v apk >/dev/null 2>&1; then
       for package in $packages; do
-        apk info -e "$package" >/dev/null || missing="$missing $package"
+        run_root apk info -e "$package" >/dev/null || missing="$missing $package"
       done
       if [ -n "$missing" ]; then
         say "Installing$missing"
-        apk update >/dev/null && apk add $missing || die "cannot install$missing"
+        run_root apk update >/dev/null && run_root apk add $missing || die "cannot install$missing"
       fi
     else
-      installed=$(opkg list-installed)
+      installed=$(run_root opkg list-installed)
       for package in $packages; do
         echo "$installed" | grep -q "^$package " || missing="$missing $package"
       done
       if [ -n "$missing" ]; then
         say "Installing$missing"
-        opkg update >/dev/null && opkg install $missing || die "cannot install$missing"
+        run_root opkg update >/dev/null && run_root opkg install $missing || die "cannot install$missing"
       fi
     fi
     say "Downloading the agent ($version, $arch)"
     download "$asset" warren.init warren.uci-defaults
     put 0755 "$work/warren.init" /etc/init.d/warren
     # The firewall zone for the tunnel; the script does nothing if it exists.
-    sh "$work/warren.uci-defaults"
+    run_root sh "$work/warren.uci-defaults"
   else
     bin=/usr/local/bin/warren
-    modprobe wireguard 2>/dev/null ||
+    ensure_root
+    run_root modprobe wireguard 2>/dev/null ||
       echo "warning: cannot load the wireguard kernel module; the agent needs it" >&2
     say "Downloading the agent ($version, $arch)"
     download "$asset" warren.service
     if has_systemd; then
       put 0644 "$work/warren.service" /etc/systemd/system/warren.service
-      systemctl daemon-reload
+      run_root systemctl daemon-reload
     fi
   fi
   put 0755 "$work/$asset" "$bin"
   say "Installed $("$bin" version) to $bin"
 
+  if ! run_root test -f /etc/warren/agent.conf; then
+    prompt_agent_registration
+  fi
   if [ -n "$token" ]; then
     [ -n "$server" ] || die "--token needs --server"
     set -- up --server "$server" --token "$token"
     [ -n "$name" ] && set -- "$@" --name "$name"
-    "$bin" "$@"
+    run_root "$bin" "$@"
   fi
-  [ -z "$channel_set" ] || "$bin" update --channel "$channel"
-  [ -z "$remote" ] || "$bin" update --remote "$remote"
-  if [ ! -f /etc/warren/agent.conf ]; then
-    echo "Not registered yet. Create a token in the admin (Devices → Add device), then:"
+  [ -z "$channel_set" ] || run_root "$bin" update --channel "$channel"
+  [ -z "$remote" ] || run_root "$bin" update --remote "$remote"
+  if ! run_root test -f /etc/warren/agent.conf; then
+    echo "Not registered yet. Create a token in the admin (Devices → Add device), then run:"
     echo "  $bin up --server https://warren.example.com --token wrt_…"
-    echo "and run this installer again, or start the service yourself."
+    if "$bin" service --help >/dev/null 2>&1; then
+      echo "  $bin service install"
+    else
+      echo "and run this installer again, or start the service yourself."
+    fi
     return
   fi
   if { [ "$os" = Darwin ] || [ -f /etc/openwrt_release ] || has_systemd; } && "$bin" service --help >/dev/null 2>&1; then
-    "$bin" service install
+    run_root "$bin" service install
   # Older pinned releases only support external service setup.
   elif [ "$os" = Darwin ]; then
-    launchctl bootout system/org.slopworks.warren 2>/dev/null || true
-    launchctl bootstrap system "$plist"
+    run_root launchctl bootout system/org.slopworks.warren 2>/dev/null || true
+    run_root launchctl bootstrap system "$plist"
   elif [ -f /etc/openwrt_release ]; then
-    /etc/init.d/warren enable
-    /etc/init.d/warren restart
+    run_root /etc/init.d/warren enable
+    run_root /etc/init.d/warren restart
   elif has_systemd; then
-    systemctl enable warren >/dev/null 2>&1
-    systemctl restart warren
+    run_root systemctl enable warren >/dev/null 2>&1
+    run_root systemctl restart warren
   else
     echo "No systemd: run '$bin run' under your init system."
     return
@@ -352,4 +535,4 @@ install_agent() {
   echo "Use 'warren update' to install official releases. Update checks require curl and system CA certificates."
 }
 
-"install_$mode"
+main "$@"

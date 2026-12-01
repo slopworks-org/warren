@@ -20,21 +20,19 @@ Requires a Linux VPS with a domain pointed at it and ports `80/tcp`, `443/tcp`, 
 
 1. Install the server on the VPS:
    ```sh
-   curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh \
-     | sudo sh -s -- server --domain warren.example.com --email you@example.com
+   curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh
    ```
-   This installs `warren-server`, writes `/etc/warren/server.toml` (see [`dist/server.toml`](dist/server.toml) for all options), creates the `admin` account, and prints its password.
+   Choose **Server** and enter your domain and email when prompted. The script uses `sudo` if needed, installs `warren-server`, writes `/etc/warren/server.toml` (see [`dist/server.toml`](dist/server.toml) for all options), creates the `admin` account, and prints its password. Run the same command again to upgrade.
 
 2. Sign in at `https://warren.example.com`, open **Devices → Add device**, and enroll a device:
-   - **Linux and macOS**: create an agent token and run:
+   - **Linux, macOS, and OpenWrt**: create an agent token and run:
      ```sh
-     curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh \
-       | sudo sh -s -- agent --server https://warren.example.com --token wrt_…
+     curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh
      ```
-     On OpenWrt, pipe with `wget -qO-` into `sh -s --` as root. On macOS, install `wireguard-go` first (`brew install wireguard-go`).
+     On OpenWrt, use `wget -qO- https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh`. On macOS, install `wireguard-go` first (`brew install wireguard-go`). Enter the server URL and token when prompted, or skip and run `warren up` later.
    - **Android or WireGuard app**: scan the QR code in the Warren Android app or any WireGuard client.
 
-Prebuilt binaries, the OpenWrt `.ipk`, and the Android APK are on [GitHub Releases](https://github.com/slopworks-org/warren/releases). Run `warren --help` and `warren-server --help` for CLI commands, service controls, and updates.
+For non-interactive installs, pass options after `sh -s --` (run `install.sh --help` for flags). Prebuilt binaries, the OpenWrt `.ipk`, and the Android APK are on [GitHub Releases](https://github.com/slopworks-org/warren/releases). Run `warren --help` and `warren-server --help` for CLI commands, service controls, and updates.
 
 ## Build
 
