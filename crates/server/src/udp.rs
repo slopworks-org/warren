@@ -43,6 +43,19 @@ const fn socklen<T>() -> libc::socklen_t {
     }
 }
 
+// Ancillary buffers are small fixed arrays; u16 widens losslessly to both
+// glibc's usize and musl's socklen_t (u32) msg_controllen field.
+#[cfg(target_os = "linux")]
+const fn controllen<T>(_: &T) -> u16 {
+    const {
+        assert!(size_of::<T>() <= u16::MAX as usize);
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "the const assertion bounds each instantiation")]
+    {
+        size_of::<T>() as u16
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn option(s: &impl AsRawFd, level: i32, name: i32, value: libc::c_int) -> io::Result<()> {
     // SAFETY: all options used below take one int and s owns a live socket.
@@ -102,7 +115,7 @@ async fn receive(s: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, DatagramPa
         msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ancillary.as_mut_ptr().cast();
-        msg.msg_controllen = size_of_val(&ancillary);
+        msg.msg_controllen = controllen(&ancillary).into();
         // SAFETY: all the above buffers remain live and writable for recvmsg.
         let n = unsafe { libc::recvmsg(s.as_raw_fd(), &raw mut msg, 0) };
         let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
@@ -161,7 +174,7 @@ pub(crate) fn send(s: &UdpSocket, p: DatagramPath, bytes: &[u8]) {
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = size_of_val(&control);
+    msg.msg_controllen = controllen(&control).into();
     // SAFETY: sockaddr_storage fits either address, control is cmsghdr-aligned
     // and fits one in6_pktinfo or in_pktinfo. sendmsg only reads these buffers.
     unsafe {
