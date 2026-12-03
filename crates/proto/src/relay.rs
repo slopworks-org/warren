@@ -53,7 +53,7 @@ fn tag(key: &[u8; 32], label: &[u8], head: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// Validate the entire routing policy before the agent changes either device.
 pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayConfig>, Error> {
-    if !["relay_port", "relay_secret", "hub_ip", "e2ee_peer"].iter().any(|key| kv.get(key).is_some()) {
+    if !["relay_port", "relay_secret", "e2ee_peer"].iter().any(|key| kv.get(key).is_some()) {
         return Ok(None);
     }
     for key in ["relay_port", "relay_secret"] {
@@ -72,15 +72,7 @@ pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayCon
     let control = cfg.control.parse::<SocketAddrV4>().map_err(|_| Error::BadField("control"))?;
     let valid_ip = |ip: Ipv4Addr| ip != own && ip != *control.ip() && (ip.to_bits() ^ own.to_bits()) & mask == 0;
     let mut routes = BTreeSet::new();
-    let mut keys: BTreeSet<_> = cfg.peers.iter().chain(&cfg.lan_peers).map(|p| p.public_key.clone()).collect();
-    let mut hub_ips = Vec::new();
-    for row in kv.get_all("hub_ip") {
-        let ip = row.parse().ok().filter(|ip| valid_ip(*ip) && routes.insert(*ip)).ok_or(Error::BadField("hub_ip"))?;
-        hub_ips.push(ip);
-    }
-    for p in &cfg.lan_peers {
-        routes.insert(p.host_ip().ok_or(Error::BadField("lan_peer_v2"))?);
-    }
+    let mut keys: BTreeSet<_> = cfg.peers.iter().map(|p| p.public_key.clone()).collect();
     let mut peers = Vec::new();
     for row in kv.get_all("e2ee_peer") {
         let p = PeerConfig::parse(row, "e2ee_peer")?;
@@ -94,7 +86,7 @@ pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayCon
         }
         peers.push(p);
     }
-    Ok(Some(RelayConfig { port, secret, hub_ips, peers }))
+    Ok(Some(RelayConfig { port, secret, peers }))
 }
 
 /// Authenticates a fresh LAN challenge with the devices' static X25519

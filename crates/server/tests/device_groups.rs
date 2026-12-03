@@ -159,7 +159,6 @@ async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
     for (source, peer, key) in [(2, 3, &valid[1]), (3, 2, &valid[0])] {
         let kv = control_config(&control, address(source), "e2ee=1&session=0123456789abcdef0123456789abcdef").await;
         let relay = AgentConfig::from_kv(&kv).unwrap().relay.unwrap();
-        assert_eq!(relay.hub_ips, Vec::<Ipv4Addr>::new());
         assert_eq!(relay.peers.len(), 1);
         assert_eq!(&relay.peers[0].public_key, key);
         assert_eq!(relay.peers[0].host_ip(), Some(address(peer)));

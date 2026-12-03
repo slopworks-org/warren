@@ -77,7 +77,6 @@ impl Fixture {
             relay: Some(RelayConfig {
                 secret: [9; 32],
                 port: relay.local_addr().unwrap().port(),
-                hub_ips: vec![],
                 peers: vec![peer(3, "", &format!("{REMOTE}/32"))],
             }),
             ..Default::default()
@@ -155,17 +154,16 @@ fn watchdog_withdraws_keys_and_keeps_routes_until_the_returning_poll_commits() {
 
     f.accept(None, short());
     f.live.version += 1;
-    let changed = f.live.relay.as_mut().unwrap();
-    changed.peers = vec![peer(4, "", "192.0.2.4/32")];
-    changed.hub_ips.push(Ipv4Addr::new(192, 0, 2, 5));
+    f.live.peers[0].endpoint = "127.0.0.1:51821".into();
+    f.live.relay.as_mut().unwrap().peers = vec![peer(4, "", "192.0.2.4/32")];
     let body = f.live.to_kv().encode();
     thread::scope(|scope| {
         // Stall mesh configuration after the changed hub policy is visible.
         let hold = lan::lock();
         scope.spawn(|| f.poll_after("200 OK", &body, || wait_until_withdrawn(&mesh)));
-        let marker = "192.0.2.5/32".parse().unwrap();
+        let marker: SocketAddr = "127.0.0.1:51821".parse().unwrap();
         let end = Instant::now() + Duration::from_secs(3);
-        while !wg::get_device(&hub).unwrap().peers[0].allowed_ips.contains(&marker) {
+        while wg::get_device(&hub).unwrap().peers[0].endpoint != Some(marker) {
             assert!(Instant::now() < end, "changed policy must reach the hub");
             thread::sleep(Duration::from_millis(5));
         }
@@ -337,10 +335,10 @@ fn mesh_recreation_and_restriction_recover_without_restoring_stale_peers() {
     assert_eq!(wg::get_device(&f.mesh).unwrap().peers.len(), 1);
 
     wg::delete_link(&f.mesh).unwrap();
-    f.policy.desired.tunnel.lan_peers.push(peer(4, "", "192.0.2.0/24"));
+    f.policy.desired.tunnel.relay.as_mut().unwrap().peers.push(peer(4, "", "192.0.2.0/24"));
     assert!(f.policy.apply(&[7; 32], &f.proxy).is_err());
     assert!(!f.policy.applied && wg::link_index(&f.mesh).is_none());
-    f.policy.desired.tunnel.lan_peers.clear();
+    f.policy.desired.tunnel.relay.as_mut().unwrap().peers.pop();
     f.policy.apply(&[7; 32], &f.proxy).unwrap();
 
     let renamed = format!("old{}", &f.hub[5..]);
@@ -470,7 +468,6 @@ fn ipv4_only_mesh_renews_its_peer_routes_without_the_legacy_probe_address() {
     let mesh = wg::Interface::lookup(&f.mesh).unwrap();
     let setting = format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", f.mesh);
     fs::write(&setting, "1").unwrap();
-    f.live.lan_peers.push(peer(4, "127.0.0.1:51822", "192.0.2.4/32"));
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
     f.poll_after("304 Not Modified", "", || {});
     let state = mesh.network_state().unwrap();
