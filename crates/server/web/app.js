@@ -468,14 +468,22 @@ async function devicesPage(el) {
           showOwner ? h('th', { class: 'hide-sm', text: 'Owner' }) : null, h('th'))),
         h('tbody', {}, devices.map((d) => {
           const names = (d.group_ids || []).map((id) => groupById.get(id)).filter(Boolean);
+          const isAgent = d.kind === 'agent';
           const encryption = d.e2ee_peer_count
             ? `E2EE required · ${d.e2ee_peer_count} ${d.e2ee_peer_count === 1 ? 'peer' : 'peers'}`
             : d.e2ee ? 'E2EE capable' : 'Hub terminated';
+          const badge = isAgent
+            ? h('span', { class: d.e2ee_peer_count ? 'badge ok' : 'badge plain', text: encryption,
+                title: d.e2ee ? 'Policy requires end-to-end encryption between mutually allowed, capable peers.' : 'The hub terminates WireGuard for this device.' })
+            : h('span', { class: 'badge warn', text: 'Legacy · Unsupported',
+                title: 'Manual WireGuard configs are no longer supported. Re-enroll this device with an agent or the Warren Android app.' });
+          const subtitle = isAgent
+            ? ['agent', d.os].filter(Boolean).join(' · ')
+            : 'Manual WireGuard configs are no longer supported; re-enroll with an agent or the Warren Android app.';
           return h('tr', {},
             h('td', {}, h('div', { text: d.name }),
-              h('span', { class: d.e2ee_peer_count ? 'badge ok' : 'badge plain', text: encryption,
-                title: d.e2ee ? 'Policy requires end-to-end encryption between mutually allowed, capable peers.' : 'The hub terminates WireGuard for this device.' }),
-              h('div', { class: 'sub', text: [d.kind === 'agent' ? 'agent' : 'WireGuard config', d.os].filter(Boolean).join(' · ') })),
+              badge,
+              h('div', { class: 'sub', text: subtitle })),
             h('td', {}, names.length
               ? h('div', { class: 'chips' }, names.map((g) => h('span', { class: 'badge plain', text: g.name })))
               : h('span', { class: 'sub', text: 'None (isolated)' })),
@@ -489,11 +497,10 @@ async function devicesPage(el) {
             h('td', {}, h('div', { class: 'actions' },
               h('button', { class: 'small', text: 'Groups', onclick: () => editDeviceGroups(d, groups, load) }),
               h('button', { class: 'small', text: 'Rename', onclick: () => renameDevice(d, load) }),
-              h('button', { class: 'small', text: d.enabled ? 'Disable' : 'Enable', onclick: async () => {
+              isAgent ? h('button', { class: 'small', text: d.enabled ? 'Disable' : 'Enable', onclick: async () => {
                 await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: !d.enabled }));
                 load();
-              } }),
-              d.kind === 'manual' ? h('button', { class: 'small', text: 'Config', onclick: () => showConfig(d) }) : null,
+              } }) : null,
               h('button', { class: 'small danger', text: 'Revoke', onclick: () => confirmDialog('Revoke ' + d.name + '?',
                 'The device is disconnected at once. This cannot be undone.', async () => {
                   await api('DELETE', '/devices/' + d.id);
@@ -603,21 +610,6 @@ function renameDevice(d, reload) {
   });
 }
 
-async function showConfig(d) {
-  const r = await attempt(() => api('GET', '/devices/' + d.id + '/config'));
-  if (!r) return;
-  modal('WireGuard config for ' + d.name, (body) => {
-    body.append(h('p', { class: 'hint', text: 'The private key is only shown when the device is created. Put the device’s own key in its place.' }), codeBlock(r.config));
-    return null;
-  }, null);
-}
-
-function download(name, text) {
-  const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: name });
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-}
-
 async function addDeviceDialog(reload) {
   const [users, allGroups] = await Promise.all([
     attempt(usersForPicker).then((u) => u || []),
@@ -644,9 +636,8 @@ async function addDeviceDialog(reload) {
     if (owner) owner.addEventListener('change', renderGroups);
     renderGroups();
     const ttl = select([[15, '15 minutes'], [60, '1 hour'], [1440, '24 hours']], 60);
-    const pub = h('input', { class: 'mono', placeholder: 'optional: the device’s public key' });
     const result = h('div');
-    const modes = [['agent', 'With the agent'], ['android', 'Warren Android app'], ['config', 'WireGuard config']];
+    const modes = [['agent', 'With the agent'], ['android', 'Warren Android app']];
     function render() {
       tabs.replaceChildren(...modes.map(([value, text]) => h('button', {
         type: 'button', class: mode === value ? 'on' : null, text, onclick: () => {
@@ -659,21 +650,13 @@ async function addDeviceDialog(reload) {
       result.replaceChildren();
       ctl.submit.hidden = false;
       const ownerField = owner ? [field('Owner', owner)] : [];
-      if (mode !== 'config') {
-        const android = mode === 'android';
-        ctl.submit.textContent = android ? 'Create QR code' : 'Create token';
-        pane.replaceChildren(
-          h('p', { class: 'hint', text: android ? 'Create a one-time enrollment code to scan in the Warren Android app.'
-            : 'Creates a one-time token. Run the shown command on the device; it keeps its private key to itself.' }),
-          field('Name (optional)', name, 'Defaults to the device’s host name.'),
-          ...ownerField, groupsHost, field('Token valid for', ttl), result);
-      } else {
-        ctl.submit.textContent = 'Create config';
-        pane.replaceChildren(
-          h('p', { class: 'hint', text: 'For devices without the agent (phones, laptops with a WireGuard app). The configuration is static.' }),
-          field('Name', name), ...ownerField, groupsHost,
-          field('Public key', pub, 'Leave empty to generate a key pair; the private key is shown once and never stored.'), result);
-      }
+      const android = mode === 'android';
+      ctl.submit.textContent = android ? 'Create QR code' : 'Create token';
+      pane.replaceChildren(
+        h('p', { class: 'hint', text: android ? 'Create a one-time enrollment code to scan in the Warren Android app.'
+          : 'Creates a one-time token. Run the shown command on the device; it keeps its private key to itself.' }),
+        field('Name (optional)', name, 'Defaults to the device’s host name.'),
+        ...ownerField, groupsHost, field('Token valid for', ttl), result);
     }
     body.append(tabs, pane);
     render();
@@ -681,25 +664,16 @@ async function addDeviceDialog(reload) {
       if (ctl.submit.hidden) return false;
       const user_id = owner ? Number(owner.value) : undefined;
       const group_ids = groupPicker ? groupPicker.values() : undefined;
-      if (mode !== 'config') {
-        const android = mode === 'android';
-        const r = await api('POST', '/devices/tokens', {
-          name: name.value || null, user_id, group_ids, ttl_minutes: Number(ttl.value), android_qr: android || undefined,
-        });
-        if (android) result.replaceChildren(
-          qrImage(r.qr_svg, 'Warren Android enrollment QR code'),
-          h('div', { class: 'hint', text: 'Scan in the Warren Android app. This code works once and expires ' + fmtTime(r.expires_at) + '. To replace a used or expired code, open Add device again.' }));
-        else result.replaceChildren(
-          h('label', { text: 'On the device, run' }), codeBlock(r.command),
-          h('div', { class: 'hint', text: 'The token works once and expires ' + fmtTime(r.expires_at) + '. Then start the service: on OpenWrt /etc/init.d/warren enable && /etc/init.d/warren start, with systemd systemctl enable --now warren.' }));
-      } else {
-        if (!name.value.trim()) throw new Error('Give the device a name.');
-        const r = await api('POST', '/devices', { name: name.value, public_key: pub.value || null, user_id, group_ids });
-        result.replaceChildren(
-          r.private_key_included ? h('div', { class: 'notice warn', text: 'This is the only time the private key is shown. Save the config now.' }) : null,
-          r.qr_svg ? qrImage(r.qr_svg) : null, codeBlock(r.config),
-          h('button', { type: 'button', text: 'Download .conf', onclick: () => download(r.device.name.replace(/[^\w.-]+/g, '_') + '.conf', r.config) }));
-      }
+      const android = mode === 'android';
+      const r = await api('POST', '/devices/tokens', {
+        name: name.value || null, user_id, group_ids, ttl_minutes: Number(ttl.value), android_qr: android || undefined,
+      });
+      if (android) result.replaceChildren(
+        qrImage(r.qr_svg, 'Warren Android enrollment QR code'),
+        h('div', { class: 'hint', text: 'Scan in the Warren Android app. This code works once and expires ' + fmtTime(r.expires_at) + '. To replace a used or expired code, open Add device again.' }));
+      else result.replaceChildren(
+        h('label', { text: 'On the device, run' }), codeBlock(r.command),
+        h('div', { class: 'hint', text: 'The token works once and expires ' + fmtTime(r.expires_at) + '. Then start the service: on OpenWrt /etc/init.d/warren enable && /etc/init.d/warren start, with systemd systemctl enable --now warren.' }));
       ctl.submit.hidden = true;
       reload();
       return false;

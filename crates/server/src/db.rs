@@ -268,17 +268,8 @@ pub struct ApiToken {
 pub enum DeviceKind {
     /// Runs the Warren agent.
     Agent,
-    /// Uses a plain WireGuard config.
+    /// Legacy plain WireGuard config device (disabled at startup).
     Manual,
-}
-
-impl DeviceKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            DeviceKind::Agent => "agent",
-            DeviceKind::Manual => "manual",
-        }
-    }
 }
 
 /// A device (node) of the network.
@@ -294,7 +285,7 @@ pub struct Device {
     pub public_key: String,
     /// Tunnel address.
     pub address: Ipv4Addr,
-    /// Agent or manual config.
+    /// Agent or legacy manual config.
     pub kind: DeviceKind,
     /// This agent has negotiated peer-to-peer encryption over its control tunnel.
     pub e2ee: bool,
@@ -606,12 +597,11 @@ fn insert_device(
     name: &str,
     public_key: &str,
     address: Ipv4Addr,
-    kind: DeviceKind,
     at: i64,
 ) -> DbResult<i64> {
     tx.execute(
-        "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![user, name, public_key, address.to_string(), kind.as_str(), at, next_identity(tx, "device")?],
+        "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6)",
+        params![user, name, public_key, address.to_string(), at, next_identity(tx, "device")?],
     )
     .map_err(conflict)?;
     Ok(tx.last_insert_rowid())
@@ -779,7 +769,11 @@ impl Db {
                 [],
             )?;
         }
-        tx.execute_batch("DROP TABLE IF EXISTS resource_grants; DROP TABLE IF EXISTS resources;")?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS resource_grants;
+             DROP TABLE IF EXISTS resources;
+             UPDATE devices SET enabled = 0 WHERE kind = 'manual';",
+        )?;
         migrate_legacy_acl_rules(&tx)?;
         let roles = collect(&tx, "SELECT id, permissions FROM roles", [], |r| {
             Ok((r.get::<_, String>(0)?, role_permissions(&r.get::<_, String>(1)?)?))
@@ -1079,22 +1073,15 @@ impl Db {
         read_device(&self.c(), id)
     }
 
-    /// Creates a device and adds it to the owner's default group if one exists.
+    /// Creates an agent device and adds it to the owner's default group if one exists.
     ///
     /// # Errors
     /// [`DbError::Conflict`] if the key or address is taken.
-    pub fn create_device(
-        &self,
-        user: i64,
-        name: &str,
-        public_key: &str,
-        address: Ipv4Addr,
-        kind: DeviceKind,
-    ) -> DbResult<i64> {
-        self.create_device_in_groups(user, name, public_key, address, kind, None)
+    pub fn create_device(&self, user: i64, name: &str, public_key: &str, address: Ipv4Addr) -> DbResult<i64> {
+        self.create_device_in_groups(user, name, public_key, address, None)
     }
 
-    /// Creates a device in `group_ids` (or the owner's default group when `None`).
+    /// Creates an agent device in `group_ids` (or the owner's default group when `None`).
     ///
     /// # Errors
     /// [`DbError::Conflict`] if the key or address is taken, or [`DbError::Invalid`]
@@ -1105,14 +1092,13 @@ impl Db {
         name: &str,
         public_key: &str,
         address: Ipv4Addr,
-        kind: DeviceKind,
         group_ids: Option<&[i64]>,
     ) -> DbResult<i64> {
         self.transaction(|tx| {
             if let Some(ids) = group_ids {
                 check_user_groups(tx, user, ids)?;
             }
-            let id = insert_device(tx, user, name, public_key, address, kind, now())?;
+            let id = insert_device(tx, user, name, public_key, address, now())?;
             attach_device_groups(tx, user, id, group_ids)?;
             Ok(id)
         })
@@ -1144,6 +1130,13 @@ impl Db {
                 tx.execute("UPDATE devices SET name = ?1 WHERE id = ?2", params![n, id])?;
             }
             if let Some(e) = enabled {
+                if e {
+                    let kind: Option<String> =
+                        tx.query_row("SELECT kind FROM devices WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+                    if kind.as_deref() == Some("manual") {
+                        return Err(DbError::Invalid("legacy manual devices cannot be enabled"));
+                    }
+                }
                 tx.execute("UPDATE devices SET enabled = ?1 WHERE id = ?2", params![e, id])?;
             }
             Ok(())
@@ -1459,7 +1452,7 @@ impl Db {
             .optional()?;
         let Some((user, group_ids)) = token else { return Ok(None) };
         let group_ids = parse_group_ids(group_ids)?;
-        let id = insert_device(&tx, user, name, public_key, address, DeviceKind::Agent, time)?;
+        let id = insert_device(&tx, user, name, public_key, address, time)?;
         if e2ee {
             tx.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [id])?;
         }
@@ -1725,11 +1718,11 @@ mod tests {
         let (db, user) = db_with_user();
         let group = db.device_groups().unwrap()[0].id;
         let ip = Ipv4Addr::LOCALHOST;
-        let device = db.create_device(user.id, "old", "old-key", ip, DeviceKind::Manual).unwrap();
+        let device = db.create_device(user.id, "old", "old-key", ip).unwrap();
         db.delete_user(user.id).unwrap();
         let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
         let replacement = db.create_user("new", "h", "user").unwrap();
-        let new_device = db.create_device(replacement.id, "new", "new-key", ip, DeviceKind::Manual).unwrap();
+        let new_device = db.create_device(replacement.id, "new", "new-key", ip).unwrap();
         assert_ne!(replacement.id, user.id);
         assert_ne!(db.device_groups().unwrap()[0].id, group);
         assert_ne!(new_device, device);
@@ -1738,7 +1731,7 @@ mod tests {
     #[test]
     fn migrating_existing_update_requests_preserves_release_consent() {
         let (db, user) = db_with_user();
-        let id = db.create_device(user.id, "router", "key", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Agent).unwrap();
+        let id = db.create_device(user.id, "router", "key", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         db.device_report(id, "router", "linux", "0.3.0", Some((true, Some("epoch:1"))), None).unwrap();
         db.request_agent_update(&db.device(id).unwrap().unwrap(), "0.4.0").unwrap();
         let conn = db.conn.into_inner().unwrap();
@@ -1831,7 +1824,7 @@ mod tests {
     #[test]
     fn deleting_a_user_cascades() {
         let (db, u) = db_with_user();
-        db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Manual).unwrap();
+        db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         assert_eq!(db.devices().unwrap().len(), 1);
         assert!(db.delete_user(u.id).unwrap());
         assert!(db.devices().unwrap().is_empty());
@@ -1840,7 +1833,7 @@ mod tests {
     #[test]
     fn migrating_legacy_db_drops_resources_and_stale_role_perms() {
         let (db, u) = db_with_user();
-        let device_id = db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Manual).unwrap();
+        let device_id = db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         let acl_id = db.create_acl_rule(Subject::Any, Subject::User(u.id), "allow http").unwrap();
         let conn = db.conn.into_inner().unwrap();
         conn.execute_batch(
@@ -1937,6 +1930,32 @@ mod tests {
     }
 
     #[test]
+    fn migrating_legacy_manual_devices() {
+        let (db, u) = db_with_user();
+        let agent_id = db.create_device(u.id, "agent", "k-agent", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let conn = db.conn.into_inner().unwrap();
+        conn.execute(
+            "INSERT INTO devices (user_id, name, public_key, address, kind, enabled, created_at)
+             VALUES (?1, 'legacy-manual', 'k-manual', '10.77.0.3', 'manual', 1, 1)",
+            [u.id],
+        )
+        .unwrap();
+        let manual_id = conn.last_insert_rowid();
+
+        let db = Db::init(conn).unwrap();
+        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+
+        let agent = db.device(agent_id).unwrap().unwrap();
+        assert!(agent.enabled);
+        assert_eq!(agent.kind, DeviceKind::Agent);
+
+        let manual = db.device(manual_id).unwrap().unwrap();
+        assert!(!manual.enabled);
+        assert_eq!(manual.kind, DeviceKind::Manual);
+        assert!(matches!(db.update_device(manual_id, None, Some(true)), Err(DbError::Invalid(_))));
+    }
+
+    #[test]
     fn settings_roundtrip() {
         let db = Db::memory().unwrap();
         assert_eq!(db.settings().unwrap(), Settings::default());
@@ -1974,14 +1993,12 @@ mod tests {
         let def = db.device_groups().unwrap().into_iter().find(|g| g.user_id == u.id).unwrap();
         assert!(def.is_default && def.name == DEFAULT_GROUP_NAME);
 
-        let a = db.create_device(u.id, "A", "k1", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Manual).unwrap();
-        let b = db
-            .create_device_in_groups(u.id, "B", "k2", Ipv4Addr::new(10, 77, 0, 3), DeviceKind::Manual, Some(&[]))
-            .unwrap();
+        let a = db.create_device(u.id, "A", "k1", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let b = db.create_device_in_groups(u.id, "B", "k2", Ipv4Addr::new(10, 77, 0, 3), Some(&[])).unwrap();
         assert!(db.device_group_members().unwrap().contains(&(def.id, a)));
         assert!(!db.device_group_members().unwrap().contains(&(def.id, b)));
         assert!(matches!(
-            db.create_device_in_groups(u.id, "C", "k3", Ipv4Addr::new(10, 77, 0, 4), DeviceKind::Manual, Some(&[999])),
+            db.create_device_in_groups(u.id, "C", "k3", Ipv4Addr::new(10, 77, 0, 4), Some(&[999])),
             Err(DbError::Invalid(_))
         ));
 

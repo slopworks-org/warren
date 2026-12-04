@@ -10,8 +10,8 @@
 Connect routers, home servers, laptops, and phones into a private WireGuard overlay network through one small VPS. Devices dial out to the hub, so Warren works behind NAT and CGNAT with no open ports at home.
 
 - **Single-binary hub server** — One Rust binary bundles the WireGuard hub, automatic Let's Encrypt HTTPS, web admin UI, HTTP API, and SQLite.
-- **Tiny router and host agent.** The sub-megabyte static agent runs on OpenWrt and Linux. On macOS it uses `wireguard-go`. Current agents and the Android app encrypt mutually authorized traffic to each other's WireGuard keys. They use a shared LAN when available and a blind UDP relay otherwise. Manual clients and legacy agents retain hub forwarding.
-- **Mobile and WireGuard clients** — Enroll phones with the native Android app or scan a QR code in the standard WireGuard app.
+- **Tiny router and host agent.** The sub-megabyte static agent runs on OpenWrt and Linux. On macOS it uses `wireguard-go`. Current agents and the Android app encrypt mutually authorized traffic to each other's WireGuard keys. They use a shared LAN when available and a blind UDP relay otherwise. Legacy agents retain hub forwarding.
+- **Mobile client** — Enroll phones with the native Warren Android app using a one-time QR code.
 - **Access control built in** — Users and roles, TOTP two-factor login, device groups, ACL rules, and an audit log.
 
 The authenticated hub supplies peer public keys and access policy. For E2EE pairs the relay learns device addresses, packet sizes, and timing. Only the two endpoints hold the WireGuard session keys. The admin device list shows the number of E2EE peers, and `warren status` shows which transport each peer uses.
@@ -32,7 +32,7 @@ Requires a Linux VPS with a domain pointed at it and ports `80/tcp`, `443/tcp`, 
      curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh
      ```
      On OpenWrt, use `wget -qO- https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh`. On macOS, install `wireguard-go` first (`brew install wireguard-go`). Enter the server URL and token when prompted, or skip and run `warren up` later.
-   - **Android or WireGuard app**: scan the QR code in the Warren Android app or any WireGuard client.
+   - **Android**: select **Warren Android app**, create a one-time enrollment QR code, and scan it in the Warren Android app.
 
 For non-interactive installs, pass options after `sh -s --` (run `install.sh --help` for flags). Prebuilt binaries, the OpenWrt `.ipk`, and the Android APK are on [GitHub Releases](https://github.com/slopworks-org/warren/releases). Run `warren --help` and `warren-server --help` for CLI commands, service controls, and updates.
 
