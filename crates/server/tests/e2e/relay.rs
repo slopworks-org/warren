@@ -160,7 +160,6 @@ pub(super) fn enroll(s: &Scenario, dir: &Path, ns: &Netns, admin: &Client, bin: 
     let d = device();
     assert_eq!(d["kind"], "agent");
     let saved = fs::read_to_string(etc.join("agent.conf")).unwrap();
-    assert!(saved.lines().any(|line| line == "e2ee_required=1"));
     assert!(!saved.contains("relay_secret"));
     let mut args = vec![bin, "run"];
     args.extend(common);

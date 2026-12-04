@@ -491,7 +491,7 @@ fn check_trial_and_non_e2ee_rejection(
     let url = format!("http://{}{CONFIG_PATH}?agent=old", legacy.control);
     let poll = dev.exec(&["curl", "-sS", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", &url]);
     assert_eq!(poll.stdout, b"426", "non-E2EE poll must return 426: {}", String::from_utf8_lossy(&poll.stderr));
-    assert_eq!(rollback, format!("e2ee_required=1\n{}", config.encode()));
+    assert_eq!(rollback, config.encode());
     let device = format!("/devices/{}", legacy.device_id);
     admin.ok("DELETE", &device, None);
 }

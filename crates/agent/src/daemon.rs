@@ -88,17 +88,13 @@ fn fetch_config(saved: &Saved, path: &str, wait: u64) -> Result<(Lease, Option<A
         200 => {
             let kv = Kv::parse(&resp.body).map_err(|source| Error::Format { what: "config", source })?;
             let cfg = AgentConfig::from_kv(&kv).map_err(|source| Error::Format { what: "config", source })?;
-            if saved.e2ee_required && cfg.relay.is_none() {
+            if cfg.relay.is_none() {
                 return Err(Error::BadReply("server omitted negotiated peer encryption"));
             }
             Ok((lease, Some(cfg)))
         }
-        204 | 304 if saved.e2ee_required && saved.tunnel.relay.is_none() => {
-            Err(Error::BadReply("no live peer encryption policy to renew"))
-        }
+        204 | 304 if saved.tunnel.relay.is_none() => Err(Error::BadReply("no live peer encryption policy to renew")),
         304 => Ok((lease, None)),
-        // Legacy hubs may signal an idle poll with 204. It carries no lease.
-        204 if !saved.e2ee_required => Ok((Lease::default(), None)),
         status => Err(Error::Server { status, message: resp.body.trim().chars().take(200).collect() }),
     }
 }
@@ -133,7 +129,6 @@ struct TunnelPolicy {
     lease: Lease,
     applied: bool,
     pending_store: bool,
-    durable_required: bool,
 }
 
 impl TunnelPolicy {
@@ -142,7 +137,6 @@ impl TunnelPolicy {
         Ok(Self {
             desired: bootstrap.clone(),
             pending_store: *previous != bootstrap,
-            durable_required: previous.e2ee_required || previous.tunnel.relay.is_some(),
             bootstrap,
             interfaces: tunnel::Interfaces::default(),
             lease: Lease::default(),
@@ -171,38 +165,12 @@ impl TunnelPolicy {
 
     fn verify_trial(&mut self, paths: &Paths, key: &[u8; 32], proxy: &Proxy, generation: Option<&str>) -> Result<()> {
         self.apply(key, proxy)?;
-        if !self.desired.e2ee_required {
-            // Advertising E2EE would permanently exclude the rollback binary, even if the reply is lost.
-            let path = format!("{CONFIG_PATH}?v={}", self.desired.tunnel.version);
-            match fetch_config(&self.desired, &path, 0) {
-                // A previous worker may have lost its encrypted reply after the hub recorded the requirement.
-                Err(Error::Server { status: 426, .. }) => self.desired.e2ee_required = true,
-                result => {
-                    let (lease, config) = result?;
-                    let config = config
-                        .filter(|c| c.relay.is_none())
-                        .ok_or(Error::BadReply("trial did not receive a live legacy policy"))?;
-                    return self.accept(Some(config), lease, paths, key, proxy);
-                }
-            }
-        }
         let (lease, config) = poll(&self.desired, 0, selfupdate::update_channel(paths), generation, proxy)?;
         let config = config.ok_or(Error::BadReply("trial did not receive a live peer policy"))?;
-        if !self.durable_required {
-            state::pin_trial_encryption(&paths.config())?;
-            self.durable_required = true;
-        }
-        self.accept(Some(config), lease, paths, key, proxy)
+        self.accept(Some(config), lease, key, proxy)
     }
 
-    fn accept(
-        &mut self,
-        cfg: Option<AgentConfig>,
-        lease: Lease,
-        paths: &Paths,
-        key: &[u8; 32],
-        proxy: &Proxy,
-    ) -> Result<()> {
+    fn accept(&mut self, cfg: Option<AgentConfig>, lease: Lease, key: &[u8; 32], proxy: &Proxy) -> Result<()> {
         let Some(cfg) = cfg else {
             self.lease = lease;
             if !self.intact(proxy) {
@@ -211,15 +179,8 @@ impl TunnelPolicy {
             return if self.desired.tunnel.relay.is_some() { proxy.renew(lease) } else { Ok(()) };
         };
         log!(Info, "config changed", version = cfg.version);
-        let mut desired = Saved { tunnel: cfg, ..self.bootstrap.clone() };
+        let desired = Saved { tunnel: cfg, ..self.bootstrap.clone() };
         let bootstrap = desired.bootstrap()?;
-        desired.e2ee_required = bootstrap.e2ee_required;
-        if bootstrap.e2ee_required && !self.durable_required {
-            // Remember the negotiation in memory even if this first durable write fails.
-            self.bootstrap = bootstrap.clone();
-            self.pending_store = true;
-            self.store(paths)?;
-        }
         self.desired = desired;
         self.lease = lease;
         self.apply(key, proxy)?;
@@ -230,7 +191,6 @@ impl TunnelPolicy {
 
     fn store(&mut self, paths: &Paths) -> Result<()> {
         self.bootstrap.store(&paths.config())?;
-        self.durable_required = self.bootstrap.e2ee_required;
         self.pending_store = false;
         Ok(())
     }
@@ -355,7 +315,6 @@ pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: O
     log!(Info, "starting", version = warren_proto::VERSION, iface = saved.interface, device = saved.tunnel.name);
 
     tunnel::remove_owned(&lan::interface(&saved.interface), state::public_key(&key))?;
-    let _watcher = lan::spawn_watcher().map_err(Error::io("starting LAN watcher"))?;
     let result = if trial {
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
         policy
@@ -416,7 +375,7 @@ fn run_loop(
                 st.state = "connected";
                 st.last_contact = log::now();
                 st.last_error.clear();
-                if let Err(e) = policy.accept(result, lease, &args.paths, key, proxy) {
+                if let Err(e) = policy.accept(result, lease, key, proxy) {
                     log!(Error, "cannot apply peer policy; restricting tunnel to control", error = e);
                     st.last_error = e.to_string();
                     st.state = "error";
@@ -465,9 +424,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let config = AgentConfig { control: listener.local_addr().unwrap().to_string(), ..AgentConfig::default() };
         let saved =
-            Saved { interface: "test".into(), server: "test".into(), mtu: 1420, tunnel: config, e2ee_required: true }
-                .bootstrap()
-                .unwrap();
+            Saved { interface: "test".into(), server: "test".into(), mtu: 1420, tunnel: config }.bootstrap().unwrap();
         let body = saved.tunnel.to_kv().encode();
         let server = std::thread::spawn(move || {
             for (status, body) in [("200 OK", body.as_str()), ("304 Not Modified", "")] {

@@ -4,6 +4,7 @@
 
 use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, Saved, TunnelPolicy, lan, poll, wg};
 use crate::state::{public_key, random_bytes};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -83,8 +84,7 @@ impl Fixture {
         };
         let mut legacy = live.clone();
         legacy.relay = None;
-        let initial =
-            Saved { interface: hub.clone(), server: "test".into(), mtu: 1420, tunnel: legacy, e2ee_required: false };
+        let initial = Saved { interface: hub.clone(), server: "test".into(), mtu: 1420, tunnel: legacy };
         let dir = std::env::temp_dir().join(&hub);
         let paths = Paths { config_dir: dir.join("etc"), run_dir: dir.join("run") };
         initial.store(&paths.config()).unwrap();
@@ -95,7 +95,7 @@ impl Fixture {
     }
 
     fn accept(&mut self, config: Option<AgentConfig>, lease: Lease) {
-        self.policy.accept(config, lease, &self.paths, &[7; 32], &self.proxy).unwrap();
+        self.policy.accept(config, lease, &[7; 32], &self.proxy).unwrap();
     }
 
     fn poll_after(&mut self, status: &str, body: &str, before_reply: impl FnOnce() + Send) -> Lease {
@@ -227,7 +227,7 @@ fn unchanged_poll_restores_every_mesh_host_route() {
     f.live.relay.as_mut().unwrap().peers.push(peer(4, "", &format!("{second}/32")));
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
     let mesh = wg::Interface::lookup(&f.mesh).unwrap();
-    let expected = [REMOTE, second].into_iter().collect();
+    let expected: BTreeMap<_, _> = [(REMOTE, Some(LOCAL)), (second, Some(LOCAL))].into_iter().collect();
     assert_eq!(mesh.host_routes().unwrap(), expected);
     f.poll_after("304 Not Modified", "", || {
         ip(&["link", "set", mesh.name(), "down"]);
@@ -359,35 +359,26 @@ fn mesh_recreation_and_restriction_recover_without_restoring_stale_peers() {
 
 #[test]
 #[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
-fn first_durable_encryption_write_precedes_forwarding_and_later_writes_can_retry() {
+fn pending_bootstrap_writes_retry_after_failure() {
     let _guard = NETWORK.lock().unwrap();
     let mut f = Fixture::new();
     let bad_paths = Paths { config_dir: f.paths.config(), run_dir: f.paths.run_dir.clone() };
-    assert!(f.policy.accept(Some(f.live.clone()), Lease::from_poll_start(), &bad_paths, &[7; 32], &f.proxy).is_err());
-    f.policy.restrict(&[7; 32], &f.proxy);
-    assert!(!Saved::load(&f.paths.config()).unwrap().e2ee_required);
-    assert!(f.policy.desired.e2ee_required && f.policy.desired.tunnel.relay.is_none());
-    let mut status = warren_proto::Kv::new();
-    f.proxy.record_paths(&mut status);
-    assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty() && status.get("e2ee_path").is_none());
-    assert_eq!(wg::get_device(&f.hub).unwrap().peers[0].allowed_ips, ["127.0.0.1/32".parse().unwrap()]);
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
-    assert!(Saved::load(&f.paths.config()).unwrap().e2ee_required);
     assert_eq!(wg::get_device(&f.mesh).unwrap().peers.len(), 1);
 
     f.live.name = "renamed".into();
-    f.policy.accept(Some(f.live.clone()), Lease::from_poll_start(), &bad_paths, &[7; 32], &f.proxy).unwrap();
+    f.policy.accept(Some(f.live.clone()), Lease::from_poll_start(), &[7; 32], &f.proxy).unwrap();
     f.policy.persist(&bad_paths);
     assert!(f.policy.applied && f.policy.pending_store);
     assert_eq!(wg::get_device(&f.mesh).unwrap().peers.len(), 1);
     f.policy.persist(&f.paths);
     let saved = Saved::load(&f.paths.config()).unwrap();
-    assert!(!f.policy.pending_store && saved.e2ee_required && saved.tunnel.name == "renamed");
+    assert!(!f.policy.pending_store && saved.tunnel.name == "renamed");
 }
 
 #[test]
 #[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
-fn trial_requires_applied_live_policy_and_keeps_the_rollback_routes() {
+fn trial_requires_applied_live_policy_and_keeps_the_rollback_config() {
     let _guard = NETWORK.lock().unwrap();
     let mut f = Fixture::new();
     let mut legacy = f.live.clone();
@@ -420,44 +411,33 @@ fn trial_requires_applied_live_policy_and_keeps_the_rollback_routes() {
         })
     };
     assert!(verify(&mut f.policy, &f.paths, &[("204 No Content", "")]).is_err());
-    assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
-    let encrypted = f.live.to_kv().encode();
-    let encrypted_reply = ("200 OK", encrypted.as_str());
+    assert!(verify(&mut f.policy, &f.paths, &[("304 Not Modified", "")]).is_err());
     let plaintext = legacy.to_kv().encode();
-    let legacy_reply = ("200 OK", plaintext.as_str());
-    assert!(verify(&mut f.policy, &f.paths, &[encrypted_reply]).is_err());
-    verify(&mut f.policy, &f.paths, &[legacy_reply]).unwrap();
+    assert!(verify(&mut f.policy, &f.paths, &[("200 OK", plaintext.as_str())]).is_err());
     assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
-    assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty());
 
-    // The hub can already require encryption when an earlier worker lost the reply before saving its pin.
-    let required = ("426 Upgrade Required", "");
-    f.policy = TunnelPolicy::new(&Saved::load(&config_file).unwrap()).unwrap();
-    let unwritable = Paths { config_dir: config_file.clone(), run_dir: f.paths.run_dir.clone() };
-    assert!(verify(&mut f.policy, &unwritable, &[required, encrypted_reply]).is_err());
-    assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
-    f.policy = TunnelPolicy::new(&Saved::load(&config_file).unwrap()).unwrap();
     let mut broken = f.live.clone();
     broken.peers.clear();
     assert!(matches!(
-        verify(&mut f.policy, &f.paths, &[required, ("200 OK", &broken.to_kv().encode())]),
+        verify(&mut f.policy, &f.paths, &[("200 OK", &broken.to_kv().encode())]),
         Err(crate::error::Error::InvalidConfig("cannot resolve relay host"))
     ));
-    let rollback = Saved::load(&config_file).unwrap();
-    assert!(rollback.e2ee_required && rollback.tunnel == legacy);
+    assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
     assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty());
-    f.policy = TunnelPolicy::new(&rollback).unwrap();
-    assert!(verify(&mut f.policy, &f.paths, &[legacy_reply]).is_err());
-    verify(&mut f.policy, &f.paths, &[encrypted_reply]).unwrap();
+
+    let encrypted = f.live.to_kv().encode();
+    f.policy = TunnelPolicy::new(&Saved::load(&config_file).unwrap()).unwrap();
+    verify(&mut f.policy, &f.paths, &[("200 OK", encrypted.as_str())]).unwrap();
     assert!(f.policy.intact(&f.proxy));
     assert_eq!(wg::get_device(&f.mesh).unwrap().peers[0].public_key, public_key(&[3; 32]));
+    assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
     let rollback = Saved::load(&config_file).unwrap();
-    assert!(rollback.e2ee_required && rollback.tunnel == legacy);
+    assert_eq!(rollback.tunnel, legacy);
     assert!(fs::read_to_string(&config_file).unwrap().contains("legacy_setting=preserve"));
     // Only the installed worker migrates the old peer routes to a control-only bootstrap.
     TunnelPolicy::new(&rollback).unwrap().persist(&f.paths);
     let committed = Saved::load(&config_file).unwrap();
-    assert!(committed.e2ee_required && committed.tunnel == rollback.bootstrap().unwrap().tunnel);
+    assert_eq!(committed.tunnel, rollback.bootstrap().unwrap().tunnel);
 }
 
 #[test]
@@ -473,7 +453,7 @@ fn ipv4_only_mesh_renews_its_peer_routes_without_the_legacy_probe_address() {
     let state = mesh.network_state().unwrap();
     assert!(state.up && state.mtu == warren_proto::relay::MTU);
     assert_eq!(state.addresses, [wg::AllowedIp { addr: LOCAL.into(), cidr: 32 }]);
-    assert!(mesh.host_routes().unwrap().contains(&REMOTE));
+    assert!(mesh.host_routes().unwrap().contains_key(&REMOTE));
     assert!(f.policy.intact(&f.proxy));
     let mut status = warren_proto::Kv::new();
     f.proxy.record_paths(&mut status);
