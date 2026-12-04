@@ -249,7 +249,9 @@ impl AppState {
         let mut nodes = Vec::new();
         let mut capable = HashSet::new();
         let mut device_by_ip = HashMap::new();
-        for d in devices.values().filter(|d| d.enabled && users.get(&d.user_id).is_some_and(|u| !u.disabled)) {
+        for d in devices.values().filter(|d| {
+            d.enabled && d.kind == crate::db::DeviceKind::Agent && users.get(&d.user_id).is_some_and(|u| !u.disabled)
+        }) {
             let Some(key) = self.device_key(&d.public_key) else {
                 tracing::warn!(device_id = d.id, address = %d.address, "excluding device with invalid stored public key");
                 continue;
@@ -468,21 +470,6 @@ impl AppState {
         if changed {
             self.notify_agents();
         }
-    }
-
-    /// A plain `wg-quick` configuration for a device without the agent.
-    #[must_use]
-    pub fn wg_quick_config(&self, d: &Device, private_key: Option<&str>) -> String {
-        format!(
-            "[Interface]\n# Warren device \"{}\"\nPrivateKey = {}\nAddress = {}/{}\n\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = {DEFAULT_KEEPALIVE}\n",
-            d.name.replace(['\n', '\r'], " "),
-            private_key.unwrap_or("<the device's private key>"),
-            d.address,
-            self.network.prefix,
-            self.server_public_key,
-            self.config.wg_endpoint(),
-            self.network,
-        )
     }
 
     /// Live tunnel state of a device.

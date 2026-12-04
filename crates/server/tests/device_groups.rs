@@ -65,8 +65,7 @@ async fn failed_device_patch_preserves_name_and_memberships() {
     let db = &state.db;
     let owner = db.create_user("owner", "h", "user").unwrap().id;
     db.create_api_token(owner, "test", &sha256_hex(b"owner-token")).unwrap();
-    let device =
-        db.create_device(owner, "router", "key", Ipv4Addr::LOCALHOST, warren_server::db::DeviceKind::Manual).unwrap();
+    let device = db.create_device(owner, "router", "key", Ipv4Addr::LOCALHOST).unwrap();
     let before = db.device_group_members().unwrap();
     state.rebuild().unwrap();
     rusqlite::Connection::open(&path)
@@ -143,7 +142,6 @@ async fn route_peer_names(control: &Router, ip: Ipv4Addr) -> Vec<String> {
 #[tokio::test]
 async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
     use warren_proto::{AgentConfig, codec::encode_key};
-    use warren_server::db::DeviceKind;
 
     let (state, path) = file_state("historical-device-keys");
     let owner = state.db.create_user("owner", "unused", "user").unwrap().id;
@@ -154,7 +152,7 @@ async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
     let valid = [11, 12].map(|n| encode_key(&x25519_dalek::x25519([n; 32], x25519_dalek::X25519_BASEPOINT_BYTES)));
     let invalid = [encode_key(&[0; 32]), encode_key(&one), encode_key(&[0xff; 32]), "malformed".into()];
     for (n, key) in (2..).zip(valid.iter().chain(&invalid)) {
-        let id = state.db.create_device(owner, "agent", key, address(n), DeviceKind::Agent).unwrap();
+        let id = state.db.create_device(owner, "agent", key, address(n)).unwrap();
         db.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [id]).unwrap();
     }
     state.rebuild().unwrap();
@@ -170,24 +168,6 @@ async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
     }
     drop((db, control));
     std::fs::remove_file(path).unwrap();
-}
-
-#[tokio::test]
-async fn manual_devices_reject_the_hub_and_low_order_keys_before_allocation() {
-    let state = make_state();
-    let owner = state.db.create_user("alice", "unused", "user").unwrap().id;
-    state.db.create_api_token(owner, "test", &sha256_hex(b"alice-tok")).unwrap();
-    state.rebuild().unwrap();
-    let app = api::router(state.clone());
-    let mut one = [0; 32];
-    one[0] = 1;
-    for key in
-        [&state.server_public_key, &warren_proto::codec::encode_key(&[0; 32]), &warren_proto::codec::encode_key(&one)]
-    {
-        let body = json!({ "name": "phone", "public_key": key });
-        assert_eq!(api_call(&app, "alice-tok", Method::POST, "/devices", Some(body)).await.0, StatusCode::BAD_REQUEST);
-    }
-    assert!(state.db.devices().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -207,14 +187,17 @@ async fn overlapping_groups_enforce_ab_and_ac_without_bc() {
 
     // Create devices A, B, C; all three join Default automatically and can reach each other.
     let mut created = Vec::new();
-    for name in ["A", "B", "C"] {
-        let (s, v) = api_call(&app, "alice-tok", Method::POST, "/devices", Some(json!({ "name": name }))).await;
-        assert_eq!(s, StatusCode::OK);
-        let id = v["device"]["id"].as_i64().unwrap();
-        let ip: Ipv4Addr = v["device"]["address"].as_str().unwrap().parse().unwrap();
-        assert_eq!(v["device"]["group_ids"], json!([default_id]));
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        let host = u8::try_from(i + 2).unwrap();
+        let key = warren_proto::codec::encode_key(&x25519_dalek::x25519(
+            [host + 10; 32],
+            x25519_dalek::X25519_BASEPOINT_BYTES,
+        ));
+        let ip = Ipv4Addr::new(10, 77, 0, host);
+        let id = state.db.create_device(alice, name, &key, ip).unwrap();
         created.push((id, ip));
     }
+    state.rebuild().unwrap();
     let ((dev_a, addr_a), (dev_b, addr_b), (dev_c, addr_c)) = (created[0], created[1], created[2]);
     assert!(state.snapshot().acl.allows(addr_b, addr_c));
 
@@ -274,19 +257,37 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
     state.rebuild().unwrap();
     let app = api::router(state.clone());
 
+    // Manual device creation and config endpoints are removed.
+    let (s, _) = api_call(&app, "alice-tok", Method::POST, "/devices", Some(json!({ "name": "manual" }))).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    let (s, _) = api_call(&app, "alice-tok", Method::GET, "/devices/1/config", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
     let (_, groups) = api_call(&app, "alice-tok", Method::GET, "/groups", None).await;
     let default_id = groups[0]["id"].as_i64().unwrap();
-    let (_, dev_a_resp) = api_call(&app, "alice-tok", Method::POST, "/devices", Some(json!({ "name": "A" }))).await;
-    let dev_a = dev_a_resp["device"]["id"].as_i64().unwrap();
+    let dev_a = state.db.create_device(alice, "A", "key-a", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+    state.rebuild().unwrap();
     let (_, ac) = api_call(&app, "alice-tok", Method::POST, "/groups", Some(json!({ "name": "Group AC" }))).await;
     let group_ac = ac["id"].as_i64().unwrap();
 
-    // Explicit group_ids on creation and registration tokens (including empty = isolated).
-    let (s, isolated) =
-        api_call(&app, "alice-tok", Method::POST, "/devices", Some(json!({ "name": "Isolated", "group_ids": [] })))
-            .await;
+    // Explicit group_ids on registration tokens (including empty = isolated).
+    let (s, tok_iso) = api_call(
+        &app,
+        "alice-tok",
+        Method::POST,
+        "/devices/tokens",
+        Some(json!({ "name": "Isolated", "group_ids": [] })),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(isolated["device"]["group_ids"], json!([]));
+    let parsed_iso = RegToken::parse(tok_iso["token"].as_str().unwrap()).unwrap();
+    let iso_id = state
+        .db
+        .register_device(&parsed_iso.id_hex(), "Isolated", "iso-key", Ipv4Addr::new(10, 77, 0, 49))
+        .unwrap()
+        .unwrap();
+    state.rebuild().unwrap();
+    assert_eq!(state.snapshot().device_groups.get(&iso_id), None);
     let (s, tok_resp) = api_call(
         &app,
         "alice-tok",
@@ -315,9 +316,8 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
         api_call(&app, "bob-tok", Method::POST, "/groups", Some(json!({ "name": "Group AC", "device_ids": [dev_a] })))
             .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, bob_dev) = api_call(&app, "bob-tok", Method::POST, "/devices", Some(json!({ "name": "BobPhone" }))).await;
-    assert_eq!(s, StatusCode::OK);
-    let bob_dev_id = bob_dev["device"]["id"].as_i64().unwrap();
+    let bob_dev_id = state.db.create_device(bob, "BobPhone", "bob-key", Ipv4Addr::new(10, 77, 0, 60)).unwrap();
+    state.rebuild().unwrap();
     let (s, _) = api_call(
         &app,
         "bob-tok",
@@ -334,10 +334,11 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
     let (s, _) = api_call(&app, "admin-tok", Method::DELETE, &format!("/groups/{default_id}"), None).await;
     assert_eq!(s, StatusCode::OK);
     // After deleting Alice's default group, new devices without explicit group_ids start ungrouped.
-    let (s, after_del) =
-        api_call(&app, "alice-tok", Method::POST, "/devices", Some(json!({ "name": "AfterDel" }))).await;
+    let after_del_id = state.db.create_device(alice, "AfterDel", "after-key", Ipv4Addr::new(10, 77, 0, 61)).unwrap();
+    state.rebuild().unwrap();
+    let (s, after_del) = api_call(&app, "alice-tok", Method::GET, &format!("/devices/{after_del_id}"), None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(after_del["device"]["group_ids"], json!([]));
+    assert_eq!(after_del["group_ids"], json!([]));
 }
 
 #[tokio::test]

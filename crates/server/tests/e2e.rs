@@ -1,11 +1,10 @@
-//! End-to-end test: agent → tunnel → VPN peers, ACLs, and LAN peering.
+//! End-to-end test: agent → tunnel → E2EE peers, blind relay, ACLs, and LAN peering.
 //!
-//! Runs the real binaries. The "device" lives in its own network namespace,
-//! connected to the host by a veth pair, and serves HTTP on a port that is
-//! only reachable through the tunnel. A second namespace plays an agentless
-//! device configured from the generated `wg-quick` file. Needs Linux, root
-//! and `ip`, `wg`, `curl`; run it with `scripts/e2e.sh`, which builds
-//! everything in a privileged container.
+//! Runs the real binaries. Devices live in isolated network namespaces
+//! connected to the host by veth pairs and serve HTTP on a port only
+//! reachable through Warren's encrypted peer mesh. Needs Linux, root, and
+//! `ip`, `wg`, `curl`, `nft`, `tcpdump`; run it with `scripts/e2e.sh`, which
+//! builds everything in a privileged container.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
@@ -282,7 +281,8 @@ struct Scenario {
     tag: &'static str,
     backend: &'static str,
     subnet: &'static str,
-    manual_subnet: &'static str,
+    acl_subnet: &'static str,
+    gw_subnet: &'static str,
     lan_subnet: &'static str,
     network: &'static str,
     http_port: u16,
@@ -358,7 +358,7 @@ fn scenario(s: &Scenario) {
     }));
     if let Err(panic) = result {
         eprintln!("---- server log ----\n{}", fs::read_to_string(dir.join("server.log")).unwrap_or_default());
-        for f in ["agent.log", "agent2.log", "nas.log", "remote.log"] {
+        for f in ["agent.log", "agent2.log", "bob.log", "nas.log", "remote.log"] {
             eprintln!("---- {f} ----\n{}", fs::read_to_string(dir.join(f)).unwrap_or_default());
         }
         std::panic::resume_unwind(panic);
@@ -385,7 +385,16 @@ fn agent_args<'a>(base: &'a [String], extra: &[&'a str]) -> Vec<&'a str> {
     v
 }
 
+/// Shared test harness context for end-to-end flows.
+struct TestEnv<'a> {
+    s: &'a Scenario,
+    dir: &'a Path,
+    dev: &'a Netns,
+    agent_bin: &'a str,
+}
+
 fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &str) {
+    let env = TestEnv { s, dir, dev, agent_bin };
     admin.login("admin", "admin-password-1");
     assert_eq!(admin.ok("GET", "/me", None)["user"]["role"], "admin");
     check_admin_edge(s, admin);
@@ -394,7 +403,7 @@ fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &
     let bob = check_two_factor(bob);
     check_mandatory_2fa(dir, admin, s.https_port);
     check_api_token(dir, admin, s.https_port);
-    check_agentless_and_acl(s, dir, admin, &bob, bob_id, &agent);
+    check_symmetric_acl(&env, admin, &bob, bob_id, &agent);
     relay::remote(s, dir, dev, admin, agent_bin, &agent);
     check_lan_peers(s, dir, dev, admin, agent_bin, &agent);
     check_failures_restart_revoke(s, dir, dev, admin, &mut agent);
@@ -751,52 +760,61 @@ fn check_api_token(dir: &Path, admin: &Client, port: u16) {
     assert_eq!(anon.request("GET", &anon.admin_url("/api/v1/devices"), None, &["-H", &auth]).status, 200);
 }
 
-/// An agentless device from the generated config reaches the agent's
-/// service; another user's device does not, until an ACL rule allows it.
-fn check_agentless_and_acl(s: &Scenario, dir: &Path, admin: &Client, bob: &Client, bob_id: i64, agent: &Agent) {
-    let manual_ns = Netns::new(&format!("wm{}", s.tag), s.manual_subnet);
-    let manual = admin.ok("POST", "/devices", Some(json!({ "name": "phone" })));
-    assert!(manual["qr_svg"].as_str().unwrap().contains("<svg"));
-    let manual_ip = manual["device"]["address"].as_str().unwrap().to_string();
-    let wg_if = "wgm";
-    let bring_up = |conf: &str| {
-        let wg_conf: String = conf
-            .lines()
-            .filter(|l| !l.starts_with("Address") && !l.starts_with('#'))
-            .fold(String::new(), |acc, l| acc + l + "\n");
-        let path = dir.join("manual.conf");
-        fs::write(&path, wg_conf).unwrap();
-        let addr = conf.lines().find_map(|l| l.strip_prefix("Address = ")).unwrap().to_string();
-        let _ = manual_ns.exec(&["ip", "link", "del", wg_if]);
-        assert!(manual_ns.exec(&["ip", "link", "add", wg_if, "type", "wireguard"]).status.success());
-        let set = manual_ns.exec(&["wg", "setconf", wg_if, path.to_str().unwrap()]);
-        assert!(set.status.success(), "wg setconf: {}", String::from_utf8_lossy(&set.stderr));
-        assert!(manual_ns.exec(&["ip", "addr", "add", &addr, "dev", wg_if]).status.success());
-        assert!(manual_ns.exec(&["ip", "link", "set", wg_if, "up"]).status.success());
-    };
-    bring_up(manual["config"].as_str().unwrap());
-    let reach_agent = || {
-        let out = manual_ns.exec(&["curl", "-s", "--max-time", "3", &format!("http://{}:8000/direct", agent.addr)]);
-        String::from_utf8_lossy(&out.stdout).contains("hello from device")
-    };
-    // Same owner: device to device through the hub.
-    wait_for("the agentless device to reach the agent's service", Duration::from_secs(20), reach_agent);
-    let phone = || {
-        let devices = admin.ok("GET", "/devices", None);
-        devices.as_array().unwrap().iter().find(|d| d["address"] == json!(manual_ip)).unwrap().clone()
-    };
-    wait_for("the agentless device to show as online", Duration::from_secs(15), || phone()["online"] == json!(true));
-    assert_eq!(phone()["kind"], "manual");
+/// Another user's E2EE agent cannot reach ours until a symmetric ACL rule
+/// allows them, and revoking that rule blocks both directions again.
+fn check_symmetric_acl(env: &TestEnv<'_>, admin: &Client, bob: &Client, bob_id: i64, agent: &Agent) {
+    let bob_ns = Netns::new(&format!("wb{}", env.s.tag), env.s.acl_subnet);
+    bob_ns.must(&["sysctl", "-qw", "net.ipv6.conf.default.disable_ipv6=1", "net.ipv6.conf.all.disable_ipv6=1"]);
+    let token =
+        admin.ok("POST", "/devices/tokens", Some(json!({ "name": "bob-node", "user_id": bob_id, "android_qr": true })));
+    assert!(token["qr_svg"].as_str().unwrap().contains("<svg"));
+    let etc = env.dir.join("bob/etc");
+    let runtime = env.dir.join("bob/run");
+    let iface = format!("wrbob{}", env.s.tag);
+    let common = ["--config-dir", etc.to_str().unwrap(), "--run-dir", runtime.to_str().unwrap(), "--interface", &iface];
+    let url = format!("http://{}.1:{}", env.s.subnet, env.s.http_port);
+    let mut up = vec![env.agent_bin, "up", "--server", &url, "--token", token["token"].as_str().unwrap()];
+    up.extend(common);
+    bob_ns.must(&up);
+    let mut run = vec![env.agent_bin, "run"];
+    run.extend(common);
+    let mut bob_daemon = bob_ns.spawn(&run, &env.dir.join("bob.log"));
+    bob_ns.serve(8000);
 
-    let bobs = admin.ok("POST", "/devices", Some(json!({ "name": "bob-laptop", "user_id": bob_id })));
-    bring_up(bobs["config"].as_str().unwrap());
-    wait_for("bob's device handshake", Duration::from_secs(20), || {
-        bob.ok("GET", "/devices", None)[0]["online"] == json!(true)
+    let bob_device = || bob.ok("GET", "/devices", None)[0].clone();
+    wait_for("bob's agent to come online", Duration::from_secs(30), || bob_device()["online"] == json!(true));
+    let bob_dev = bob_device();
+    let bob_dev_id = bob_dev["id"].as_i64().unwrap();
+    let bob_addr = bob_dev["address"].as_str().unwrap().to_string();
+    assert_eq!(bob_dev["e2ee_peer_count"], json!(0));
+
+    let reach = |ns: &Netns, ip: &str, path: &str| {
+        let out = ns.exec(&["curl", "--noproxy", "*", "-fsS", "--max-time", "2", &format!("http://{ip}:8000/{path}")]);
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("hello from device")
+    };
+    assert!(!reach(&bob_ns, &agent.addr, "denied"), "devices of different users must not see each other");
+    assert!(!reach(env.dev, &bob_addr, "denied"), "devices of different users must not see each other");
+
+    let rule = admin.ok(
+        "POST",
+        "/acl",
+        Some(json!({ "src": format!("user:{bob_id}"), "dst": format!("device:{}", agent.id) })),
+    );
+    let rule_id = rule["id"].as_i64().unwrap();
+    wait_for("bob's agent to reach the admin agent over the ACL", Duration::from_secs(20), || {
+        reach(&bob_ns, &agent.addr, "acl-forward")
     });
-    assert!(!reach_agent(), "devices of different users must not see each other");
-    let rule = json!({ "src": format!("user:{bob_id}"), "dst": format!("device:{}", agent.id) });
-    admin.ok("POST", "/acl", Some(rule));
-    wait_for("the ACL rule to apply", Duration::from_secs(10), reach_agent);
+    wait_for("the admin agent to reach bob's agent symmetrically", Duration::from_secs(20), || {
+        reach(env.dev, &bob_addr, "acl-reverse")
+    });
+    assert_eq!(bob_device()["e2ee_peer_count"], json!(1));
+
+    admin.ok("DELETE", &format!("/acl/{rule_id}"), None);
+    wait_for("ACL revocation to block both directions", Duration::from_secs(15), || {
+        !reach(&bob_ns, &agent.addr, "after-revoke") && !reach(env.dev, &bob_addr, "after-revoke")
+    });
+    bob_daemon.terminate();
+    admin.ok("DELETE", &format!("/devices/{bob_dev_id}"), None);
 }
 
 /// A second agent behind the first one, which acts as a NAT router, talks
@@ -1324,7 +1342,8 @@ fn kernel_backend() {
         tag: "k",
         backend: "kernel",
         subnet: "192.168.77",
-        manual_subnet: "192.168.177",
+        acl_subnet: "192.168.207",
+        gw_subnet: "192.168.177",
         lan_subnet: "172.20.77",
         network: "10.88.0.0/16",
         http_port: 18080,
@@ -1340,7 +1359,8 @@ fn userspace_backend() {
         tag: "u",
         backend: "userspace",
         subnet: "192.168.78",
-        manual_subnet: "192.168.178",
+        acl_subnet: "192.168.208",
+        gw_subnet: "192.168.178",
         lan_subnet: "172.20.78",
         network: "10.89.0.0/16",
         http_port: 28080,

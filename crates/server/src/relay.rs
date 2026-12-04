@@ -143,13 +143,13 @@ pub(crate) async fn serve(state: Arc<AppState>, socket: UdpSocket) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Db, DeviceKind};
+    use crate::db::Db;
     use std::net::SocketAddr;
     use warren_proto::codec;
 
     fn device(db: &Db, owner: i64, host: u8) -> Device {
         let ip = Ipv4Addr::new(10, 77, 0, host);
-        let id = db.create_device(owner, "node", &codec::encode_key(&[host; 32]), ip, DeviceKind::Agent).unwrap();
+        let id = db.create_device(owner, "node", &codec::encode_key(&[host; 32]), ip).unwrap();
         db.enable_e2ee(id, &codec::encode_key(&[host; 32])).unwrap();
         db.device(id).unwrap().unwrap()
     }

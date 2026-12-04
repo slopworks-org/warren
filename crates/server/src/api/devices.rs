@@ -1,4 +1,4 @@
-//! Devices: registration tokens, agentless configs, rename, disable, revoke.
+//! Devices: registration tokens, rename, disable, revoke.
 
 use super::profile::qr_svg;
 use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, rebuild, required_name};
@@ -13,7 +13,6 @@ use axum::response::IntoResponse;
 use http::header::CACHE_CONTROL;
 use serde::Deserialize;
 use serde_json::json;
-use warren_proto::codec;
 use warren_proto::register::{RegToken, TOKEN_ID_LEN, TOKEN_SECRET_LEN};
 
 /// A device the caller may see: their own, or any with `devices.all`.
@@ -125,63 +124,6 @@ pub async fn create_token(caller: Caller, Json(req): Json<TokenReq>) -> ApiResul
 }
 
 #[derive(Deserialize)]
-pub struct ManualReq {
-    name: String,
-    public_key: Option<String>,
-    user_id: Option<i64>,
-    group_ids: Option<Vec<i64>>,
-}
-
-/// `POST /api/v1/devices`: a device without the agent. Unless the caller
-/// brings its own public key, a key pair is generated and the private key
-/// appears only in this response's config; it is never stored.
-pub async fn create_manual(caller: Caller, Json(req): Json<ManualReq>) -> JsonResult {
-    let owner = owner_for(&caller.state, &caller.auth, req.user_id)?;
-    let name = required_name(&req.name, "device")?;
-    let (public, private) = if let Some(k) = req.public_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        (k.to_owned(), None)
-    } else {
-        let mut sk = random::<32>();
-        sk[0] &= 0xf8;
-        sk[31] = (sk[31] & 0x7f) | 0x40;
-        (
-            codec::encode_key(&x25519_dalek::x25519(sk, x25519_dalek::X25519_BASEPOINT_BYTES)),
-            Some(codec::encode_key(&sk)),
-        )
-    };
-    if caller.state.device_key(&public).is_none() {
-        return Err(ApiError::bad("invalid device public key"));
-    }
-    let id = caller.state.allocate(|addr| {
-        caller.state.db.create_device_in_groups(
-            owner,
-            &name,
-            &public,
-            addr,
-            DeviceKind::Manual,
-            req.group_ids.as_deref(),
-        )
-    })?;
-    rebuild(&caller.state)?;
-    let device = caller.state.db.device(id)?.ok_or(ApiError::Internal)?;
-    caller.audit("device.create", &format!("device:{id} {name}"), "manual WireGuard config");
-    let config = caller.state.wg_quick_config(&device, private.as_deref());
-    let qr = if private.is_some() { Some(qr_svg(&config)?) } else { None };
-    Ok(Json(json!({
-        "device": caller.state.device_view(&caller.state.snapshot(), &device),
-        "config": config,
-        "qr_svg": qr,
-        "private_key_included": private.is_some(),
-    })))
-}
-
-/// `GET /api/v1/devices/{id}/config`: the config with a placeholder key.
-pub async fn config(State(state): ServerState, auth: Auth, Path(id): Path<i64>) -> JsonResult {
-    let d = visible(&state, &auth, id)?;
-    Ok(Json(json!({ "config": state.wg_quick_config(&d, None) })))
-}
-
-#[derive(Deserialize)]
 pub struct UpdateReq {
     name: Option<String>,
     enabled: Option<bool>,
@@ -191,6 +133,9 @@ pub struct UpdateReq {
 /// `PATCH /api/v1/devices/{id}`: rename, disable/enable, or update group memberships.
 pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateReq>) -> JsonResult {
     let d = visible(&caller.state, &caller.auth, id)?;
+    if d.kind != DeviceKind::Agent && req.enabled == Some(true) {
+        return Err(ApiError::Conflict("legacy manual devices cannot be enabled; enroll with the Warren agent".into()));
+    }
     let name = req.name.as_deref().map(|name| required_name(name, "device")).transpose()?;
     let groups = req.group_ids.as_deref().map(|ids| (d.user_id, ids));
     caller.state.db.edit_device(id, name.as_deref(), req.enabled, groups)?;

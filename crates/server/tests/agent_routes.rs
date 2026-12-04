@@ -15,7 +15,7 @@ use warren_proto::{AgentConfig, CONFIG_PATH, Kv, codec};
 use warren_server::acl::Subject;
 use warren_server::agent_api::control_router;
 use warren_server::config::{Config, TlsMode};
-use warren_server::db::{Db, DeviceKind};
+use warren_server::db::Db;
 use warren_server::http::ClientIp;
 use warren_server::state::AppState;
 use warren_server::tls::CertStore;
@@ -39,7 +39,7 @@ fn ip(host: u16) -> Ipv4Addr {
 fn device(state: &AppState, owner: i64, name: &str, host: u16) -> i64 {
     let mut key = [1; 32];
     key[..2].copy_from_slice(&host.to_be_bytes());
-    state.db.create_device(owner, name, &codec::encode_key(&key), ip(host), DeviceKind::Manual).unwrap()
+    state.db.create_device(owner, name, &codec::encode_key(&key), ip(host)).unwrap()
 }
 
 async fn poll(router: &Router, host: u16, query: &str, expected: StatusCode) -> Kv {
@@ -68,10 +68,7 @@ async fn update_requests_are_per_device_and_require_current_local_consent() {
         state.db.create_api_token(user, "test", &sha256_hex(secret.as_bytes())).unwrap();
     }
     let add = |host: u8| {
-        state
-            .db
-            .create_device(owner, "router", &codec::encode_key(&[host; 32]), ip(u16::from(host)), DeviceKind::Agent)
-            .unwrap()
+        state.db.create_device(owner, "router", &codec::encode_key(&[host; 32]), ip(u16::from(host))).unwrap()
     };
     let first = add(2);
     let second = add(3);
@@ -148,7 +145,7 @@ async fn changing_the_channel_clears_queued_targets_and_uses_the_new_catalog() {
     let state = state();
     let owner = state.db.create_user("owner", "unused", "user").unwrap().id;
     state.db.create_api_token(owner, "test", &sha256_hex(b"secret")).unwrap();
-    let id = state.db.create_device(owner, "router", &codec::encode_key(&[2; 32]), ip(2), DeviceKind::Agent).unwrap();
+    let id = state.db.create_device(owner, "router", &codec::encode_key(&[2; 32]), ip(2)).unwrap();
     state.rebuild().unwrap();
     let main = "0.4.0-main.65.g0012345";
     *state.latest_main.write().unwrap() =
@@ -455,18 +452,11 @@ const E2EE_POLL: &str = "e2ee=1&session=0123456789abcdef0123456789abcdef";
 async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_credentials() {
     let mut state = state();
     let user = state.db.create_user("owner", "unused", "user").unwrap();
-    let new = |n: u8| {
-        state
-            .db
-            .create_device(user.id, "agent", &codec::encode_key(&[n; 32]), ip(u16::from(n)), DeviceKind::Agent)
-            .unwrap()
-    };
+    let new = |n: u8| state.db.create_device(user.id, "agent", &codec::encode_key(&[n; 32]), ip(u16::from(n))).unwrap();
     let a = new(2);
     let b = new(3);
-    device(&state, user.id, "manual", 4);
     let future_hub = codec::encode_key(&x25519_dalek::x25519([17; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
-    let collision =
-        state.db.create_device(user.id, "old hub collision", &future_hub, ip(5), DeviceKind::Agent).unwrap();
+    let collision = state.db.create_device(user.id, "old hub collision", &future_hub, ip(5)).unwrap();
     state.rebuild().unwrap();
     poll(&control_router(Arc::clone(&state)), 5, E2EE_POLL, StatusCode::OK).await;
     assert!(state.db.device(collision).unwrap().unwrap().e2ee);
@@ -483,12 +473,11 @@ async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_creden
     assert!(!state.db.device(a).unwrap().unwrap().e2ee);
     let config = live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await);
     assert_eq!(config.relay.unwrap().peers, []);
-    assert!(live(poll(&control, 4, E2EE_POLL, StatusCode::OK).await).relay.is_none());
     assert!(live(poll(&control, 3, "agent=old", StatusCode::OK).await).relay.is_none());
     let other = live(poll(&control, 3, E2EE_POLL, StatusCode::OK).await).relay.unwrap();
     assert_eq!(other.peers[0].allowed_ips, ["10.77.0.2/32"]);
     assert_eq!(other.peers[0].endpoint, "", "remote peer without LAN");
-    assert_eq!(other.hub_ips, [ip(4)]);
+    assert_eq!(other.hub_ips, Vec::<Ipv4Addr>::new());
     // Ordinary probes and restarts of the snapshot cannot negotiate a downgrade.
     poll(&control, 2, "agent=old", StatusCode::UPGRADE_REQUIRED).await;
     state.rebuild().unwrap();
@@ -510,7 +499,7 @@ async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_creden
 async fn only_a_fresh_poll_reissues_an_evicted_credential_after_reenable() {
     let state = state();
     let user = state.db.create_user("owner", "unused", "user").unwrap();
-    let id = state.db.create_device(user.id, "agent", &codec::encode_key(&[8; 32]), ip(2), DeviceKind::Agent).unwrap();
+    let id = state.db.create_device(user.id, "agent", &codec::encode_key(&[8; 32]), ip(2)).unwrap();
     state.rebuild().unwrap();
     let control = control_router(Arc::clone(&state));
     let original = poll(&control, 2, E2EE_POLL, StatusCode::OK).await;
