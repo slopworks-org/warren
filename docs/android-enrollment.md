@@ -47,5 +47,5 @@ existing `wrt_` token. Keep it out of logs and telemetry.
 3. From a clean app profile, scan the same code again and expect HTTP 403 and
    no second device. Create a fresh QR with the shortest lifetime, let it
    expire, and expect the same result. Generate another code and confirm
-   registration succeeds. Use **With the agent** and **WireGuard config** to
-   check the two existing add-device flows.
+   registration succeeds. Use **With the agent** and **Warren Android app** to
+   check the two supported add-device flows.
