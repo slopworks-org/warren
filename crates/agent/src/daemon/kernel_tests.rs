@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "a failed kernel fixture operation must fail the test")]
 
-use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, Saved, TunnelPolicy, lan, poll, wg};
+use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, Saved, TunnelPolicy, lan, poll};
 use crate::state::{public_key, random_bytes};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -12,6 +12,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::{fs, thread};
 use warren_proto::{PeerConfig, RelayConfig, UpdateChannel::Release, codec};
+use warren_wgctl as wg;
 
 static NETWORK: Mutex<()> = Mutex::new(());
 const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -67,7 +68,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let hub = format!("wtest{}", codec::hex_encode(&random_bytes::<4>().unwrap()));
-        let mesh = lan::interface(&hub);
+        let mesh = hub.clone();
         let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         let live = AgentConfig {
@@ -107,6 +108,16 @@ impl Fixture {
         self.accept(config, lease);
         lease
     }
+
+    fn poll_with(&mut self, status: &str, body: &str, f: impl FnOnce(&TunnelPolicy, &Proxy) + Send) -> Lease {
+        let (listener, policy, proxy) = (&self.control, &self.policy, &self.proxy);
+        let (lease, config) = thread::scope(|s| {
+            s.spawn(|| reply(listener, status, body, || f(policy, proxy)));
+            poll(&policy.desired, 0, Release, None, proxy).unwrap()
+        });
+        self.accept(config, lease);
+        lease
+    }
 }
 
 impl Drop for Fixture {
@@ -117,9 +128,14 @@ impl Drop for Fixture {
     }
 }
 
+fn e2ee_peers(iface: &str) -> Vec<wg::PeerInfo> {
+    let hub = public_key(&[2; 32]);
+    wg::get_device(iface).unwrap().peers.into_iter().filter(|p| p.public_key != hub).collect()
+}
+
 fn wait_until_withdrawn(mesh: &str) {
     let end = Instant::now() + Duration::from_secs(3);
-    while !wg::get_device(mesh).unwrap().peers.is_empty() {
+    while !e2ee_peers(mesh).is_empty() {
         assert!(Instant::now() < end, "watchdog must withdraw keys while HTTP is waiting");
         thread::sleep(Duration::from_millis(5));
     }
@@ -131,7 +147,7 @@ fn watchdog_withdraws_keys_and_keeps_routes_until_the_returning_poll_commits() {
     let _guard = NETWORK.lock().unwrap();
     let mut f = Fixture::new();
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
-    assert_eq!(wg::get_device(&f.mesh).unwrap().peers[0].public_key, public_key(&[3; 32]));
+    assert_eq!(e2ee_peers(&f.mesh)[0].public_key, public_key(&[3; 32]));
 
     let short = || Lease::for_duration(Duration::from_millis(150));
     f.accept(None, short());
@@ -139,56 +155,44 @@ fn watchdog_withdraws_keys_and_keeps_routes_until_the_returning_poll_commits() {
     f.proxy.record_paths(&mut status);
     assert_eq!(crate::relay::status_paths(&status).next(), Some("192.0.2.3 relay"));
     let mesh = f.mesh.clone();
-    let hub = f.hub.clone();
-    let renewed = f.poll_after("304 Not Modified", "", || {
+    let renewed = f.poll_with("304 Not Modified", "", |_, proxy| {
         wait_until_withdrawn(&mesh);
-        assert!(crate::relay::status_paths(&status).next().is_none());
+        let mut expired = warren_proto::Kv::new();
+        proxy.record_paths(&mut expired);
+        assert!(crate::relay::status_paths(&expired).next().is_none());
         assert!(wg::routes_to(&mesh, REMOTE.into()).unwrap());
-        assert!(!wg::routes_to(&hub, REMOTE.into()).unwrap());
         let outbound = UdpSocket::bind((LOCAL, 0)).unwrap();
         assert_eq!(outbound.send_to(b"lease test", (REMOTE, 9)).unwrap_err().raw_os_error(), Some(libc::ENOKEY));
         check_closed_listener(&mesh);
     });
     assert!(renewed.remaining() + Duration::from_millis(200) < super::CONTROL_LEASE);
-    assert_eq!(wg::get_device(&mesh).unwrap().peers[0].public_key, public_key(&[3; 32]));
+    assert_eq!(e2ee_peers(&mesh)[0].public_key, public_key(&[3; 32]));
 
     f.accept(None, short());
     f.live.version += 1;
     f.live.peers[0].endpoint = "127.0.0.1:51821".into();
     f.live.relay.as_mut().unwrap().peers = vec![peer(4, "", "192.0.2.4/32")];
     let body = f.live.to_kv().encode();
-    thread::scope(|scope| {
-        // Stall mesh configuration after the changed hub policy is visible.
-        let hold = lan::lock();
-        scope.spawn(|| f.poll_after("200 OK", &body, || wait_until_withdrawn(&mesh)));
-        let marker: SocketAddr = "127.0.0.1:51821".parse().unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
-        while wg::get_device(&hub).unwrap().peers[0].endpoint != Some(marker) {
-            assert!(Instant::now() < end, "changed policy must reach the hub");
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(wg::get_device(&mesh).unwrap().peers.is_empty(), "old keys stayed withdrawn throughout apply");
-        drop(hold);
-    });
-    let dev = wg::get_device(&mesh).unwrap();
-    assert_eq!(dev.peers.len(), 1);
-    assert_eq!(dev.peers[0].public_key, public_key(&[4; 32]));
-    assert!(wg::routes_to(&mesh, "192.0.2.4".parse().unwrap()).unwrap());
-    assert!(!wg::routes_to(&mesh, REMOTE.into()).unwrap());
+    f.poll_after("200 OK", &body, || wait_until_withdrawn(&mesh));
+    let peers = e2ee_peers(&mesh);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].public_key, public_key(&[4; 32]));
+    assert!(wg::host_routes(&mesh).unwrap().contains_key(&"192.0.2.4".parse().unwrap()));
+    assert!(!wg::host_routes(&mesh).unwrap().contains_key(&REMOTE));
 
     // A changed reply which outlives its request-start deadline can pin routes only.
     f.accept(Some(f.live.clone()), Lease::for_duration(Duration::ZERO));
-    assert!(wg::get_device(&mesh).unwrap().peers.is_empty());
+    assert!(e2ee_peers(&mesh).is_empty());
     assert!(wg::routes_to(&mesh, "192.0.2.4".parse().unwrap()).unwrap());
     f.poll_after("304 Not Modified", "", || {});
-    assert_eq!(wg::get_device(&mesh).unwrap().peers[0].public_key, public_key(&[4; 32]));
+    assert_eq!(e2ee_peers(&mesh)[0].public_key, public_key(&[4; 32]));
 }
 
 /// After verifying the production watchdog removed the key, deliver a genuine
 /// kernel-generated initiation to the device's non-loopback UDP address.
 fn check_closed_listener(mesh: &str) {
     let device = wg::get_device(mesh).unwrap();
-    assert!(device.peers.is_empty());
+    assert!(e2ee_peers(mesh).is_empty());
     let iface = format!("wt{}", codec::hex_encode(&random_bytes::<4>().unwrap()));
     wg::create_wireguard_link(&iface).unwrap();
     let scratch = Scratch(iface);
@@ -215,7 +219,7 @@ fn check_closed_listener(mesh: &str) {
     probe.send(&initiation).unwrap();
     probe.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
     assert_eq!(probe.recv(&mut [0; 148]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    assert!(wg::get_device(mesh).unwrap().peers.is_empty());
+    assert!(e2ee_peers(mesh).is_empty());
 }
 
 #[test]
@@ -229,15 +233,15 @@ fn unchanged_poll_restores_every_mesh_host_route() {
     let mesh = wg::Interface::lookup(&f.mesh).unwrap();
     let expected: BTreeMap<_, _> = [(REMOTE, Some(LOCAL)), (second, Some(LOCAL))].into_iter().collect();
     assert_eq!(mesh.host_routes().unwrap(), expected);
-    f.poll_after("304 Not Modified", "", || {
+    f.poll_with("304 Not Modified", "", |policy, proxy| {
         ip(&["link", "set", mesh.name(), "down"]);
         ip(&["link", "set", mesh.name(), "up"]);
         assert_eq!(wg::link_index(mesh.name()), Some(mesh.index()));
         let device = wg::get_device(mesh.name()).unwrap();
         assert_eq!(device.public_key, Some(public_key(&[7; 32])));
-        assert_eq!(device.peers.len(), 2);
+        assert_eq!(device.peers.len(), 3);
         assert!(mesh.host_routes().unwrap().is_empty());
-        assert!(!mesh.routes_to(REMOTE.into()).unwrap());
+        assert!(!policy.intact(proxy));
     });
     assert!(f.policy.intact(&f.proxy));
     assert_eq!(mesh.host_routes().unwrap(), expected);
@@ -250,22 +254,11 @@ fn unchanged_poll_restores_every_mesh_host_route() {
     f.poll_after("304 Not Modified", "", || {});
     assert_eq!(mesh.host_routes().unwrap(), expected);
 
-    let probe = wg::AllowedIp { addr: crate::mesh_probe::address(LOCAL).into(), cidr: 96 };
-    mesh.del_address(probe).unwrap();
-    assert_eq!(mesh.host_routes().unwrap(), expected);
-    assert!(!f.policy.intact(&f.proxy));
-    f.poll_after("304 Not Modified", "", || {});
-    assert!(mesh.network_state().unwrap().addresses.contains(&probe));
-
     f.poll_after("304 Not Modified", "", || {
         ip(&["link", "set", mesh.name(), "mtu", "1200"]);
-        let state = mesh.network_state().unwrap();
-        assert_eq!(state.mtu, 1200);
-        assert!(!state.addresses.contains(&probe));
+        assert_eq!(mesh.network_state().unwrap().mtu, 1200);
     });
-    let restored = mesh.network_state().unwrap();
-    assert_eq!(restored.mtu, warren_proto::relay::MTU);
-    assert!(restored.addresses.contains(&probe));
+    assert_eq!(mesh.network_state().unwrap().mtu, warren_proto::relay::MTU);
     assert!(f.policy.intact(&f.proxy));
 }
 
@@ -332,7 +325,7 @@ fn mesh_recreation_and_restriction_recover_without_restoring_stale_peers() {
     wg::set_device(&f.mesh, &wg::DeviceSet { replace_peers: true, ..Default::default() }).unwrap();
     assert!(!f.policy.intact(&f.proxy));
     f.poll_after("304 Not Modified", "", || {});
-    assert_eq!(wg::get_device(&f.mesh).unwrap().peers.len(), 1);
+    assert_eq!(e2ee_peers(&f.mesh).len(), 1);
 
     wg::delete_link(&f.mesh).unwrap();
     f.policy.desired.tunnel.relay.as_mut().unwrap().peers.push(peer(4, "", "192.0.2.0/24"));
@@ -350,10 +343,9 @@ fn mesh_recreation_and_restriction_recover_without_restoring_stale_peers() {
     assert!(!f.policy.applied && f.policy.desired.tunnel.relay.is_none());
     assert_eq!(wg::link_index(&f.hub), Some(foreign));
     assert!(wg::link_index(&renamed).is_none());
-    assert!(wg::link_index(&f.mesh).is_none());
     wg::delete_link(&f.hub).unwrap();
     f.policy.apply(&[7; 32], &f.proxy).unwrap();
-    assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty());
+    assert!(e2ee_peers(&f.mesh).is_empty());
     assert_eq!(wg::get_device(&f.hub).unwrap().peers[0].allowed_ips, ["127.0.0.1/32".parse().unwrap()]);
 }
 
@@ -364,13 +356,13 @@ fn pending_bootstrap_writes_retry_after_failure() {
     let mut f = Fixture::new();
     let bad_paths = Paths { config_dir: f.paths.config(), run_dir: f.paths.run_dir.clone() };
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
-    assert_eq!(wg::get_device(&f.mesh).unwrap().peers.len(), 1);
+    assert_eq!(e2ee_peers(&f.mesh).len(), 1);
 
     f.live.name = "renamed".into();
     f.policy.accept(Some(f.live.clone()), Lease::from_poll_start(), &[7; 32], &f.proxy).unwrap();
     f.policy.persist(&bad_paths);
     assert!(f.policy.applied && f.policy.pending_store);
-    assert_eq!(wg::get_device(&f.mesh).unwrap().peers.len(), 1);
+    assert_eq!(e2ee_peers(&f.mesh).len(), 1);
     f.policy.persist(&f.paths);
     let saved = Saved::load(&f.paths.config()).unwrap();
     assert!(!f.policy.pending_store && saved.tunnel.name == "renamed");
@@ -423,13 +415,13 @@ fn trial_requires_applied_live_policy_and_keeps_the_rollback_config() {
         Err(crate::error::Error::InvalidConfig("cannot resolve relay host"))
     ));
     assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
-    assert!(wg::get_device(&f.mesh).unwrap().peers.is_empty());
+    assert!(e2ee_peers(&f.mesh).is_empty());
 
     let encrypted = f.live.to_kv().encode();
     f.policy = TunnelPolicy::new(&Saved::load(&config_file).unwrap()).unwrap();
     verify(&mut f.policy, &f.paths, &[("200 OK", encrypted.as_str())]).unwrap();
     assert!(f.policy.intact(&f.proxy));
-    assert_eq!(wg::get_device(&f.mesh).unwrap().peers[0].public_key, public_key(&[3; 32]));
+    assert_eq!(e2ee_peers(&f.mesh)[0].public_key, public_key(&[3; 32]));
     assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
     let rollback = Saved::load(&config_file).unwrap();
     assert_eq!(rollback.tunnel, legacy);
@@ -442,35 +434,12 @@ fn trial_requires_applied_live_policy_and_keeps_the_rollback_config() {
 
 #[test]
 #[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
-fn ipv4_only_mesh_renews_its_peer_routes_without_the_legacy_probe_address() {
-    let _guard = NETWORK.lock().unwrap();
-    let mut f = Fixture::new();
-    let mesh = wg::Interface::lookup(&f.mesh).unwrap();
-    let setting = format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", f.mesh);
-    fs::write(&setting, "1").unwrap();
-    f.accept(Some(f.live.clone()), Lease::from_poll_start());
-    f.poll_after("304 Not Modified", "", || {});
-    let state = mesh.network_state().unwrap();
-    assert!(state.up && state.mtu == warren_proto::relay::MTU);
-    assert_eq!(state.addresses, [wg::AllowedIp { addr: LOCAL.into(), cidr: 32 }]);
-    assert!(mesh.host_routes().unwrap().contains_key(&REMOTE));
-    assert!(f.policy.intact(&f.proxy));
-    let mut status = warren_proto::Kv::new();
-    f.proxy.record_paths(&mut status);
-    assert_eq!(crate::relay::status_paths(&status).next(), Some("192.0.2.3 relay"));
-
-    fs::write(setting, "0").unwrap();
-    assert!(!f.policy.intact(&f.proxy));
-    f.poll_after("304 Not Modified", "", || {});
-    assert!(mesh.network_state().unwrap().addresses.iter().any(|a| a.addr.is_ipv6()));
-    assert!(f.policy.intact(&f.proxy));
-}
-
-#[test]
-#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
 fn forced_enrollment_verifies_both_interfaces_before_removing_either() {
     let _guard = NETWORK.lock().unwrap();
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    f.mesh = lan::interface(&f.hub);
+    wg::create_wireguard_link(&f.mesh).unwrap();
+    let _scratch = Scratch(f.mesh.clone());
     let old_config = fs::read(f.paths.config()).unwrap();
     let old_key = [7; 32];
     crate::state::store_key(&f.paths.key(), &old_key).unwrap();
