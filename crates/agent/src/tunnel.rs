@@ -278,27 +278,7 @@ fn configure_direct(
     let relay = if let Some(config) = &saved.tunnel.relay {
         let mut server = hub_endpoint.ok_or(Error::InvalidConfig("cannot resolve relay host"))?;
         server.set_port(config.port);
-        let mut pinned = BTreeSet::new();
-        let mut seen_keys: BTreeSet<_> = peers.iter().map(|p| p.public_key).chain([mesh.link.public]).collect();
-        let mut targets = Vec::new();
-        for p in &config.peers {
-            let ip = p.host_ip().ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
-            if IpAddr::V4(ip) == control || !pinned.insert(ip) {
-                return Err(Error::InvalidConfig("overlapping peer route"));
-            }
-            let public = peer_key(p)?;
-            if !seen_keys.insert(public) {
-                return Err(Error::InvalidConfig("overlapping peer public key"));
-            }
-            let direct = if p.endpoint.is_empty() {
-                None
-            } else {
-                let endpoint = p.endpoint.parse().map_err(|_| Error::InvalidConfig("invalid direct endpoint"))?;
-                let shared = x25519_dalek::x25519(*key, public);
-                (shared != [0; 32]).then_some(Direct { endpoint, shared })
-            };
-            targets.push(Target { ip, public, keepalive: p.keepalive, direct });
-        }
+        let targets = relay_targets(&config.peers, key, mesh.link.public, peers.iter().map(|p| p.public_key), control)?;
         Some((server, config.secret, targets))
     } else {
         None
@@ -320,6 +300,38 @@ fn configure_direct(
     };
     let wg_port = listen_port(|| Ok(wg::get_device_at(iface.name(), iface.index(), state::public_key)?.listen_port))?;
     Ok(Some(MeshConfig { link: mesh.link.clone(), ip: source, wg_port, server, key, targets }))
+}
+
+fn relay_targets(
+    peers: &[PeerConfig],
+    key: &wg::Key,
+    own_public: wg::Key,
+    hub_keys: impl IntoIterator<Item = wg::Key>,
+    control_ip: IpAddr,
+) -> Result<Vec<Target>> {
+    let mut seen_ips = BTreeSet::new();
+    let mut seen_keys: BTreeSet<_> = hub_keys.into_iter().collect();
+    seen_keys.insert(own_public);
+    let mut targets = Vec::with_capacity(peers.len());
+    for p in peers {
+        let ip = p.host_ip().ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
+        if IpAddr::V4(ip) == control_ip || !seen_ips.insert(ip) {
+            return Err(Error::InvalidConfig("overlapping peer route"));
+        }
+        let public = peer_key(p)?;
+        if !seen_keys.insert(public) {
+            return Err(Error::InvalidConfig("overlapping peer public key"));
+        }
+        let direct = if p.endpoint.is_empty() {
+            None
+        } else {
+            let endpoint = p.endpoint.parse().map_err(|_| Error::InvalidConfig("invalid direct endpoint"))?;
+            let shared = x25519_dalek::x25519(*key, public);
+            (shared != [0; 32]).then_some(Direct { endpoint, shared })
+        };
+        targets.push(Target { ip, public, keepalive: p.keepalive, direct });
+    }
+    Ok(targets)
 }
 
 /// Identifies an interface left by an earlier process using the saved key.
@@ -426,19 +438,77 @@ mod tests {
     }
 
     #[test]
-    fn handshake_age_uses_latest_peer() {
+    fn handshake_age_ignores_non_hub_e2ee_peers() {
+        let hub_key = [1; 32];
+        let e2ee_key = [2; 32];
         let saved = Saved {
             server: "test".into(),
             interface: "warren0".into(),
             mtu: 1420,
-            tunnel: warren_proto::AgentConfig::default(),
+            tunnel: warren_proto::AgentConfig {
+                peers: vec![PeerConfig {
+                    public_key: codec::encode_key(&hub_key),
+                    endpoint: String::new(),
+                    allowed_ips: vec!["10.77.0.1/32".into()],
+                    keepalive: 25,
+                }],
+                ..Default::default()
+            },
         };
         let mut dev = DeviceInfo::default();
         assert_eq!(handshake_age(&saved, &dev), None);
         dev.peers.push(wg::PeerInfo {
-            last_handshake: Some(SystemTime::now() - Duration::from_secs(30)),
+            public_key: e2ee_key,
+            last_handshake: Some(SystemTime::now()),
             ..wg::PeerInfo::default()
         });
         assert_eq!(handshake_age(&saved, &dev), None);
+        dev.peers.push(wg::PeerInfo {
+            public_key: hub_key,
+            last_handshake: Some(SystemTime::now() - Duration::from_secs(200)),
+            ..wg::PeerInfo::default()
+        });
+        assert!(handshake_age(&saved, &dev).unwrap() >= Duration::from_secs(200));
+    }
+
+    fn test_peer(public: wg::Key, ip: &str) -> PeerConfig {
+        PeerConfig {
+            public_key: codec::encode_key(&public),
+            endpoint: String::new(),
+            allowed_ips: vec![format!("{ip}/32")],
+            keepalive: 25,
+        }
+    }
+
+    #[test]
+    fn relay_targets_rejects_colliding_peer_public_keys() {
+        let key = [7; 32];
+        let own_public = state::public_key(&key);
+        let hub_public = [1; 32];
+        let peer_a = [2; 32];
+        let peer_b = [3; 32];
+        let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
+
+        let valid = [test_peer(peer_a, "10.77.0.2"), test_peer(peer_b, "10.77.0.3")];
+        let targets = relay_targets(&valid, &key, own_public, [hub_public], control_ip).unwrap();
+        assert_eq!(targets.len(), 2);
+
+        let hub_collision = [test_peer(hub_public, "10.77.0.2")];
+        assert!(matches!(
+            relay_targets(&hub_collision, &key, own_public, [hub_public], control_ip),
+            Err(Error::InvalidConfig("overlapping peer public key"))
+        ));
+
+        let self_collision = [test_peer(own_public, "10.77.0.2")];
+        assert!(matches!(
+            relay_targets(&self_collision, &key, own_public, [hub_public], control_ip),
+            Err(Error::InvalidConfig("overlapping peer public key"))
+        ));
+
+        let duplicate_e2ee = [test_peer(peer_a, "10.77.0.2"), test_peer(peer_a, "10.77.0.3")];
+        assert!(matches!(
+            relay_targets(&duplicate_e2ee, &key, own_public, [hub_public], control_ip),
+            Err(Error::InvalidConfig("overlapping peer public key"))
+        ));
     }
 }
