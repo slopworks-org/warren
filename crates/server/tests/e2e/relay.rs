@@ -111,13 +111,8 @@ pub(super) fn observe_http(s: &Scenario, dir: &Path, router: &Netns, agent: &Age
     let remote = &peer.ip;
     let filter = format!("host {} and host {remote}", agent.addr);
     let hub = Capture::start(dir, None, &format!("wrs{}", s.tag), "hub", &filter);
-    // A userspace hub forwards in memory. This second capture also covers
-    // packets handed to the client's hub device, on either implementation.
-    let client = Capture::start(dir, Some(router), &agent.iface, "client-hub", &filter);
     let loopback = relayed.then(|| {
-        let route = String::from_utf8(router.exec(&["ip", "route", "get", remote]).stdout).unwrap();
-        let mesh = route.split_whitespace().skip_while(|w| *w != "dev").nth(1).unwrap();
-        let port: u16 = String::from_utf8(router.exec(&["wg", "show", mesh, "listen-port"]).stdout)
+        let port: u16 = String::from_utf8(router.exec(&["wg", "show", &agent.iface, "listen-port"]).stdout)
             .unwrap()
             .trim()
             .parse()
@@ -130,7 +125,6 @@ pub(super) fn observe_http(s: &Scenario, dir: &Path, router: &Netns, agent: &Age
     wait_for("the HTTP service to echo its unique canary", Duration::from_secs(30), || get(router, remote, &marker));
     let capture = outer.finish();
     assert_eq!(packets(&hub.finish(), &filter), 0, "plaintext on server hub");
-    assert_eq!(packets(&client.finish(), &filter), 0, "application sent to the hub WireGuard peer");
     if let Some((inner, port)) = loopback {
         check_capture(&capture, &inner.finish(), port, &marker, agent.addr.parse().unwrap(), remote.parse().unwrap());
     } else {
@@ -168,47 +162,65 @@ pub(super) fn enroll(s: &Scenario, dir: &Path, ns: &Netns, admin: &Client, bin: 
     TestPeer { id: d["id"].as_i64().unwrap(), ip: d["address"].as_str().unwrap().to_string(), iface, daemon }
 }
 
-fn force_hub(ns: &Netns, iface: &str, ip: &str) -> (String, String) {
+struct SavedPeers {
+    hub_key: String,
+    hub_ips: String,
+    e2ee_key: String,
+    e2ee_ips: String,
+}
+
+fn force_hub(ns: &Netns, iface: &str, peer_ip: &str, target_ip: &str) -> SavedPeers {
     let get = ns.exec(&["wg", "show", iface, "allowed-ips"]);
-    let line = String::from_utf8(get.stdout).unwrap();
-    let (key, ips) = line.trim().split_once(char::is_whitespace).unwrap();
-    let old = ips.split_whitespace().collect::<Vec<_>>().join(",");
-    ns.must(&["wg", "set", iface, "peer", key, "allowed-ips", &format!("{old},{ip}/32")]);
-    (key.to_owned(), old)
+    let output = String::from_utf8(get.stdout).unwrap();
+    let e2ee_cidr = format!("{peer_ip}/32");
+    let mut hub = None;
+    let mut e2ee = None;
+    for line in output.lines() {
+        let Some((key, ips)) = line.trim().split_once(char::is_whitespace) else { continue };
+        let joined = ips.split_whitespace().collect::<Vec<_>>().join(",");
+        if ips.split_whitespace().any(|ip| ip == e2ee_cidr) {
+            e2ee = Some((key.to_owned(), joined));
+        } else {
+            hub = Some((key.to_owned(), joined));
+        }
+    }
+    let (hub_key, hub_ips) = hub.expect("hub peer present");
+    let (e2ee_key, e2ee_ips) = e2ee.expect("e2ee peer present");
+    ns.must(&["wg", "set", iface, "peer", &hub_key, "allowed-ips", &format!("{hub_ips},{target_ip}/32")]);
+    SavedPeers { hub_key, hub_ips, e2ee_key, e2ee_ips }
+}
+
+fn restore_peers(ns: &Netns, iface: &str, saved: &SavedPeers) {
+    ns.must(&["wg", "set", iface, "peer", &saved.hub_key, "allowed-ips", &saved.hub_ips]);
+    ns.must(&["wg", "set", iface, "peer", &saved.e2ee_key, "allowed-ips", &saved.e2ee_ips]);
 }
 
 fn hub_rejects(dir: &Path, router: &Netns, agent: &Agent, remote: &Netns, peer: &TestPeer) {
-    let route = String::from_utf8(router.exec(&["ip", "route", "get", &peer.ip]).stdout).unwrap();
-    let mesh = route.split_whitespace().skip_while(|w| *w != "dev").nth(1).unwrap();
     let filter = format!("icmp and src {} and dst {}", agent.addr, peer.ip);
     let at_source = Capture::start(dir, Some(router), &agent.iface, "forced-source", &filter);
     let at_destination = Capture::start(dir, Some(remote), &peer.iface, "forced-destination", &filter);
-    // First remove only the OS pin. The hub's own cryptokey routing still excludes this IP.
-    router.must(&["ip", "route", "del", &format!("{}/32", peer.ip), "dev", mesh]);
-    assert!(!router.exec(&["ping", "-c", "1", "-W", "1", &peer.ip]).status.success());
-    // Deliberately misconfigure both clients. The destination would now accept
-    // a hub packet, so its empty capture proves the independent server policy.
-    let (key, ips) = force_hub(router, &agent.iface, &peer.ip);
-    let (other, old) = force_hub(remote, &peer.iface, &agent.addr);
+    // Deliberately misconfigure both clients so peer traffic routes through the hub
+    // peer instead of the E2EE peer. The empty destination capture proves the
+    // independent server hub policy refuses to forward peer-to-peer traffic.
+    let saved_router = force_hub(router, &agent.iface, &peer.ip, &peer.ip);
+    let saved_remote = force_hub(remote, &peer.iface, &agent.addr, &agent.addr);
     assert!(!router.exec(&["ping", "-c", "2", "-W", "1", &peer.ip]).status.success());
-    router.must(&["wg", "set", &agent.iface, "peer", &key, "allowed-ips", &ips]);
-    remote.must(&["wg", "set", &peer.iface, "peer", &other, "allowed-ips", &old]);
-    super::restore_mesh_route(router, mesh, &peer.ip, &agent.addr);
+    restore_peers(router, &agent.iface, &saved_router);
+    restore_peers(remote, &peer.iface, &saved_remote);
     assert!(packets(&at_source.finish(), &filter) > 0);
     assert_eq!(packets(&at_destination.finish(), &filter), 0);
 }
 
 fn cycle_mesh_during_unchanged_policy(dir: &Path, router: &Netns, agent: &Agent, peer: &TestPeer) {
     let route = String::from_utf8(router.exec(&["ip", "route", "get", &peer.ip]).stdout).unwrap();
-    let mesh = route.split_whitespace().skip_while(|w| *w != "dev").nth(1).unwrap();
-    assert!(mesh.starts_with("wm"));
-    let host = format!("{}/32", peer.ip);
-    let pinned = || {
-        let out = router.exec(&["ip", "-4", "route", "show", "exact", &host, "dev", mesh, "proto", "static"]);
+    let iface = route.split_whitespace().skip_while(|w| *w != "dev").nth(1).unwrap();
+    assert_eq!(iface, agent.iface);
+    let has_relay_mtu = || {
+        let out = router.exec(&["ip", "-o", "link", "show", "dev", &agent.iface]);
         assert!(out.status.success());
-        !out.stdout.is_empty()
+        String::from_utf8_lossy(&out.stdout).contains(&format!("mtu {} ", warren_proto::relay::MTU))
     };
-    assert!(pinned());
+    assert!(has_relay_mtu());
     let control = Capture::start(
         dir,
         Some(router),
@@ -216,12 +228,20 @@ fn cycle_mesh_during_unchanged_policy(dir: &Path, router: &Netns, agent: &Agent,
         "mesh-repair",
         &format!("tcp src port {}", warren_proto::DEFAULT_CTL_PORT),
     );
-    router.must(&["ip", "link", "set", mesh, "down"]);
-    assert!(!pinned());
-    router.must(&["ip", "link", "set", mesh, "up"]);
+    // Block control replies so a concurrent 304 cannot race with observing the lowered MTU.
+    let hold = format!(
+        "add table ip ctlhold; add chain ip ctlhold input {{ type filter hook input priority 0; }}; \
+         add rule ip ctlhold input tcp sport {} drop",
+        warren_proto::DEFAULT_CTL_PORT
+    );
+    router.must(&["nft", &hold]);
+    std::thread::sleep(Duration::from_millis(100));
+    router.must(&["ip", "link", "set", &agent.iface, "mtu", "1280"]);
+    assert!(!has_relay_mtu());
     let before_reply = fs::read(&control.path).unwrap().len();
-    wait_for("the peer host route and an unchanged control response", Duration::from_secs(55), || {
-        pinned()
+    router.must(&["nft", "delete table ip ctlhold"]);
+    wait_for("the interface MTU and an unchanged control response", Duration::from_secs(55), || {
+        has_relay_mtu()
             && String::from_utf8_lossy(&fs::read(&control.path).unwrap()[before_reply..])
                 .contains(" 304 Not Modified\r\n")
     });

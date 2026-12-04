@@ -863,7 +863,7 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
     let has_route = |ns: &Netns, iface: &str, addr: &str| {
         let out = ns.exec(&["ip", "route", "get", addr]);
         let route = String::from_utf8_lossy(&out.stdout);
-        !route.contains(&format!("dev {iface} ")) && route.contains("dev wm")
+        route.contains(&format!("dev {iface} ")) && !route.contains("dev wm")
     };
     let reach_nas = || {
         let out = router.exec(&["curl", "-s", "--max-time", "3", &format!("http://{nas_addr}:8000/lan")]);
@@ -909,11 +909,6 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
     relay::observe_http(s, dir, router, agent, &nas_peer, false);
     nas_peer.daemon.terminate();
     admin.ok("DELETE", &format!("/devices/{nas_id}"), None);
-}
-
-fn restore_mesh_route(ns: &Netns, iface: &str, destination: &str, source: &str) {
-    // Match the ownership metadata of routes installed by the real watcher.
-    ns.must(&["ip", "route", "replace", &format!("{destination}/32"), "dev", iface, "src", source, "proto", "static"]);
 }
 
 /// Device disable, an agent restart ("reboot") and revocation.
