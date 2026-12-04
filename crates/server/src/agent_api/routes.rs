@@ -24,21 +24,11 @@ pub(super) fn row(device: &Device) -> String {
     format!("{}\n", row.trim_end())
 }
 
-// Both ACL maps are sorted by (source, destination) and the pairs are disjoint.
+// Sorted by (source, destination) in the compiled ACL.
 fn destinations(snap: &Snapshot, source: Ipv4Addr, after: Option<Ipv4Addr>) -> impl Iterator<Item = &Device> {
     let start = after.map_or(Included((source, Ipv4Addr::UNSPECIFIED)), |ip| Excluded((source, ip)));
     let range = (start, Included((source, Ipv4Addr::BROADCAST)));
-    let mut all = snap.acl.all.range(range).peekable();
-    let mut ports = snap.acl.ports.range(range).map(|(pair, _)| pair).peekable();
-    std::iter::from_fn(move || {
-        let next = match (all.peek(), ports.peek()) {
-            (Some(a), Some(b)) if b < a => ports.next(),
-            (Some(_), _) => all.next(),
-            (None, _) => ports.next(),
-        };
-        next.map(|(_, ip)| ip)
-    })
-    .filter_map(|ip| snap.active_device_at(*ip))
+    snap.acl.all.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip))
 }
 
 pub(super) struct Page {

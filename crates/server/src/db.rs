@@ -5,7 +5,7 @@
 //! keeps memory flat. Roles carry a list of permission names, so new roles are
 //! new rows, not a schema change.
 
-use crate::acl::{PortSpec, Subject};
+use crate::acl::Subject;
 use crate::util::now;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -365,26 +365,19 @@ fn enum_from<T: for<'de> Deserialize<'de>>(s: &str, col: &'static str) -> DbResu
     serde_json::from_value(serde_json::Value::String(s.to_string())).map_err(|_| DbError::Corrupt(col))
 }
 
-/// An administrator ACL rule.
+/// A symmetric administrator ACL rule.
 #[derive(Clone, Debug, Serialize)]
 pub struct AclRuleRow {
     /// Row id.
     pub id: i64,
-    /// Source subject.
+    /// First subject.
     pub src: Subject,
-    /// Destination subject.
+    /// Second subject.
     pub dst: Subject,
-    /// Allowed ports; empty for all traffic. Serialized as `tcp:22,udp:53`.
-    #[serde(serialize_with = "ports_text")]
-    pub ports: Vec<PortSpec>,
     /// Free-form note.
     pub description: String,
     /// Creation time.
     pub created_at: i64,
-}
-
-fn ports_text<S: serde::Serializer>(ports: &[PortSpec], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&PortSpec::format_list(ports))
 }
 
 /// An audit log entry.
@@ -758,6 +751,10 @@ impl Db {
             )?;
         }
         tx.execute_batch("DROP TABLE IF EXISTS resource_grants; DROP TABLE IF EXISTS resources;")?;
+        let count = tx.execute("DELETE FROM acl_rules WHERE ports != ''", [])?;
+        if count > 0 {
+            tracing::warn!(count, "removed legacy port-scoped ACL rules during migration");
+        }
         let roles = collect(&tx, "SELECT id, permissions FROM roles", [], |r| {
             Ok((r.get::<_, String>(0)?, role_permissions(&r.get::<_, String>(1)?)?))
         })?;
@@ -1493,30 +1490,28 @@ impl Db {
     // ---- ACL rules ----
 
     fn read_acl_rules(c: &Connection) -> DbResult<Vec<AclRuleRow>> {
-        collect(c, "SELECT id, src, dst, ports, description, created_at FROM acl_rules ORDER BY id", [], |r| {
+        collect(c, "SELECT id, src, dst, description, created_at FROM acl_rules ORDER BY id", [], |r| {
             let src: String = r.get(1)?;
             let dst: String = r.get(2)?;
             Ok(AclRuleRow {
                 id: r.get(0)?,
                 src: src.parse().map_err(|_| DbError::Corrupt("acl_rules.src"))?,
                 dst: dst.parse().map_err(|_| DbError::Corrupt("acl_rules.dst"))?,
-                ports: PortSpec::parse_list(&r.get::<_, String>(3)?)
-                    .map_err(|_| DbError::Corrupt("acl_rules.ports"))?,
-                description: r.get(4)?,
-                created_at: r.get(5)?,
+                description: r.get(3)?,
+                created_at: r.get(4)?,
             })
         })
     }
 
-    /// Adds an ACL rule.
+    /// Adds a symmetric ACL rule.
     ///
     /// # Errors
     /// On database failure.
-    pub fn create_acl_rule(&self, src: Subject, dst: Subject, ports: &[PortSpec], description: &str) -> DbResult<i64> {
+    pub fn create_acl_rule(&self, src: Subject, dst: Subject, description: &str) -> DbResult<i64> {
         let c = self.c();
         c.execute(
-            "INSERT INTO acl_rules (src, dst, ports, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![src.to_string(), dst.to_string(), PortSpec::format_list(ports), description, now()],
+            "INSERT INTO acl_rules (src, dst, description, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![src.to_string(), dst.to_string(), description, now()],
         )?;
         Ok(c.last_insert_rowid())
     }
@@ -1820,9 +1815,7 @@ mod tests {
     fn migrating_legacy_db_drops_resources_and_stale_role_perms() {
         let (db, u) = db_with_user();
         let device_id = db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Manual).unwrap();
-        let acl_id = db
-            .create_acl_rule(Subject::Any, Subject::User(u.id), &PortSpec::parse_list("tcp:80").unwrap(), "allow http")
-            .unwrap();
+        let acl_id = db.create_acl_rule(Subject::Any, Subject::User(u.id), "allow http").unwrap();
         let conn = db.conn.into_inner().unwrap();
         conn.execute_batch(
             "CREATE TABLE resources (

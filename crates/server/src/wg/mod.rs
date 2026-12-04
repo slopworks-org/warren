@@ -12,7 +12,7 @@ mod packet;
 #[cfg(target_os = "linux")]
 mod userspace;
 
-use crate::acl::{Acl, PROTO_TCP, PROTO_UDP};
+use crate::acl::Acl;
 use crate::config::{Net4, WgBackendKind};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -200,14 +200,6 @@ impl Backend {
     }
 }
 
-fn proto_name(p: u8) -> &'static str {
-    match p {
-        PROTO_TCP => "tcp",
-        PROTO_UDP => "udp",
-        _ => "0",
-    }
-}
-
 /// Renders the ACL as an nftables script that atomically replaces the
 /// `inet warren` table. Traffic between devices through `iface` is dropped
 /// unless allowed; replies pass through connection tracking.
@@ -231,19 +223,6 @@ pub fn nft_ruleset(iface: &str, acl: &Acl) -> String {
         s,
         "  }}\n  set allow_port {{\n    type ipv4_addr . ipv4_addr . inet_proto . inet_service\n    flags interval"
     );
-    let ports: Vec<String> = acl
-        .ports
-        .iter()
-        .flat_map(|((a, b), specs)| {
-            specs.iter().map(move |p| {
-                let range = if p.from == p.to { p.from.to_string() } else { format!("{}-{}", p.from, p.to) };
-                format!("{a} . {b} . {} . {range}", proto_name(p.proto))
-            })
-        })
-        .collect();
-    if !ports.is_empty() {
-        let _ = writeln!(s, "    elements = {{ {} }}", ports.join(", "));
-    }
     let _ = writeln!(
         s,
         "  }}\n  chain forward {{\n    type filter hook forward priority filter - 1; policy accept;\n    \
@@ -260,28 +239,25 @@ pub fn nft_ruleset(iface: &str, acl: &Acl) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acl::{Node, PortSpec, Rule, Subject};
+    use crate::acl::{Node, Rule, Subject};
 
     #[test]
-    fn nft_ruleset_lists_pairs_and_ports() {
+    fn nft_ruleset_lists_pairs() {
         let ip = |n| Ipv4Addr::new(10, 77, 0, n);
         let nodes = [
             Node { device: 1, user: 1, ip: ip(2), groups: [1].into() },
             Node { device: 2, user: 1, ip: ip(3), groups: [1].into() },
             Node { device: 3, user: 2, ip: ip(4), groups: [2].into() },
         ];
-        let rules = [Rule {
-            src: Subject::Device(3),
-            dst: Subject::Device(1),
-            ports: PortSpec::parse_list("tcp:22-23").unwrap(),
-        }];
+        let rules = [Rule { src: Subject::Device(3), dst: Subject::Device(1) }];
         let mut acl = Acl::compile(&nodes, &rules);
         acl.e2ee.extend([(ip(2), ip(3)), (ip(3), ip(2))]);
         let s = nft_ruleset("warren0", &acl);
         assert!(s.find("@e2ee counter drop").unwrap() < s.find("ct state established").unwrap());
         assert!(s.starts_with("table inet warren\ndelete table inet warren\n"));
         assert!(s.contains("elements = { 10.77.0.2 . 10.77.0.3, 10.77.0.3 . 10.77.0.2 }"));
-        assert!(s.contains("elements = { 10.77.0.4 . 10.77.0.2 . tcp . 22-23 }"));
+        assert!(s.contains("10.77.0.4 . 10.77.0.2"));
+        assert!(s.contains("10.77.0.2 . 10.77.0.4"));
         assert!(s.contains("iifname \"warren0\" drop"));
         let empty = nft_ruleset("warren0", &Acl::default());
         assert!(!empty.contains("elements"), "empty sets must not list elements");

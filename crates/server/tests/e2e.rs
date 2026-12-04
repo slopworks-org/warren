@@ -794,11 +794,9 @@ fn check_agentless_and_acl(s: &Scenario, dir: &Path, admin: &Client, bob: &Clien
         bob.ok("GET", "/devices", None)[0]["online"] == json!(true)
     });
     assert!(!reach_agent(), "devices of different users must not see each other");
-    let rule = json!({ "src": format!("user:{bob_id}"), "dst": format!("device:{}", agent.id), "ports": "tcp:8000" });
+    let rule = json!({ "src": format!("user:{bob_id}"), "dst": format!("device:{}", agent.id) });
     admin.ok("POST", "/acl", Some(rule));
     wait_for("the ACL rule to apply", Duration::from_secs(10), reach_agent);
-    let other_port = manual_ns.exec(&["curl", "-s", "--max-time", "3", &format!("http://{}:8001/", agent.addr)]);
-    assert!(other_port.stdout.is_empty(), "only the allowed port is open");
 }
 
 /// A second agent behind the first one, which acts as a NAT router, talks

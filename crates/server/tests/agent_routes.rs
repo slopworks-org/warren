@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 use warren_proto::{AgentConfig, CONFIG_PATH, Kv, codec};
-use warren_server::acl::{PortSpec, Subject};
+use warren_server::acl::Subject;
 use warren_server::agent_api::control_router;
 use warren_server::config::{Config, TlsMode};
 use warren_server::db::{Db, DeviceKind};
@@ -200,7 +200,7 @@ fn rows(reply: &Kv) -> Vec<(&str, &str, &str)> {
 }
 
 #[tokio::test]
-async fn route_display_follows_directional_acl_and_live_device_state() {
+async fn route_display_follows_symmetric_acl_and_live_device_state() {
     let state = state();
     let db = &state.db;
     let owner = db.create_user("owner", "unused", "user").unwrap().id;
@@ -208,16 +208,15 @@ async fn route_display_follows_directional_acl_and_live_device_state() {
     let blocked = db.create_user("blocked", "unused", "user").unwrap().id;
     let phone = device(&state, owner, "Phone", 2);
     let nas = device(&state, owner, "Home NAS", 3);
-    let port_only = device(&state, other, "SSH host", 4);
-    let reverse = device(&state, other, "Reverse only", 5);
+    let peer_a = device(&state, other, "Peer A", 4);
+    let peer_b = device(&state, other, "Symmetric peer", 5);
     let disabled = device(&state, owner, "Disabled", 6);
     let blocked_peer = device(&state, blocked, "Blocked owner", 7);
     db.update_device(disabled, None, Some(false)).unwrap();
     db.update_user(blocked, None, Some(true)).unwrap();
-    let scope = PortSpec::parse_list("tcp:22").unwrap();
-    let rule = db.create_acl_rule(Subject::Device(phone), Subject::Device(port_only), &scope, "SSH").unwrap();
-    db.create_acl_rule(Subject::Device(reverse), Subject::Device(phone), &[], "Reverse only").unwrap();
-    db.create_acl_rule(Subject::Device(phone), Subject::Device(blocked_peer), &[], "Blocked").unwrap();
+    let rule = db.create_acl_rule(Subject::Device(phone), Subject::Device(peer_a), "Peer A").unwrap();
+    let sym_rule = db.create_acl_rule(Subject::Device(peer_b), Subject::Device(phone), "Symmetric peer").unwrap();
+    db.create_acl_rule(Subject::Device(phone), Subject::Device(blocked_peer), "Blocked").unwrap();
     state.rebuild().unwrap();
     let router = control_router(state.clone());
 
@@ -226,7 +225,7 @@ async fn route_display_follows_directional_acl_and_live_device_state() {
     let peers = rows(&display);
     assert_eq!(
         peers.iter().map(|&(_, address, name)| (address, name)).collect::<Vec<_>>(),
-        [("10.77.0.3", "Home NAS"), ("10.77.0.4", "SSH host"),]
+        [("10.77.0.3", "Home NAS"), ("10.77.0.4", "Peer A"), ("10.77.0.5", "Symmetric peer")]
     );
     assert_eq!(legacy.get("route_peers"), None);
     let small = request(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT).await;
@@ -239,9 +238,8 @@ async fn route_display_follows_directional_acl_and_live_device_state() {
     assert_eq!(actual, expected);
     assert_eq!(actual.lan_peers, []);
     let acl = &state.snapshot().acl;
-    assert!(acl.allows(ip(2), ip(4), 6, Some(22)));
-    assert!(!acl.allows(ip(2), ip(4), 6, Some(80)));
-    assert!(!acl.allows(ip(2), ip(5), 6, Some(22)));
+    assert!(acl.allows(ip(2), ip(4)) && acl.allows(ip(4), ip(2)));
+    assert!(acl.allows(ip(2), ip(5)) && acl.allows(ip(5), ip(2)));
     assert_eq!(poll(&router, 6, "route_peers=1", StatusCode::FORBIDDEN).await.get("route_peers"), None);
     assert_eq!(poll(&router, 7, "route_peers=1", StatusCode::FORBIDDEN).await.get("route_peers"), None);
 
@@ -257,6 +255,7 @@ async fn route_display_follows_directional_acl_and_live_device_state() {
     };
     assert!(!returned_before_edit, "unchanged long poll returned before the ACL edit");
     db.delete_acl_rule(rule).unwrap();
+    db.delete_acl_rule(sym_rule).unwrap();
     db.update_device(nas, Some("Renamed NAS"), None).unwrap();
     state.rebuild().unwrap();
     let changed = tokio::time::timeout(std::time::Duration::from_secs(1), pending).await.unwrap();
@@ -366,16 +365,15 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
     let denied = db.create_user("denied", "unused", "user").unwrap().id;
     let phone = device(&state, owner, "Phone", 2);
     let stranger = device(&state, denied, "Never visible", 270);
-    let scope = PortSpec::parse_list("tcp:22").unwrap();
-    let mut port_rules = std::collections::HashMap::new();
+    let mut extra_rules = std::collections::HashMap::new();
     for host in (3..270).rev() {
         let name = format!("peer-{host} {}", "🖥".repeat(64));
         if host % 2 == 0 {
             device(&state, owner, &name, host);
         } else {
             let id = device(&state, ports, &name, host);
-            let rule = db.create_acl_rule(Subject::Device(phone), Subject::Device(id), &scope, "").unwrap();
-            port_rules.insert(host, (id, rule));
+            let rule = db.create_acl_rule(Subject::Device(phone), Subject::Device(id), "").unwrap();
+            extra_rules.insert(host, (id, rule));
         }
     }
     state.rebuild().unwrap();
@@ -399,11 +397,11 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
         assert!(name.starts_with(&format!("peer-{host} ")));
         assert_eq!(name.chars().count(), 64);
     }
-    assert!(state.snapshot().acl.allows(ip(2), ip(267), 6, Some(22)));
-    assert!(!state.snapshot().acl.allows(ip(2), ip(267), 6, Some(80)));
+    assert!(state.snapshot().acl.allows(ip(2), ip(267)));
+    assert!(state.snapshot().acl.allows(ip(267), ip(2)));
 
     // Revoke a peer on the tail while the old first page is in flight.
-    db.delete_acl_rule(port_rules[&269].1).unwrap();
+    db.delete_acl_rule(extra_rules[&269].1).unwrap();
     state.rebuild().unwrap();
     let conflict = request(&router, 2, &first_path, StatusCode::CONFLICT, PAGE_LIMIT).await;
     assert_eq!(conflict.get_all("route_peer").count(), 0);
@@ -412,7 +410,7 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
     assert_eq!(rows(&changed), rows(&first));
 
     // Also remove a peer already read from the first page.
-    db.delete_device(port_rules[&3].0).unwrap();
+    db.delete_device(extra_rules[&3].0).unwrap();
     state.rebuild().unwrap();
     let fresh = request(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT + 1024).await;
     let fresh_rest = enumerate(&router, &fresh).await;
