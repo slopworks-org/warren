@@ -7,6 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use http::header::AUTHORIZATION;
 use http::{Request, Response, StatusCode};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,14 +22,19 @@ use warren_server::state::AppState;
 use warren_server::tls::CertStore;
 use warren_server::update::Release;
 use warren_server::util::sha256_hex;
-use warren_server::wg::Backend;
+use warren_server::wg::{Backend, PeerStats};
 
-fn state() -> Arc<AppState> {
-    let config =
-        Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'\n[wireguard]\nlan_peers = false")
-            .unwrap();
+fn state_with(lan_peers: bool) -> Arc<AppState> {
+    let config = Config::from_toml(&format!(
+        "domain = 'warren.test'\n[tls]\nmode = 'self-signed'\n[wireguard]\nlan_peers = {lan_peers}"
+    ))
+    .unwrap();
     let certs = Arc::new(CertStore::new(TlsMode::SelfSigned, PathBuf::new(), config.admin_host(), None, None).unwrap());
     Arc::new(AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None))
+}
+
+fn state() -> Arc<AppState> {
+    state_with(false)
 }
 
 fn ip(host: u16) -> Ipv4Addr {
@@ -85,15 +91,15 @@ async fn update_requests_are_per_device_and_require_current_local_consent() {
             .unwrap();
         admin.clone().oneshot(req)
     };
-    let legacy = "agent=0.4.0";
-    let off = "agent=0.4.0&remote_updates=0";
-    let on = "agent=0.4.0&remote_updates=1";
-    for query in [legacy, off] {
+    let legacy = format!("{E2EE_POLL}&agent=0.4.0");
+    let off = format!("{E2EE_POLL}&agent=0.4.0&remote_updates=0");
+    let on = format!("{E2EE_POLL}&agent=0.4.0&remote_updates=1");
+    for query in [&legacy, &off] {
         assert!(poll(&control, 2, query, StatusCode::OK).await.get("update").is_none());
         assert_eq!(request_update(first, "owner-secret").await.unwrap().status(), StatusCode::CONFLICT);
     }
-    let cfg = poll(&control, 2, on, StatusCode::OK).await;
-    poll(&control, 3, on, StatusCode::OK).await;
+    let cfg = poll(&control, 2, &on, StatusCode::OK).await;
+    poll(&control, 3, &on, StatusCode::OK).await;
     assert_eq!(request_update(first, "other-secret").await.unwrap().status(), StatusCode::NOT_FOUND);
     let query = format!("{on}&v={}&wait=30", cfg.req("version").unwrap());
     let waiting = poll(&control, 2, &query, StatusCode::OK);
@@ -109,17 +115,17 @@ async fn update_requests_are_per_device_and_require_current_local_consent() {
     assert_eq!(request_update(first, "owner-secret").await.unwrap().status(), StatusCode::OK);
     let audit = state.db.audit_page(Some(owner), None, 50).unwrap();
     assert_eq!(audit.iter().filter(|entry| entry.action == "device.update.request").count(), 1);
-    assert!(poll(&control, 3, on, StatusCode::OK).await.get("update").is_none());
+    assert!(poll(&control, 3, &on, StatusCode::OK).await.get("update").is_none());
     assert!(state.db.device(second).unwrap().unwrap().update_target.is_none());
 
     // A device that revokes consent drops its queued update on its next poll.
-    assert!(poll(&control, 2, off, StatusCode::OK).await.get("update").is_none());
+    assert!(poll(&control, 2, &off, StatusCode::OK).await.get("update").is_none());
     let device = state.db.device(first).unwrap().unwrap();
     assert_eq!((device.remote_updates, device.update_target), (Some(false), None));
     assert_eq!(request_update(first, "owner-secret").await.unwrap().status(), StatusCode::CONFLICT);
-    poll(&control, 2, on, StatusCode::OK).await;
+    poll(&control, 2, &on, StatusCode::OK).await;
     assert_eq!(request_update(first, "owner-secret").await.unwrap().status(), StatusCode::OK);
-    let updated = poll(&control, 2, "agent=9.0.0&remote_updates=1", StatusCode::OK).await;
+    let updated = poll(&control, 2, &format!("{E2EE_POLL}&agent=9.0.0&remote_updates=1"), StatusCode::OK).await;
     assert!(updated.get("update").is_none());
     assert!(state.db.device(first).unwrap().unwrap().update_target.is_none());
 
@@ -163,7 +169,7 @@ async fn changing_the_channel_clears_queued_targets_and_uses_the_new_catalog() {
                 .unwrap(),
         )
     };
-    let report = |version, channel| format!("agent={version}&remote_updates=1&update_channel={channel}");
+    let report = |version, channel| format!("{E2EE_POLL}&agent={version}&remote_updates=1&update_channel={channel}");
     let on_main = report("0.4.0", "main");
     poll(&control, 2, &on_main, StatusCode::OK).await;
     let device = state.db.device(id).unwrap().unwrap();
@@ -217,19 +223,19 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
     state.rebuild().unwrap();
     let router = control_router(state.clone());
 
-    let legacy = poll(&router, 2, "", StatusCode::OK).await;
-    let display = poll(&router, 2, "route_peers=1", StatusCode::OK).await;
+    let base = poll(&router, 2, E2EE_POLL, StatusCode::OK).await;
+    let display = poll(&router, 2, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::OK).await;
     let peers = rows(&display);
     assert_eq!(
         peers.iter().map(|&(_, address, name)| (address, name)).collect::<Vec<_>>(),
         [("10.77.0.3", "Home NAS"), ("10.77.0.4", "Peer A"), ("10.77.0.5", "Symmetric peer")]
     );
-    assert_eq!(legacy.get("route_peers"), None);
+    assert_eq!(base.get("route_peers"), None);
     let small = request(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT).await;
     assert_eq!(small.get("route_next"), Some("end"));
     assert_eq!(rows(&small), peers);
     let mut actual = AgentConfig::from_kv(&display).unwrap();
-    let expected = AgentConfig::from_kv(&legacy).unwrap();
+    let expected = AgentConfig::from_kv(&base).unwrap();
     assert_ne!(actual.version, expected.version);
     actual.version = expected.version;
     assert_eq!(actual, expected);
@@ -237,12 +243,18 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
     let acl = &state.snapshot().acl;
     assert!(acl.allows(ip(2), ip(4)) && acl.allows(ip(4), ip(2)));
     assert!(acl.allows(ip(2), ip(5)) && acl.allows(ip(5), ip(2)));
-    assert_eq!(poll(&router, 6, "route_peers=1", StatusCode::FORBIDDEN).await.get("route_peers"), None);
-    assert_eq!(poll(&router, 7, "route_peers=1", StatusCode::FORBIDDEN).await.get("route_peers"), None);
+    assert_eq!(
+        poll(&router, 6, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::FORBIDDEN).await.get("route_peers"),
+        None
+    );
+    assert_eq!(
+        poll(&router, 7, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::FORBIDDEN).await.get("route_peers"),
+        None
+    );
 
     let version = display.req("version").unwrap();
-    poll(&router, 2, &format!("route_peers=1&v={version}"), StatusCode::NOT_MODIFIED).await;
-    let query = format!("route_peers=1&v={version}&wait=30");
+    poll(&router, 2, &format!("{E2EE_POLL}&route_peers=1&v={version}"), StatusCode::NOT_MODIFIED).await;
+    let query = format!("{E2EE_POLL}&route_peers=1&v={version}&wait=30");
     let pending = poll(&router, 2, &query, StatusCode::OK);
     tokio::pin!(pending);
     let returned_before_edit = tokio::select! {
@@ -260,9 +272,9 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
 
     db.delete_device(nas).unwrap();
     state.rebuild().unwrap();
-    let query = format!("route_peers=1&v={}", changed.req("version").unwrap());
+    let query = format!("{E2EE_POLL}&route_peers=1&v={}", changed.req("version").unwrap());
     assert_eq!(rows(&poll(&router, 2, &query, StatusCode::OK).await), []);
-    poll(&router, 2, &format!("v={}", legacy.req("version").unwrap()), StatusCode::NOT_MODIFIED).await;
+    poll(&router, 2, &format!("{E2EE_POLL}&v={}", base.req("version").unwrap()), StatusCode::OK).await;
 }
 
 #[tokio::test]
@@ -276,7 +288,7 @@ async fn route_display_is_bounded_and_ordered() {
     }
     state.rebuild().unwrap();
     let router = control_router(state);
-    let reply = poll(&router, 2, "route_peers=1", StatusCode::OK).await;
+    let reply = poll(&router, 2, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::OK).await;
     let peers = rows(&reply);
     assert_eq!(peers.len(), 256);
     for (host, (_, address, name)) in (3..).zip(peers) {
@@ -291,8 +303,10 @@ async fn route_display_is_bounded_and_ordered() {
     assert_eq!(rows(&rest[0].1).last().unwrap().1, ip(269).to_string());
 }
 
-const PAGED_CONFIG: &str = "/agent/v1/config?route_peers=1&route_pages=true";
+const PAGED_CONFIG: &str =
+    "/agent/v1/config?e2ee=1&session=0123456789abcdef0123456789abcdef&route_peers=1&route_pages=true";
 const PAGE_LIMIT: usize = 64 * 1024;
+const CONFIG_LIMIT: usize = 256 * 1024;
 
 fn continuation(page: &Kv) -> String {
     let revision = page.req("route_revision").unwrap();
@@ -318,14 +332,13 @@ async fn enumerate(router: &Router, first: &Kv) -> Vec<(String, Kv)> {
 
 #[tokio::test]
 async fn config_without_room_for_a_row_can_start_on_the_routes_endpoint() {
-    const CONFIG_LIMIT: usize = 256 * 1024;
     let state = state();
     let owner = state.db.create_user("owner", "unused", "user").unwrap().id;
     let phone = device(&state, owner, "Phone", 2);
     device(&state, owner, &"🖥".repeat(64), 3);
     state.rebuild().unwrap();
     let router = control_router(state.clone());
-    let base = poll(&router, 2, "", StatusCode::OK).await;
+    let base = poll(&router, 2, E2EE_POLL, StatusCode::OK).await;
     // Simulate a base config whose payload already takes most of the budget.
     let name = "x".repeat(CONFIG_LIMIT - base.encode().len() - 180);
     state.db.update_device(phone, Some(&name), None).unwrap();
@@ -375,7 +388,7 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
     }
     state.rebuild().unwrap();
     let router = control_router(state.clone());
-    let first = request(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT + 1024).await;
+    let first = request(&router, 2, PAGED_CONFIG, StatusCode::OK, CONFIG_LIMIT).await;
     assert_eq!(first.get("route_peers"), Some("2"));
     assert!(first.encode().len() >= PAGE_LIMIT - 320, "the first page must run out of bytes before rows");
     assert!(rows(&first).len() < 256);
@@ -402,14 +415,14 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
     state.rebuild().unwrap();
     let conflict = request(&router, 2, &first_path, StatusCode::CONFLICT, PAGE_LIMIT).await;
     assert_eq!(conflict.get_all("route_peer").count(), 0);
-    let changed = request(&router, 2, &unchanged, StatusCode::OK, PAGE_LIMIT + 1024).await;
+    let changed = request(&router, 2, &unchanged, StatusCode::OK, CONFIG_LIMIT).await;
     assert_ne!(changed.get("route_revision"), first.get("route_revision"));
     assert_eq!(rows(&changed), rows(&first));
 
     // Also remove a peer already read from the first page.
     db.delete_device(extra_rules[&3].0).unwrap();
     state.rebuild().unwrap();
-    let fresh = request(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT + 1024).await;
+    let fresh = request(&router, 2, PAGED_CONFIG, StatusCode::OK, CONFIG_LIMIT).await;
     let fresh_rest = enumerate(&router, &fresh).await;
     let hosts = std::iter::once(&fresh)
         .chain(fresh_rest.iter().map(|(_, page)| page))
@@ -449,17 +462,16 @@ async fn paged_route_directory_rechecks_acl_and_covers_the_entire_revision() {
 const E2EE_POLL: &str = "e2ee=1&session=0123456789abcdef0123456789abcdef";
 
 #[tokio::test]
-async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_credentials() {
+async fn all_peers_require_e2ee_and_hub_collision_is_excluded() {
     let mut state = state();
     let user = state.db.create_user("owner", "unused", "user").unwrap();
     let new = |n: u8| state.db.create_device(user.id, "agent", &codec::encode_key(&[n; 32]), ip(u16::from(n))).unwrap();
     let a = new(2);
     let b = new(3);
     let future_hub = codec::encode_key(&x25519_dalek::x25519([17; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
-    let collision = state.db.create_device(user.id, "old hub collision", &future_hub, ip(5)).unwrap();
+    let _collision = state.db.create_device(user.id, "old hub collision", &future_hub, ip(5)).unwrap();
     state.rebuild().unwrap();
     poll(&control_router(Arc::clone(&state)), 5, E2EE_POLL, StatusCode::OK).await;
-    assert!(state.db.device(collision).unwrap().unwrap().e2ee);
     Arc::get_mut(&mut state).unwrap().server_public_key = future_hub;
     state.rebuild().unwrap();
     let control = control_router(Arc::clone(&state));
@@ -470,24 +482,24 @@ async fn negotiated_peer_policy_survives_rebuilds_and_never_issues_manual_creden
     {
         poll(&control, 2, query, StatusCode::BAD_REQUEST).await;
     }
-    assert!(!state.db.device(a).unwrap().unwrap().e2ee);
+    for query in ["", "agent=old", "e2ee=0&session=0123456789abcdef0123456789abcdef"] {
+        poll(&control, 2, query, StatusCode::UPGRADE_REQUIRED).await;
+    }
     let config = live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await);
-    assert_eq!(config.relay.unwrap().peers, []);
-    assert!(live(poll(&control, 3, "agent=old", StatusCode::OK).await).relay.is_none());
+    assert_eq!(config.peers[0].allowed_ips, ["10.77.0.0/16"]);
+    assert_eq!(config.lan_peers, []);
+    let mine = config.relay.unwrap();
+    assert_eq!(mine.hub_ips, Vec::<Ipv4Addr>::new());
+    assert_eq!(mine.peers.len(), 1);
+    assert_eq!(mine.peers[0].allowed_ips, ["10.77.0.3/32"]);
     let other = live(poll(&control, 3, E2EE_POLL, StatusCode::OK).await).relay.unwrap();
     assert_eq!(other.peers[0].allowed_ips, ["10.77.0.2/32"]);
     assert_eq!(other.peers[0].endpoint, "", "remote peer without LAN");
     assert_eq!(other.hub_ips, Vec::<Ipv4Addr>::new());
-    // Ordinary probes and restarts of the snapshot cannot negotiate a downgrade.
-    poll(&control, 2, "agent=old", StatusCode::UPGRADE_REQUIRED).await;
-    state.rebuild().unwrap();
-    assert!(state.snapshot().acl.e2ee.contains(&(ip(2), ip(3))));
-    let mine = live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await).relay.unwrap();
     assert_ne!(mine.secret, other.secret);
+    assert!(state.snapshot().acl.e2ee.contains(&(ip(2), ip(3))));
     let d = state.db.device(a).unwrap().unwrap();
-    assert!(d.e2ee);
     assert_eq!(state.device_view(&state.snapshot(), &d).e2ee_peer_count, 1);
-    assert!(state.agent_config(&state.snapshot(), &d).relay.is_none());
     state.db.set_device_groups(b, user.id, &[]).unwrap();
     state.rebuild().unwrap();
     assert_eq!(live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await).relay.unwrap().peers, []);
@@ -522,4 +534,42 @@ async fn only_a_fresh_poll_reissues_an_evicted_credential_after_reenable() {
     assert_ne!(fresh.req("version").unwrap(), original.req("version").unwrap());
     let query = format!("{E2EE_POLL}&v={}", fresh.req("version").unwrap());
     poll(&control, 2, &query, StatusCode::NOT_MODIFIED).await;
+}
+
+#[tokio::test]
+async fn lan_report_accepts_direct_port_without_mesh_or_legacy_port() {
+    let state = state_with(true);
+    let user = state.db.create_user("owner", "unused", "user").unwrap();
+    let a = state.db.create_device(user.id, "a", &codec::encode_key(&[2; 32]), ip(2)).unwrap();
+    let b = state.db.create_device(user.id, "b", &codec::encode_key(&[3; 32]), ip(3)).unwrap();
+    state.rebuild().unwrap();
+    state.record_peer_stats(HashMap::from([
+        (a, PeerStats { endpoint: Some("203.0.113.5:51820".parse().unwrap()), ..PeerStats::default() }),
+        (b, PeerStats { endpoint: Some("203.0.113.5:51821".parse().unwrap()), ..PeerStats::default() }),
+    ]));
+    let control = control_router(Arc::clone(&state));
+    // Verify direct_port alone (without mesh=2 or port=...) records a LAN report.
+    poll(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&lan=192.168.1.10/24&direct_port=41001"), StatusCode::OK).await;
+    let cfg_b = AgentConfig::from_kv(
+        &poll(
+            &control,
+            3,
+            &format!("{E2EE_POLL}&agent=0.4.0&mesh=2&port=41002&direct_port=41002&lan=192.168.1.11/24"),
+            StatusCode::OK,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(cfg_b.lan_peers, []);
+    let relay_b = cfg_b.relay.unwrap();
+    assert_eq!(relay_b.hub_ips, Vec::<Ipv4Addr>::new());
+    assert_eq!(relay_b.peers.len(), 1);
+    assert_eq!(relay_b.peers[0].endpoint, "192.168.1.10:41001");
+
+    let cfg_a = AgentConfig::from_kv(&poll(&control, 2, E2EE_POLL, StatusCode::OK).await).unwrap();
+    assert_eq!(cfg_a.lan_peers, []);
+    let relay_a = cfg_a.relay.unwrap();
+    assert_eq!(relay_a.hub_ips, Vec::<Ipv4Addr>::new());
+    assert_eq!(relay_a.peers.len(), 1);
+    assert_eq!(relay_a.peers[0].endpoint, "192.168.1.11:41002");
 }

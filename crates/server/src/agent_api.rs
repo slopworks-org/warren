@@ -119,24 +119,17 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
         clean_name(&token.name).or_else(|| kv.get("name").and_then(clean_name)).unwrap_or_else(|| "device".to_string());
 
     let sign = |device: &crate::db::Device| {
-        let mut receipt = if resumable || device.e2ee {
-            state.enrollment_config(device)
-        } else {
-            state.agent_config(&state.snapshot(), device)
-        }
-        .to_kv();
+        let mut receipt = state.enrollment_config(device).to_kv();
         if resumable {
             receipt.push("resume", "1");
         }
-        if device.e2ee {
-            receipt.push("e2ee", "1");
-        }
+        receipt.push("e2ee", "1");
         register::sign_reply(&token.secret, nonce, &mut receipt);
         receipt.encode()
     };
     let created = state.allocate(|addr| {
         let receipt = request_hash.as_deref().map(|request_hash| ReceiptSigner { request_hash, sign: &sign });
-        state.db.register_device_inner(token_id, &name, pubkey, addr, kv.get("e2ee") == Some("1"), receipt)
+        state.db.register_device_inner(token_id, &name, pubkey, addr, receipt)
     });
     let id = match created {
         Ok(Some(id)) => id,
@@ -241,7 +234,7 @@ fn route_display(snap: &Snapshot, source: Ipv4Addr, budget: usize) -> String {
     }
     let mut display = MARKER.to_string();
     let range = (source, Ipv4Addr::UNSPECIFIED)..=(source, Ipv4Addr::BROADCAST);
-    let peers = snap.acl.all.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip));
+    let peers = snap.acl.e2ee.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip));
     for device in peers.take(MAX_ROUTE_PEERS) {
         let row = routes::row(device);
         if display.len() + row.len() > budget {
@@ -257,10 +250,9 @@ fn config_body(
     snap: &Snapshot,
     device: &Device,
     q: &PollQuery,
-    credential: Option<[u8; 32]>,
+    secret: [u8; 32],
 ) -> (u64, String, Option<HeaderValue>) {
-    let mut cfg = credential
-        .map_or_else(|| state.agent_config(snap, device), |secret| state.encrypted_config(snap, device, secret));
+    let mut cfg = state.encrypted_config(snap, device, secret);
     if let Some((true, generation)) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
@@ -313,22 +305,13 @@ async fn config(
         return error(StatusCode::FORBIDDEN, "unknown device");
     };
     let (id, key) = (device.id, device.public_key.clone());
-    let client = if q.e2ee == 1 {
-        let Some(token) = codec::hex_decode(&q.session).and_then(|v| v.try_into().ok()) else {
-            return error(StatusCode::BAD_REQUEST, "invalid relay session");
-        };
-        if device.kind == crate::db::DeviceKind::Agent {
-            if !device.e2ee && state.db.enable_e2ee(id, &key).and_then(|()| state.rebuild()).is_err() {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "cannot persist peer encryption capability");
-            }
-            Some(token)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     drop(snap);
+    if q.e2ee != 1 {
+        return error(StatusCode::UPGRADE_REQUIRED, "this server requires an E2EE-capable client");
+    }
+    let Some(client): Option<[u8; 16]> = codec::hex_decode(&q.session).and_then(|v| v.try_into().ok()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid relay session");
+    };
     if !q.agent.is_empty() {
         state.record_agent_report(
             id,
@@ -338,11 +321,8 @@ async fn config(
             q.update_consent(),
             q.channel(),
         );
-        // Legacy single-interface agents cannot safely accept asymmetric paths.
-        let mut report = (q.mesh == 2).then(|| LanReport::parse(&q.lan, q.port)).flatten();
-        if let Some(r) = &mut report {
-            r.direct_port = q.direct_port;
-        }
+        let report =
+            (q.mesh == 2 || q.direct_port != 0).then(|| LanReport::parse(&q.lan, q.port, q.direct_port)).flatten();
         state.record_lan(id, report);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(LONG_POLL_SECS + 5));
@@ -351,29 +331,16 @@ async fn config(
     loop {
         let config = {
             // Rebuild publishes the snapshot and evicts revoked sessions under this lock.
-            let mut relay = client.map(|_| state.relay.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let mut relay = state.relay.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let snap = state.snapshot();
             let Some(device) = snap.active_device(id).filter(|d| d.address == ip && d.public_key == key) else {
                 return error(StatusCode::FORBIDDEN, "device disabled or revoked");
             };
-            let credential = match (relay.as_mut(), client) {
-                (Some(relay), Some(client)) => {
-                    if !device.e2ee {
-                        return error(StatusCode::SERVICE_UNAVAILABLE, "peer encryption capability unavailable");
-                    }
-                    let Some(secret) = relay.credential(device, client, new_poll) else {
-                        return error(StatusCode::CONFLICT, "relay session superseded");
-                    };
-                    Some(secret)
-                }
-                _ if device.e2ee => {
-                    return error(StatusCode::UPGRADE_REQUIRED, "this enrollment requires an E2EE-capable client");
-                }
-                _ => None,
+            let Some(secret) = relay.credential(device, client, new_poll) else {
+                return error(StatusCode::CONFLICT, "relay session superseded");
             };
             drop(relay);
-            (credential.is_none() || state.policy_installed(&snap))
-                .then(|| config_body(&state, &snap, device, &q, credential))
+            state.policy_installed(&snap).then(|| config_body(&state, &snap, device, &q, secret))
         };
         new_poll = false;
         let Some((version, body, page_header)) = config else {

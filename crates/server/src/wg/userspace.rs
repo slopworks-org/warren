@@ -479,9 +479,9 @@ mod tests {
         let mut device = Tunn::new(b, PublicKey::from(&a), None, None, 2, None);
         let flow = (Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(10, 77, 0, 3), 17, 1000, 8000);
         let mut acl = Acl::default();
-        acl.all.insert((flow.0, flow.1));
+        acl.e2ee.insert((flow.0, flow.1));
         let mut flows = HashMap::new();
-        assert!(allow_flow(&acl, &mut flows, flow, Instant::now()));
+        assert!(!allow_flow(&acl, &mut flows, flow, Instant::now()));
         let (mut hbuf, mut dbuf) = ([0; 256], [0; 256]);
         let expired = Instant::now().checked_sub(PENDING_TTL).unwrap();
         // An offline destination used all its slots. Fresh traffic can start a new attempt.
@@ -495,7 +495,6 @@ mod tests {
         assert!(hub.ready().is_empty());
         // The timer may not run between a packet's expiry and the handshake response.
         hub.pending.push_front(Pending { queued: expired, sender: [0; 32], flow, packet: vec![0] });
-        acl.e2ee.insert((flow.0, flow.1));
         let TunnResult::WriteToNetwork(reply) = device.decapsulate(None, init, &mut dbuf) else {
             panic!("missing handshake response");
         };
@@ -513,15 +512,14 @@ mod tests {
         let a = Ipv4Addr::new(10, 77, 0, 2);
         let b = Ipv4Addr::new(10, 77, 0, 3);
         let mut acl = Acl::default();
-        acl.all.extend([(a, b), (b, a)]);
+        acl.e2ee.extend([(a, b), (b, a)]);
         let mut flows = HashMap::new();
         let now = Instant::now();
         let outgoing = (a, b, 6, 12345, 80);
         let reply = (b, a, 6, 80, 12345);
-        assert!(allow_flow(&acl, &mut flows, outgoing, now));
-        assert!(allow_flow(&acl, &mut flows, reply, now));
+        flows.insert(outgoing, now);
+        flows.insert(reply, now);
         let mut policy = HubPolicy { installed: acl.clone(), ..HubPolicy::default() };
-        acl.e2ee = acl.all.clone();
         policy.published = Arc::new(Snapshot { acl: acl.clone(), ..Snapshot::default() });
         assert!(!policy.allows(&mut flows, outgoing, now));
         assert!(!policy.allows(&mut flows, reply, now));
