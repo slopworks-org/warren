@@ -231,7 +231,7 @@ fn cycle_mesh_during_unchanged_policy(dir: &Path, router: &Netns, agent: &Agent,
 }
 
 pub(super) fn remote(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, bin: &str, agent: &Agent) {
-    let gw = Netns::new(&format!("gw{}", s.tag), s.manual_subnet);
+    let gw = Netns::new(&format!("gw{}", s.tag), s.gw_subnet);
     let ns = Netns::behind(&format!("rr{}", s.tag), &gw, "172.29.187");
     gw.must(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
     gw.must(&["nft",&format!("add table ip nat; add chain ip nat post {{ type nat hook postrouting priority 100; }}; add rule ip nat post oifname \"{}d\" masquerade",gw.name)]);
