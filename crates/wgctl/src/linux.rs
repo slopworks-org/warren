@@ -7,7 +7,7 @@ use libc::{
     RTM_GETADDR, RTM_NEWADDR, RTM_NEWLINK,
 };
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, SystemTime};
@@ -426,47 +426,6 @@ pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool
     match result {
         Err(e) if !present && e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         other => other.map(drop),
-    }
-}
-
-pub fn routes_to(index: u32, destination: IpAddr) -> io::Result<bool> {
-    let family = if destination.is_ipv4() { AF_INET } else { AF_INET6 };
-    let prefix = if destination.is_ipv4() { 32 } else { 128 };
-    let header = [u8::try_from(family).unwrap_or_default(), prefix, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let mut msg = Msg::new(&header);
-    msg.attr(1, &ip_bytes(&destination));
-    let replies = Socket::open(libc::NETLINK_ROUTE)?.request(msg, 26, 0)?;
-    Ok(replies.iter().any(|reply| {
-        reply.get(12..).is_some_and(|attrs| {
-            Attrs(attrs).any(|(kind, value)| kind == libc::RTA_OIF && ne_u32(value) == Some(index))
-        })
-    }))
-}
-
-pub fn allow_asymmetric(index: u32) -> io::Result<()> {
-    // Loose mode accepts authenticated packets whose return route uses the other
-    // tunnel. Value 2 also overrides a strict global rp_filter value of 1.
-    let name = crate::if_name(index)?;
-    let mut entry =
-        std::fs::OpenOptions::new().write(true).open(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"))?;
-    // Pin the sysctl file before checking that its name still belongs to this link.
-    if link_index(&name) != Some(index) {
-        return Err(io::Error::from_raw_os_error(libc::ENODEV));
-    }
-    entry.write_all(b"2")
-}
-
-pub fn ipv6_enabled(index: u32) -> io::Result<bool> {
-    let name = crate::if_name(index)?;
-    let disabled = std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"));
-    if link_index(&name) != Some(index) {
-        return Err(io::Error::from_raw_os_error(libc::ENODEV));
-    }
-    match disabled {
-        Ok(value) => Ok(value.trim() == "0"),
-        // The sysctl is absent without an IPv6 stack or below its minimum MTU.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
     }
 }
 
