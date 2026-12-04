@@ -23,6 +23,16 @@ fn ip(args: &[&str]) {
     assert!(output.status.success(), "ip {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+fn routes_to(iface: &str, destination: Ipv4Addr) -> bool {
+    let output = Command::new("ip").args(["-o", "route", "get", &destination.to_string()]).output().unwrap();
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair == ["dev", iface])
+}
+
 struct Scratch(String);
 
 impl Drop for Scratch {
@@ -160,7 +170,7 @@ fn watchdog_withdraws_keys_and_keeps_routes_until_the_returning_poll_commits() {
         let mut expired = warren_proto::Kv::new();
         proxy.record_paths(&mut expired);
         assert!(crate::relay::status_paths(&expired).next().is_none());
-        assert!(wg::routes_to(&mesh, REMOTE.into()).unwrap());
+        assert!(routes_to(&mesh, REMOTE));
         let outbound = UdpSocket::bind((LOCAL, 0)).unwrap();
         assert_eq!(outbound.send_to(b"lease test", (REMOTE, 9)).unwrap_err().raw_os_error(), Some(libc::ENOKEY));
         check_closed_listener(&mesh);
@@ -183,7 +193,7 @@ fn watchdog_withdraws_keys_and_keeps_routes_until_the_returning_poll_commits() {
     // A changed reply which outlives its request-start deadline can pin routes only.
     f.accept(Some(f.live.clone()), Lease::for_duration(Duration::ZERO));
     assert!(e2ee_peers(&mesh).is_empty());
-    assert!(wg::routes_to(&mesh, "192.0.2.4".parse().unwrap()).unwrap());
+    assert!(routes_to(&mesh, "192.0.2.4".parse().unwrap()));
     f.poll_after("304 Not Modified", "", || {});
     assert_eq!(e2ee_peers(&mesh)[0].public_key, public_key(&[4; 32]));
 }
@@ -249,7 +259,7 @@ fn unchanged_poll_restores_every_mesh_host_route() {
     // A covering route picks the right interface but does not pin the second peer.
     mesh.host_route(second.into(), LOCAL.into(), false).unwrap();
     ip(&["route", "add", "192.0.2.0/29", "dev", mesh.name()]);
-    assert!(mesh.routes_to(second.into()).unwrap());
+    assert!(routes_to(mesh.name(), second));
     assert!(!f.policy.intact(&f.proxy));
     f.poll_after("304 Not Modified", "", || {});
     assert_eq!(mesh.host_routes().unwrap(), expected);
@@ -284,11 +294,10 @@ fn network_updates_follow_the_verified_index_after_a_rename() {
 
     let local: wg::AllowedIp = "198.51.100.20/32".parse().unwrap();
     verified.ensure_addresses(&[local], 1340).unwrap();
-    verified.allow_asymmetric().unwrap();
     verified.host_route(REMOTE.into(), local.addr, true).unwrap();
     let actual = wg::network_state(&renamed).unwrap();
     assert!(actual.up && actual.mtu == 1340 && actual.addresses == [local]);
-    assert!(wg::routes_to(&renamed, REMOTE.into()).unwrap());
+    assert!(routes_to(&renamed, REMOTE));
     assert!(foreign.host_routes().unwrap().is_empty());
     verified.host_route(REMOTE.into(), local.addr, false).unwrap();
     assert!(verified.host_routes().unwrap().is_empty());
@@ -306,7 +315,7 @@ fn mesh_recreation_and_restriction_recover_without_restoring_stale_peers() {
     let _guard = NETWORK.lock().unwrap();
     let mut f = Fixture::new();
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
-    assert!(wg::routes_to(&f.mesh, REMOTE.into()).unwrap());
+    assert!(routes_to(&f.mesh, REMOTE));
 
     let next = UdpSocket::bind("127.0.0.1:0").unwrap();
     f.live.peers[0].endpoint = "unresolvable-without-a-port".into();
@@ -321,7 +330,7 @@ fn mesh_recreation_and_restriction_recover_without_restoring_stale_peers() {
     wg::create_wireguard_link(&f.mesh).unwrap();
     assert!(!f.policy.intact(&f.proxy));
     f.poll_after("304 Not Modified", "", || {});
-    assert!(f.policy.intact(&f.proxy) && wg::routes_to(&f.mesh, REMOTE.into()).unwrap());
+    assert!(f.policy.intact(&f.proxy) && routes_to(&f.mesh, REMOTE));
     wg::set_device(&f.mesh, &wg::DeviceSet { replace_peers: true, ..Default::default() }).unwrap();
     assert!(!f.policy.intact(&f.proxy));
     f.poll_after("304 Not Modified", "", || {});
@@ -571,60 +580,60 @@ fn host_routes_beat_overlapping_lan_subnets_and_track_peer_changes() {
 
     c.policy.apply(&[7; 32], &c.proxy).unwrap();
     assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source))]));
-    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
-    assert!(!wg::routes_to(&hub, peer_a.into()).unwrap());
-    assert!(wg::routes_to(&lan_name, peer_a.into()).unwrap());
+    assert!(routes_to(&hub, control_ip));
+    assert!(!routes_to(&hub, peer_a));
+    assert!(routes_to(&lan_name, peer_a));
 
     c.policy.accept(Some(c.live.clone()), Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
     assert_eq!(
         wg::host_routes(&hub).unwrap(),
         BTreeMap::from([(control_ip, Some(source)), (peer_a, Some(source)), (peer_b, Some(source))])
     );
-    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
-    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
-    assert!(wg::routes_to(&hub, peer_b.into()).unwrap());
+    assert!(routes_to(&hub, control_ip));
+    assert!(routes_to(&hub, peer_a));
+    assert!(routes_to(&hub, peer_b));
     assert!(c.policy.intact(&c.proxy));
 
     // A missing host route causes peer traffic to fall back to the LAN /24 and fails intact().
     wg::host_route(&hub, peer_a.into(), source.into(), false).unwrap();
-    assert!(!wg::routes_to(&hub, peer_a.into()).unwrap());
-    assert!(wg::routes_to(&lan_name, peer_a.into()).unwrap());
+    assert!(!routes_to(&hub, peer_a));
+    assert!(routes_to(&lan_name, peer_a));
     assert!(!c.policy.intact(&c.proxy));
     c.policy.accept(None, Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
     assert!(c.policy.intact(&c.proxy));
-    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(routes_to(&hub, peer_a));
 
     // Dropping a peer removes its stale /32 host route.
     c.live.version += 1;
     c.live.relay.as_mut().unwrap().peers = vec![peer(3, "", &format!("{peer_a}/32"))];
     c.policy.accept(Some(c.live.clone()), Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
     assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source)), (peer_a, Some(source))]));
-    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
-    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
-    assert!(!wg::routes_to(&hub, peer_b.into()).unwrap());
-    assert!(wg::routes_to(&lan_name, peer_b.into()).unwrap());
+    assert!(routes_to(&hub, control_ip));
+    assert!(routes_to(&hub, peer_a));
+    assert!(!routes_to(&hub, peer_b));
+    assert!(routes_to(&lan_name, peer_b));
 
     // Lease expiry withdraws the E2EE peer key while keeping /32 host routes pinned to fail closed.
     c.policy.accept(None, Lease::for_duration(Duration::from_millis(150)), &[7; 32], &c.proxy).unwrap();
     wait_until_withdrawn(&hub);
     assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source)), (peer_a, Some(source))]));
-    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
-    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
-    assert!(!wg::routes_to(&lan_name, peer_a.into()).unwrap());
+    assert!(routes_to(&hub, control_ip));
+    assert!(routes_to(&hub, peer_a));
+    assert!(!routes_to(&lan_name, peer_a));
     let outbound = UdpSocket::bind((source, 0)).unwrap();
     assert_eq!(outbound.send_to(b"expired lease", (peer_a, 9)).unwrap_err().raw_os_error(), Some(libc::ENOKEY));
     assert!(c.policy.intact(&c.proxy));
     c.policy.accept(None, Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
     assert_eq!(wg::get_device(&hub).unwrap().peers.len(), 2);
-    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(routes_to(&hub, peer_a));
 
     // Restriction removes E2EE peer /32 routes while keeping the hub control /32 route.
     c.policy.restrict(&[7; 32], &c.proxy);
     assert!(c.policy.intact(&c.proxy));
     assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source))]));
-    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
-    assert!(!wg::routes_to(&hub, peer_a.into()).unwrap());
-    assert!(wg::routes_to(&lan_name, peer_a.into()).unwrap());
+    assert!(routes_to(&hub, control_ip));
+    assert!(!routes_to(&hub, peer_a));
+    assert!(routes_to(&lan_name, peer_a));
 }
 
 #[test]

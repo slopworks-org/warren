@@ -194,7 +194,7 @@ pub fn link_index(name: &str) -> Option<u32> {
     sys::link_index(name)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn if_name(index: u32) -> io::Result<String> {
     let mut buffer = [0; libc::IF_NAMESIZE];
     // SAFETY: if_indextoname writes at most IF_NAMESIZE bytes, including the terminator.
@@ -263,15 +263,6 @@ impl Interface {
             self.add_address(*address)?;
         }
         Ok(())
-    }
-
-    /// Whether Linux enables IPv6 on this interface at its current MTU.
-    ///
-    /// # Errors
-    /// When the interface disappears or its IPv6 setting cannot be read.
-    #[cfg(target_os = "linux")]
-    pub fn ipv6_enabled(&self) -> Result<bool> {
-        linux::ipv6_enabled(self.index).map_err(|e| Error::new("reading IPv6 setting on", &self.name, e))
     }
 }
 
@@ -410,18 +401,6 @@ interface_operations! {
         /// # Errors
         /// When the interface is absent or the operating system rejects the route.
         fn host_route(destination: IpAddr, source: IpAddr, present: bool) -> () => "updating host route on";
-
-        /// Whether the operating system currently routes `destination` through the interface.
-        ///
-        /// # Errors
-        /// When route lookup fails or the interface does not exist.
-        fn routes_to(destination: IpAddr) -> bool => "reading route through";
-
-        /// Permits asymmetric return paths on an interface without disabling source checks.
-        ///
-        /// # Errors
-        /// When the operating system cannot configure loose reverse path validation.
-        fn allow_asymmetric() -> () => "allowing asymmetric routing on";
     }
 }
 
