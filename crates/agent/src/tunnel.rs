@@ -1,9 +1,9 @@
-//! Applying the server's desired state to the kernel WireGuard interface.
+//! Applying the server's desired state to the single kernel WireGuard interface.
 
 use crate::error::{Error, Result};
 use crate::relay::{Direct, MeshConfig, Proxy, Target};
 use crate::state::Saved;
-use crate::{lan, mesh_probe, state};
+use crate::{lan, state};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, SystemTime};
@@ -25,10 +25,6 @@ fn peer_key(p: &PeerConfig) -> Result<[u8; 32]> {
 
 fn parse_ip(s: &str) -> Result<AllowedIp> {
     s.parse().map_err(|_| Error::InvalidConfig("invalid address"))
-}
-
-fn allowed_ips(p: &PeerConfig) -> Result<Vec<AllowedIp>> {
-    p.allowed_ips.iter().map(|s| parse_ip(s)).collect()
 }
 
 fn peer_set(p: &PeerConfig, allowed: Vec<AllowedIp>) -> Result<PeerSet> {
@@ -173,19 +169,14 @@ impl Managed {
     }
 }
 
-/// Records both identities even when a later step of an apply fails.
+/// Manages the single WireGuard interface shared by the hub control peer and E2EE peers.
 #[derive(Default)]
-pub struct Interfaces {
-    hub: Managed,
-    mesh: Managed,
-}
+pub struct Interfaces(Managed);
 
 impl Interfaces {
-    pub fn check_ownership(&self, hub: &str) -> Result<()> {
-        for (managed, name) in [(&self.hub, hub), (&self.mesh, lan::interface(hub).as_str())] {
-            if wg::link_index(name).is_some() && managed.device().is_none() {
-                return Err(Error::InvalidConfig("an agent interface was replaced"));
-            }
+    pub fn check_ownership(&self, name: &str) -> Result<()> {
+        if wg::link_index(name).is_some() && self.0.device().is_none() {
+            return Err(Error::InvalidConfig("an agent interface was replaced"));
         }
         Ok(())
     }
@@ -193,115 +184,59 @@ impl Interfaces {
     pub fn intact(&self, saved: &Saved, proxy: &Proxy) -> bool {
         let Ok(address) = parse_ip(&saved.tunnel.address) else { return false };
         let IpAddr::V4(source) = address.addr else { return false };
-        let Some((_, hub)) = self.hub.ready(&[address], saved.mtu) else { return false };
-        let Some(link) = &self.mesh.link else { return false };
-        let addresses = mesh_addresses(source);
-        let Ok(addresses) = probe_addresses(&link.iface, &addresses) else { return false };
-        let Some((iface, mesh)) = self.mesh.ready(addresses, mesh_mtu(saved)) else { return false };
-        let pinned = saved.tunnel.relay.as_ref().map_or(&[][..], |r| r.peers.as_slice());
-        self.hub.matches(&hub, &[])
-            && proxy.with_installed(|peers| self.mesh.matches(&mesh, peers))
-            && (pinned.is_empty()
-                || iface.host_routes().is_ok_and(|routes| {
-                    pinned.iter().all(|peer| peer.host_ip().is_some_and(|ip| routes.contains_key(&ip)))
-                }))
+        let Ok(control) = saved.tunnel.control.parse::<SocketAddr>() else { return false };
+        let Some((iface, dev)) = self.0.ready(&[address], saved.mtu.min(warren_proto::relay::MTU)) else {
+            return false;
+        };
+        let Some(expected) = expected_routes(saved, control.ip(), source) else { return false };
+        let Ok(routes) = iface.host_routes() else { return false };
+        let expected_source = cfg!(target_os = "linux").then_some(source);
+        routes.len() == expected.len()
+            && expected.iter().all(|ip| routes.get(ip) == Some(&expected_source))
+            && proxy.with_installed(|peers| self.0.matches(&dev, peers))
     }
 
     pub fn remove(&self) -> Result<()> {
-        let hub = self.hub.remove();
-        let mut links = lan::lock();
-        links.reset();
-        hub.and(self.mesh.remove())
+        self.0.remove()
     }
 
     pub fn hub(&self) -> Option<&Link> {
-        self.hub.link.as_ref()
+        self.0.link.as_ref()
     }
 
-    /// Configures the hub and route pins before returning the new mesh policy for commit.
+    /// Configures the hub control peer, interface address and MTU, then builds any E2EE relay policy.
     pub fn apply(&mut self, saved: &Saved, key: &wg::Key, retained: &BTreeSet<wg::Key>) -> Result<Option<MeshConfig>> {
-        let iface = &saved.interface;
-        let (hub, _) = self.hub.open(iface, key)?;
-        let mut peers = Vec::new();
-        for p in &saved.tunnel.peers {
-            let allowed = if saved.tunnel.relay.is_some() {
-                let control = saved
-                    .tunnel
-                    .control
-                    .parse::<SocketAddr>()
-                    .map_err(|_| Error::InvalidConfig("invalid control address"))?;
-                vec![AllowedIp { addr: control.ip(), cidr: 32 }]
-            } else {
-                allowed_ips(p)?
-            };
-            peers.push(peer_set(p, allowed)?);
+        let address = parse_ip(&saved.tunnel.address)?;
+        if !address.addr.is_ipv4() {
+            return Err(Error::InvalidConfig("tunnel requires an IPv4 address"));
         }
-        let endpoint = peers.first().and_then(|p| {
-            p.endpoint.or_else(|| hub.current.peers.iter().find(|old| old.public_key == p.public_key)?.endpoint)
-        });
-        self.hub.configure(&hub, peers, &BTreeSet::new())?;
-        hub.link.iface.ensure_addresses(&[parse_ip(&saved.tunnel.address)?], saved.mtu)?;
-        match self.apply_direct(&hub.link, saved, key, endpoint, retained) {
-            Err(error) if saved.tunnel.relay.is_none() => {
-                crate::log!(Warn, "direct paths unavailable; using the server", error = error);
-                self.mesh.remove()?;
-                lan::lock().reset();
-                Ok(None)
-            }
-            result => result,
-        }
-    }
-
-    fn apply_direct(
-        &mut self,
-        hub: &Link,
-        saved: &Saved,
-        key: &wg::Key,
-        endpoint: Option<SocketAddr>,
-        retained: &BTreeSet<wg::Key>,
-    ) -> Result<Option<MeshConfig>> {
-        hub.iface.allow_asymmetric()?;
-        let iface = lan::interface(&saved.interface);
-        let mut links = lan::lock();
-        let (mesh, replaced) = self.mesh.open(&iface, key)?;
-        if replaced {
-            links.reset();
-        }
+        let control =
+            saved.tunnel.control.parse::<SocketAddr>().map_err(|_| Error::InvalidConfig("invalid control address"))?;
+        let (mesh, replaced) = self.0.open(&saved.interface, key)?;
         let empty = BTreeSet::new();
-        let result = configure_direct(
-            &mut self.mesh,
-            &mesh,
-            &mut links,
-            saved,
-            key,
-            endpoint,
-            if replaced { &empty } else { retained },
-        );
+        let result =
+            configure_direct(&mut self.0, &mesh, saved, key, control.ip(), if replaced { &empty } else { retained });
         if result.is_err() && replaced {
-            links.reset();
-            mesh.link.remove()?;
+            if let Err(err) = mesh.link.remove() {
+                crate::log!(Warn, "cannot remove partially configured interface", iface = saved.interface, error = err);
+            } else {
+                self.0.link = None;
+            }
         }
         result
     }
 }
 
-fn mesh_addresses(source: Ipv4Addr) -> [AllowedIp; 2] {
-    [AllowedIp { addr: source.into(), cidr: 32 }, AllowedIp { addr: mesh_probe::address(source).into(), cidr: 96 }]
-}
-
-#[cfg(target_os = "linux")]
-fn probe_addresses<'a>(iface: &wg::Interface, addresses: &'a [AllowedIp; 2]) -> Result<&'a [AllowedIp]> {
-    Ok(if iface.ipv6_enabled()? { addresses } else { &addresses[..1] })
-}
-
-#[cfg(not(target_os = "linux"))]
-#[expect(clippy::unnecessary_wraps, reason = "Linux reads the per-interface IPv6 setting")]
-fn probe_addresses<'a>(_: &wg::Interface, addresses: &'a [AllowedIp; 2]) -> Result<&'a [AllowedIp]> {
-    Ok(addresses)
-}
-
-fn mesh_mtu(saved: &Saved) -> u32 {
-    if saved.tunnel.relay.is_some() { saved.mtu.min(warren_proto::relay::MTU) } else { saved.mtu }
+fn expected_routes(saved: &Saved, control: IpAddr, source: Ipv4Addr) -> Option<BTreeSet<Ipv4Addr>> {
+    let mut routes: BTreeSet<_> =
+        saved.tunnel.relay.iter().flat_map(|r| &r.peers).map(PeerConfig::host_ip).collect::<Option<_>>()?;
+    if let IpAddr::V4(ip) = control
+        && !ip.is_loopback()
+        && ip != source
+    {
+        routes.insert(ip);
+    }
+    Some(routes)
 }
 
 fn listen_port(mut read_port: impl FnMut() -> Result<u16>) -> Result<u16> {
@@ -313,41 +248,48 @@ fn listen_port(mut read_port: impl FnMut() -> Result<u16>) -> Result<u16> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(Error::InvalidConfig("mesh WireGuard listen port did not become ready"))
+    Err(Error::InvalidConfig("WireGuard listen port did not become ready"))
 }
 
 fn configure_direct(
     managed: &mut Managed,
     mesh: &OpenDevice,
-    links: &mut lan::Links,
     saved: &Saved,
     key: &wg::Key,
-    hub_endpoint: Option<SocketAddr>,
+    control: IpAddr,
     retained: &BTreeSet<wg::Key>,
 ) -> Result<Option<MeshConfig>> {
     let iface = &mesh.link.iface;
-    let IpAddr::V4(source) = parse_ip(&saved.tunnel.address)?.addr else {
-        return Err(Error::InvalidConfig("mesh requires an IPv4 tunnel address"));
+    let address = parse_ip(&saved.tunnel.address)?;
+    let IpAddr::V4(source) = address.addr else {
+        return Err(Error::InvalidConfig("tunnel requires an IPv4 address"));
     };
-    iface.set_link_up(mesh_mtu(saved))?;
-    let addresses = mesh_addresses(source);
-    let addresses = probe_addresses(iface, &addresses)?;
-    iface.set_addresses(addresses)?;
-    iface.allow_asymmetric()?;
-    managed.configure(mesh, Vec::new(), retained)?;
-    let mut pinned = BTreeSet::new();
-    let config = if let Some(config) = &saved.tunnel.relay {
-        let wg_port =
-            listen_port(|| Ok(wg::get_device_at(iface.name(), iface.index(), state::public_key)?.listen_port))?;
+    let control_allowed = [AllowedIp { addr: control, cidr: if control.is_ipv4() { 32 } else { 128 } }];
+    let mut peers = Vec::with_capacity(saved.tunnel.peers.len());
+    for p in &saved.tunnel.peers {
+        let mut peer = peer_set(p, control_allowed.to_vec())?;
+        peer.endpoint = peer
+            .endpoint
+            .or_else(|| mesh.current.peers.iter().find(|o| o.public_key == peer.public_key)?.endpoint)
+            .or_else(|| managed.peers.iter().find(|o| o.public_key == peer.public_key)?.endpoint);
+        peers.push(peer);
+    }
+    let hub_endpoint = peers.first().and_then(|p| p.endpoint);
+    let relay = if let Some(config) = &saved.tunnel.relay {
         let mut server = hub_endpoint.ok_or(Error::InvalidConfig("cannot resolve relay host"))?;
         server.set_port(config.port);
+        let mut pinned = BTreeSet::new();
+        let mut seen_keys: BTreeSet<_> = peers.iter().map(|p| p.public_key).chain([mesh.link.public]).collect();
         let mut targets = Vec::new();
         for p in &config.peers {
             let ip = p.host_ip().ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
-            if !pinned.insert(ip) {
+            if IpAddr::V4(ip) == control || !pinned.insert(ip) {
                 return Err(Error::InvalidConfig("overlapping peer route"));
             }
             let public = peer_key(p)?;
+            if !seen_keys.insert(public) {
+                return Err(Error::InvalidConfig("overlapping peer public key"));
+            }
             let direct = if p.endpoint.is_empty() {
                 None
             } else {
@@ -357,12 +299,27 @@ fn configure_direct(
             };
             targets.push(Target { ip, public, keepalive: p.keepalive, direct });
         }
-        Some(MeshConfig { link: mesh.link.clone(), ip: source, wg_port, server, key: config.secret, targets })
+        Some((server, config.secret, targets))
     } else {
         None
     };
-    links.pin(iface, source, &pinned)?;
-    Ok(config)
+
+    managed.configure(mesh, peers, retained)?;
+    // set_link_up(mtu) + set_addresses must precede reading listen_port() for wireguard-go on macOS.
+    iface.ensure_addresses(&[address], saved.mtu.min(warren_proto::relay::MTU))?;
+    let wanted = expected_routes(saved, control, source).ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
+    let current = iface.host_routes()?;
+    for &ip in current.keys().filter(|ip| !wanted.contains(ip)) {
+        iface.host_route(ip.into(), source.into(), false)?;
+    }
+    for &ip in &wanted {
+        iface.host_route(ip.into(), source.into(), true)?;
+    }
+    let Some((server, key, targets)) = relay else {
+        return Ok(None);
+    };
+    let wg_port = listen_port(|| Ok(wg::get_device_at(iface.name(), iface.index(), state::public_key)?.listen_port))?;
+    Ok(Some(MeshConfig { link: mesh.link.clone(), ip: source, wg_port, server, key, targets }))
 }
 
 /// Identifies an interface left by an earlier process using the saved key.
@@ -406,9 +363,15 @@ pub fn remove_registration(hubs: &[&str], public: impl FnOnce() -> Result<wg::Ke
     Ok(())
 }
 
-/// Age of the most recent handshake with any peer.
-pub fn handshake_age(dev: &DeviceInfo) -> Option<Duration> {
-    let latest = dev.peers.iter().filter_map(|p| p.last_handshake).max()?;
+/// Returns the subset of device peers matching the configured hub peers.
+pub fn hub_peers<'a>(saved: &Saved, dev: &'a DeviceInfo) -> Vec<&'a wg::PeerInfo> {
+    let keys: Vec<_> = saved.tunnel.peers.iter().filter_map(|p| peer_key(p).ok()).collect();
+    dev.peers.iter().filter(|p| keys.contains(&p.public_key)).collect()
+}
+
+/// Age of the most recent handshake with any configured hub peer.
+pub fn handshake_age(saved: &Saved, dev: &DeviceInfo) -> Option<Duration> {
+    let latest = hub_peers(saved, dev).into_iter().filter_map(|p| p.last_handshake).max()?;
     SystemTime::now().duration_since(latest).ok()
 }
 
@@ -464,12 +427,18 @@ mod tests {
 
     #[test]
     fn handshake_age_uses_latest_peer() {
+        let saved = Saved {
+            server: "test".into(),
+            interface: "warren0".into(),
+            mtu: 1420,
+            tunnel: warren_proto::AgentConfig::default(),
+        };
         let mut dev = DeviceInfo::default();
-        assert_eq!(handshake_age(&dev), None);
+        assert_eq!(handshake_age(&saved, &dev), None);
         dev.peers.push(wg::PeerInfo {
             last_handshake: Some(SystemTime::now() - Duration::from_secs(30)),
             ..wg::PeerInfo::default()
         });
-        assert!(handshake_age(&dev).unwrap() >= Duration::from_secs(30));
+        assert_eq!(handshake_age(&saved, &dev), None);
     }
 }

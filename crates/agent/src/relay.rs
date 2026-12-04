@@ -97,7 +97,7 @@ struct MeshKeys {
 impl MeshKeys {
     fn install(&mut self, lease: Lease) -> Result<()> {
         if !self.link.attached() || self.link.device()?.is_none() {
-            return Err(Error::InvalidConfig("leased mesh interface was replaced"));
+            return Err(Error::InvalidConfig("leased tunnel interface was replaced"));
         }
         if lease.remaining().is_zero() {
             return Ok(());

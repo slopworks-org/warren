@@ -1,50 +1,16 @@
-//! Host private LAN subnet discovery and mesh interface route pinning.
+//! Host private LAN subnet discovery and legacy mesh interface naming.
 
-use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use warren_wgctl::{self as wg, AllowedIp};
+use warren_wgctl::AllowedIp;
 
 const MAX_ADDRESSES: usize = 8;
 const VIRTUAL_PREFIXES: &[&str] = &["docker", "veth", "virbr", "vnet", "cni", "flannel", "podman", "lxc", "lxd"];
 
-/// Stable auxiliary interface name, within Linux's 15-byte limit.
+/// Legacy auxiliary mesh interface name from dual-interface agents, kept for upgrade cleanup.
 pub fn interface(hub: &str) -> String {
     let hash = warren_proto::fnv64(hub.as_bytes());
     format!("wm{:012x}", hash & 0xffff_ffff_ffff)
-}
-
-/// Serializes route pin changes on the auxiliary mesh interface.
-pub struct Links {
-    pinned: BTreeSet<Ipv4Addr>,
-}
-
-static LINKS: Mutex<Links> = Mutex::new(Links { pinned: BTreeSet::new() });
-
-/// Serializes configuration and route changes against the mesh interface.
-pub fn lock() -> MutexGuard<'static, Links> {
-    LINKS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Links {
-    /// Forgets routes after the direct interface disappears.
-    pub fn reset(&mut self) {
-        self.pinned.clear();
-    }
-
-    pub fn pin(&mut self, iface: &wg::Interface, source: Ipv4Addr, wanted: &BTreeSet<Ipv4Addr>) -> wg::Result<()> {
-        for ip in self.pinned.difference(wanted).copied().collect::<Vec<_>>() {
-            iface.host_route(ip.into(), source.into(), false)?;
-            self.pinned.remove(&ip);
-        }
-        // Reinstall even an existing pin when reapplying a config after ifdown.
-        for &ip in wanted {
-            iface.host_route(ip.into(), source.into(), true)?;
-            self.pinned.insert(ip);
-        }
-        Ok(())
-    }
 }
 
 fn is_virtual(name: &str) -> bool {

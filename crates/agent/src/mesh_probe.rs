@@ -1,17 +1,10 @@
 //! Round-trip probes for direct E2EE peer paths.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-/// A private protocol subnet, separate from the IPv4 application tunnel.
-const PREFIX: Ipv6Addr = Ipv6Addr::new(0xfd77, 0x6172, 0x7265, 0x6e00, 0, 0, 0, 0);
 const SILENCE: Duration = Duration::from_secs(8);
 const PACKET_LEN: usize = 17;
-
-/// A collision-free probe address for an IPv4 tunnel address.
-pub fn address(ip: Ipv4Addr) -> Ipv6Addr {
-    Ipv6Addr::from_bits(PREFIX.to_bits() | u128::from(ip.to_bits()))
-}
 
 /// One peer's outstanding challenge and last authenticated round trip.
 #[derive(Default)]
@@ -82,11 +75,5 @@ mod tests {
         p.pending = Some((nonce, now));
         p.receive_with(&packet, now + SILENCE, |n| n);
         assert!(!p.alive(now + SILENCE), "late responses do not refresh liveness");
-    }
-
-    #[test]
-    fn addresses_preserve_all_tunnel_bits() {
-        assert_eq!(address(Ipv4Addr::new(10, 77, 0, 5)).to_string(), "fd77:6172:7265:6e00::a4d:5");
-        assert_ne!(address(Ipv4Addr::new(10, 0, 0, 1)), address(Ipv4Addr::new(10, 1, 0, 1)));
     }
 }

@@ -69,24 +69,12 @@ fn tunnel_status(saved: &Saved) {
     }
     match wg::get_device(&saved.interface) {
         Ok(dev) => {
-            let hs = tunnel::handshake_age(&dev).map_or_else(|| "never".to_string(), |a| format!("{} ago", ago(a)));
-            let (rx, tx) = dev.peers.iter().fold((0, 0), |(r, t), p| (r + p.rx_bytes, t + p.tx_bytes));
+            let hs =
+                tunnel::handshake_age(saved, &dev).map_or_else(|| "never".to_string(), |a| format!("{} ago", ago(a)));
+            let peers = tunnel::hub_peers(saved, &dev);
+            let (rx, tx) = peers.iter().fold((0, 0), |(r, t), p| (r + p.rx_bytes, t + p.tx_bytes));
             println!("Handshake:  {hs}");
             println!("Traffic:    received {}, sent {}", bytes(rx), bytes(tx));
-            let mesh = crate::lan::interface(&saved.interface);
-            if let Ok(device) = wg::get_device(&mesh) {
-                for p in &device.peers {
-                    // Legacy LAN peers have both a host route and a private IPv6 probe address.
-                    if let Some(ip) = p.allowed_ips.iter().find(|ip| ip.addr.is_ipv4())
-                        && p.allowed_ips.iter().any(|ip| ip.addr.is_ipv6())
-                        && let Some(endpoint) = p.endpoint
-                    {
-                        let direct = wg::routes_to(&mesh, ip.addr).unwrap_or(false);
-                        let path = if direct { "direct" } else { "through the server" };
-                        println!("LAN peer:   {ip} at {endpoint}, {path}");
-                    }
-                }
-            }
         }
         Err(e) if wg::link_index(&saved.interface).is_none() => println!("Tunnel:     down ({e})"),
         Err(e) => println!("Tunnel:     unknown ({e})"),

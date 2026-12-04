@@ -13,7 +13,6 @@ use crate::{http, lan, log, selfupdate, stopping, tunnel};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 use warren_proto::{AgentConfig, CONFIG_PATH, Kv, LONG_POLL_SECS, UpdateChannel};
-use warren_wgctl as wg;
 
 /// After this long without a handshake the server's address is re-resolved.
 const STALE_HANDSHAKE: Duration = Duration::from_secs(180);
@@ -49,12 +48,11 @@ fn percent_encode(s: &str) -> String {
 
 /// Reports where devices on the same LAN can reach this one directly.
 fn lan_query(saved: &Saved) -> String {
-    let port = wg::get_device(&lan::interface(&saved.interface)).map_or(0, |d| d.listen_port);
     let addrs: Vec<String> = lan::addresses(&saved.interface).iter().map(ToString::to_string).collect();
-    if port == 0 || addrs.is_empty() {
+    if addrs.is_empty() {
         return String::new();
     }
-    format!("&lan={}&port={port}&mesh=2", percent_encode(&addrs.join(",")))
+    format!("&lan={}", percent_encode(&addrs.join(",")))
 }
 
 fn poll(
@@ -214,7 +212,7 @@ impl TunnelPolicy {
         if let Err(error) = result {
             log!(Error, "cannot restrict tunnel to control", error = error);
             if let Err(error) = self.interfaces.remove() {
-                log!(Error, "cannot remove agent interfaces", error = error);
+                log!(Error, "cannot remove agent interface", error = error);
             }
         }
     }
@@ -287,7 +285,7 @@ fn refresh_hub(policy: &TunnelPolicy, last_refresh: &mut Option<Instant>, proxy:
         && hub.attached()
         && let Ok(Some(dev)) = hub.device()
     {
-        let stale = tunnel::handshake_age(&dev).is_none_or(|age| age > STALE_HANDSHAKE);
+        let stale = tunnel::handshake_age(&policy.desired, &dev).is_none_or(|age| age > STALE_HANDSHAKE);
         let due = last_refresh.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
         if stale && due {
             *last_refresh = Some(Instant::now());
