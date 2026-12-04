@@ -164,7 +164,8 @@ impl Backend {
             Backend::Kernel(k) => k.apply(peers, acl).await,
             #[cfg(target_os = "linux")]
             Backend::Userspace(u) => {
-                u.apply(peers, acl);
+                let _ = acl;
+                u.apply(peers);
                 Ok(())
             }
         }

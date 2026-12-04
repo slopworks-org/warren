@@ -286,10 +286,6 @@ impl AppState {
         let mut relay = lock(&self.relay);
         relay.retain(&snap);
         let mut published = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(target_os = "linux")]
-        if let Backend::Userspace(hub) = &self.backend {
-            hub.publish(Arc::clone(&snap));
-        }
         *published = snap;
         self.generation.send_modify(|g| *g += 1);
         Ok(())
