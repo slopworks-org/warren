@@ -233,8 +233,7 @@ fn valid_update_generation(generation: &str) -> bool {
     })
 }
 
-// Read outgoing pairs from the compiled hub ACL. Full-access and port-scoped
-// pairs are disjoint and each is ordered by overlay address.
+// Read outgoing pairs from the compiled symmetric ACL, ordered by overlay address.
 fn route_display(snap: &Snapshot, source: Ipv4Addr, budget: usize) -> String {
     const MARKER: &str = "route_peers=1\n";
     if budget < MARKER.len() {
@@ -242,8 +241,7 @@ fn route_display(snap: &Snapshot, source: Ipv4Addr, budget: usize) -> String {
     }
     let mut display = MARKER.to_string();
     let range = (source, Ipv4Addr::UNSPECIFIED)..=(source, Ipv4Addr::BROADCAST);
-    let destinations = snap.acl.all.range(range.clone()).chain(snap.acl.ports.range(range).map(|(pair, _)| pair));
-    let peers = destinations.filter_map(|(_, ip)| snap.active_device_at(*ip));
+    let peers = snap.acl.all.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip));
     for device in peers.take(MAX_ROUTE_PEERS) {
         let row = routes::row(device);
         if display.len() + row.len() > budget {

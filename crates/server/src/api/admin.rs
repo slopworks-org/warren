@@ -2,7 +2,7 @@
 
 use super::session::hash_password;
 use super::{ApiError, ApiResult, Auth, Caller, JsonResult, PendingAuth, ServerState, rebuild, valid_username};
-use crate::acl::{PortSpec, Subject};
+use crate::acl::Subject;
 use crate::auth::{Perm, password_ok};
 use crate::db::Settings;
 use crate::state::AppState;
@@ -290,24 +290,21 @@ pub async fn acl(State(state): ServerState, auth: Auth) -> JsonResult {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AclReq {
     src: Subject,
     dst: Subject,
     #[serde(default)]
-    ports: String,
-    #[serde(default)]
     description: String,
 }
 
-/// `POST /api/v1/acl`: lets `src` devices open connections to `dst` devices.
+/// `POST /api/v1/acl`: allows mutual access between `src` devices and `dst` devices.
 pub async fn create_acl(caller: Caller, Json(req): Json<AclReq>) -> JsonResult {
     caller.auth.require(Perm::ManageSettings)?;
-    let ports = PortSpec::parse_list(&req.ports).map_err(|e| ApiError::bad(e.to_string()))?;
     let description: String = req.description.trim().chars().take(200).collect();
-    let id = caller.state.db.create_acl_rule(req.src, req.dst, &ports, &description)?;
+    let id = caller.state.db.create_acl_rule(req.src, req.dst, &description)?;
     rebuild(&caller.state)?;
-    let ports_text = if ports.is_empty() { "all traffic".to_string() } else { PortSpec::format_list(&ports) };
-    caller.audit("acl.create", &format!("acl:{id}"), &format!("{} → {} ({ports_text})", req.src, req.dst));
+    caller.audit("acl.create", &format!("acl:{id}"), &format!("{} ↔ {}", req.src, req.dst));
     Ok(Json(json!({ "id": id })))
 }
 

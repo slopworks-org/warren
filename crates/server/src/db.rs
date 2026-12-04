@@ -5,7 +5,7 @@
 //! keeps memory flat. Roles carry a list of permission names, so new roles are
 //! new rows, not a schema change.
 
-use crate::acl::{PortSpec, Subject};
+use crate::acl::Subject;
 use crate::util::now;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,6 @@ CREATE TABLE IF NOT EXISTS acl_rules (
     id INTEGER PRIMARY KEY,
     src TEXT NOT NULL,
     dst TEXT NOT NULL,
-    ports TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
@@ -365,26 +364,19 @@ fn enum_from<T: for<'de> Deserialize<'de>>(s: &str, col: &'static str) -> DbResu
     serde_json::from_value(serde_json::Value::String(s.to_string())).map_err(|_| DbError::Corrupt(col))
 }
 
-/// An administrator ACL rule.
+/// A symmetric administrator ACL rule.
 #[derive(Clone, Debug, Serialize)]
 pub struct AclRuleRow {
     /// Row id.
     pub id: i64,
-    /// Source subject.
+    /// First subject.
     pub src: Subject,
-    /// Destination subject.
+    /// Second subject.
     pub dst: Subject,
-    /// Allowed ports; empty for all traffic. Serialized as `tcp:22,udp:53`.
-    #[serde(serialize_with = "ports_text")]
-    pub ports: Vec<PortSpec>,
     /// Free-form note.
     pub description: String,
     /// Creation time.
     pub created_at: i64,
-}
-
-fn ports_text<S: serde::Serializer>(ports: &[PortSpec], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&PortSpec::format_list(ports))
 }
 
 /// An audit log entry.
@@ -561,6 +553,36 @@ fn initialize_identities(tx: &Connection) -> DbResult<()> {
         );
         tx.execute(&sql, [kind])?;
     }
+    Ok(())
+}
+
+fn migrate_legacy_acl_rules(tx: &Connection) -> DbResult<()> {
+    let has_ports: bool = tx
+        .query_row("SELECT 1 FROM pragma_table_info('acl_rules') WHERE name = 'ports'", [], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !has_ports {
+        return Ok(());
+    }
+    // Fail closed: drop port-scoped and non-reciprocal one-way rules instead of widening them.
+    let dropped = tx.execute(
+        "DELETE FROM acl_rules WHERE ports != '' OR (src != dst AND NOT EXISTS (
+             SELECT 1 FROM acl_rules r2 WHERE r2.src = acl_rules.dst AND r2.dst = acl_rules.src AND r2.ports = ''
+         ))",
+        [],
+    )?;
+    if dropped > 0 {
+        tracing::warn!(dropped, "dropped legacy port-scoped or one-way ACL rules during migration");
+    }
+    tx.execute_batch(
+        "CREATE TABLE acl_rules_new (id INTEGER PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+         INSERT INTO acl_rules_new (id, src, dst, description, created_at)
+         SELECT id, src, dst, description, created_at FROM acl_rules WHERE id IN (
+             SELECT MIN(id) FROM acl_rules GROUP BY min(src, dst), max(src, dst)
+         );
+         DROP TABLE acl_rules; ALTER TABLE acl_rules_new RENAME TO acl_rules;",
+    )?;
     Ok(())
 }
 
@@ -758,6 +780,7 @@ impl Db {
             )?;
         }
         tx.execute_batch("DROP TABLE IF EXISTS resource_grants; DROP TABLE IF EXISTS resources;")?;
+        migrate_legacy_acl_rules(&tx)?;
         let roles = collect(&tx, "SELECT id, permissions FROM roles", [], |r| {
             Ok((r.get::<_, String>(0)?, role_permissions(&r.get::<_, String>(1)?)?))
         })?;
@@ -1493,30 +1516,28 @@ impl Db {
     // ---- ACL rules ----
 
     fn read_acl_rules(c: &Connection) -> DbResult<Vec<AclRuleRow>> {
-        collect(c, "SELECT id, src, dst, ports, description, created_at FROM acl_rules ORDER BY id", [], |r| {
+        collect(c, "SELECT id, src, dst, description, created_at FROM acl_rules ORDER BY id", [], |r| {
             let src: String = r.get(1)?;
             let dst: String = r.get(2)?;
             Ok(AclRuleRow {
                 id: r.get(0)?,
                 src: src.parse().map_err(|_| DbError::Corrupt("acl_rules.src"))?,
                 dst: dst.parse().map_err(|_| DbError::Corrupt("acl_rules.dst"))?,
-                ports: PortSpec::parse_list(&r.get::<_, String>(3)?)
-                    .map_err(|_| DbError::Corrupt("acl_rules.ports"))?,
-                description: r.get(4)?,
-                created_at: r.get(5)?,
+                description: r.get(3)?,
+                created_at: r.get(4)?,
             })
         })
     }
 
-    /// Adds an ACL rule.
+    /// Adds a symmetric ACL rule.
     ///
     /// # Errors
     /// On database failure.
-    pub fn create_acl_rule(&self, src: Subject, dst: Subject, ports: &[PortSpec], description: &str) -> DbResult<i64> {
+    pub fn create_acl_rule(&self, src: Subject, dst: Subject, description: &str) -> DbResult<i64> {
         let c = self.c();
         c.execute(
-            "INSERT INTO acl_rules (src, dst, ports, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![src.to_string(), dst.to_string(), PortSpec::format_list(ports), description, now()],
+            "INSERT INTO acl_rules (src, dst, description, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![src.to_string(), dst.to_string(), description, now()],
         )?;
         Ok(c.last_insert_rowid())
     }
@@ -1820,9 +1841,7 @@ mod tests {
     fn migrating_legacy_db_drops_resources_and_stale_role_perms() {
         let (db, u) = db_with_user();
         let device_id = db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2), DeviceKind::Manual).unwrap();
-        let acl_id = db
-            .create_acl_rule(Subject::Any, Subject::User(u.id), &PortSpec::parse_list("tcp:80").unwrap(), "allow http")
-            .unwrap();
+        let acl_id = db.create_acl_rule(Subject::Any, Subject::User(u.id), "allow http").unwrap();
         let conn = db.conn.into_inner().unwrap();
         conn.execute_batch(
             "CREATE TABLE resources (
@@ -1878,6 +1897,43 @@ mod tests {
         assert_eq!(acls[0].id, acl_id);
         let operator = db.roles().unwrap().into_iter().find(|r| r.id == "operator").unwrap();
         assert_eq!(operator.permissions, vec!["devices.all"]);
+    }
+
+    #[test]
+    fn migrating_legacy_acl_rules_fails_closed_and_deduplicates() {
+        let (db, u) = db_with_user();
+        let conn = db.conn.into_inner().unwrap();
+        conn.execute_batch(
+            "DROP TABLE acl_rules;
+             CREATE TABLE acl_rules (id INTEGER PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
+                 ports TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+             INSERT INTO acl_rules (id, src, dst, ports, description, created_at) VALUES
+                 (1, 'user:1', 'user:2', 'tcp:80', '', 1), (2, 'user:2', 'user:1', 'tcp:80', '', 1),
+                 (3, 'user:1', 'device:5', '', '', 1), (4, 'user:1', 'device:6', '', '', 1),
+                 (5, 'device:6', 'user:1', 'tcp:443', '', 1), (6, 'user:2', 'device:7', '', 'a', 1),
+                 (7, 'device:7', 'user:2', '', 'b', 1), (8, 'any', 'any', '', 'self', 1);",
+        )
+        .unwrap();
+
+        let db = Db::init(conn).unwrap();
+        let has_ports: Option<i32> = db
+            .c()
+            .query_row("SELECT 1 FROM pragma_table_info('acl_rules') WHERE name = 'ports'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert!(has_ports.is_none(), "ports column should be dropped");
+
+        let acls = db.acl_rules().unwrap();
+        assert_eq!(acls.len(), 2);
+        assert_eq!((acls[0].id, &acls[0].src, &acls[0].dst), (6, &Subject::User(2), &Subject::Device(7)));
+        assert_eq!((acls[1].id, &acls[1].src, &acls[1].dst), (8, &Subject::Any, &Subject::Any));
+
+        // New single-row symmetric rules survive subsequent restarts untouched.
+        let new_id = db.create_acl_rule(Subject::User(u.id), Subject::Any, "symmetric").unwrap();
+        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        let acls = db.acl_rules().unwrap();
+        assert_eq!(acls.len(), 3);
+        assert_eq!(acls[2].id, new_id);
     }
 
     #[test]

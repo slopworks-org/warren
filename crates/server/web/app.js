@@ -927,7 +927,7 @@ async function settingsPage(el) {
 
   el.append(h('h1', { text: 'Settings' }), h('p', { class: 'lead', text: 'Server-wide policies.' }), form,
     h('div', { class: 'head' }, h('h2', { text: 'Device access rules' }), h('button', { text: 'Add rule', onclick: () => addRule() })),
-    h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. These rules allow additional connections; replies are allowed automatically.' }),
+    h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. These rules allow mutual end-to-end access between additional peers.' }),
     acl, serverHead, server ? info : null);
 
   let devices = [];
@@ -950,10 +950,10 @@ async function settingsPage(el) {
     users = await attempt(() => api('GET', '/users')) || [];
     const rules = await attempt(() => api('GET', '/acl')) || [];
     acl.replaceChildren(rules.length ? h('div', { class: 'table-wrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', { text: 'From' }), h('th', { text: 'To' }), h('th', { text: 'Ports' }), h('th', { class: 'hide-sm', text: 'Note' }), h('th'))),
+      h('thead', {}, h('tr', {}, h('th', { text: 'Between' }), h('th', { text: 'And' }), h('th', { class: 'hide-sm', text: 'Note' }), h('th'))),
       h('tbody', {}, rules.map((r) => h('tr', {},
         h('td', { text: subjectName(r.src) }), h('td', { text: subjectName(r.dst) }),
-        h('td', { class: 'mono', text: r.ports || 'all traffic' }), h('td', { class: 'hide-sm', text: r.description }),
+        h('td', { class: 'hide-sm', text: r.description }),
         h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'small danger', text: 'Delete', onclick: async () => {
           await attempt(() => api('DELETE', '/acl/' + r.id));
           load();
@@ -970,11 +970,15 @@ async function settingsPage(el) {
     modal('Add access rule', (body) => {
       const src = select(subjects(), 'any');
       const dst = select(subjects(), 'any');
-      const ports = h('input', { class: 'mono', placeholder: 'tcp:22, udp:53, any:8000-8100' });
       const note = h('input', { maxlength: 200 });
-      body.append(field('From', src), field('To', dst), field('Ports', ports, 'Leave empty to allow all traffic.'), field('Note', note));
+      body.append(
+        h('p', { class: 'hint', text: 'Access rules are mutual: matching devices can reach each other in both directions.' }),
+        field('Between', src),
+        field('And', dst),
+        field('Note', note),
+      );
       return async () => {
-        await api('POST', '/acl', { src: src.value, dst: dst.value, ports: ports.value, description: note.value });
+        await api('POST', '/acl', { src: src.value, dst: dst.value, description: note.value });
         load();
         return true;
       };

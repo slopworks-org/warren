@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 use warren_proto::{CONFIG_PATH, Kv, register::RegToken};
-use warren_server::acl::PROTO_TCP;
 use warren_server::agent_api::control_router;
 use warren_server::api;
 use warren_server::config::{Config, TlsMode};
@@ -114,7 +113,12 @@ async fn api_call(
     let resp = router.clone().oneshot(builder.body(body).unwrap()).await.unwrap();
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
+    let val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, val)
 }
 
 async fn control_config(control: &Router, ip: Ipv4Addr, query: &str) -> Kv {
@@ -212,7 +216,7 @@ async fn overlapping_groups_enforce_ab_and_ac_without_bc() {
         created.push((id, ip));
     }
     let ((dev_a, addr_a), (dev_b, addr_b), (dev_c, addr_c)) = (created[0], created[1], created[2]);
-    assert!(state.snapshot().acl.allows(addr_b, addr_c, PROTO_TCP, Some(80)));
+    assert!(state.snapshot().acl.allows(addr_b, addr_c));
 
     // Edit Default to {A, B} and create Group AC = {A, C}.
     let (s, _) = api_call(
@@ -237,9 +241,9 @@ async fn overlapping_groups_enforce_ab_and_ac_without_bc() {
 
     // Verify ACL and route directory: A<->B and A<->C allowed; B<->C blocked.
     let acl = &state.snapshot().acl;
-    assert!(acl.allows(addr_a, addr_b, PROTO_TCP, Some(443)) && acl.allows(addr_b, addr_a, PROTO_TCP, Some(443)));
-    assert!(acl.allows(addr_a, addr_c, PROTO_TCP, Some(443)) && acl.allows(addr_c, addr_a, PROTO_TCP, Some(443)));
-    assert!(!acl.allows(addr_b, addr_c, PROTO_TCP, Some(443)) && !acl.allows(addr_c, addr_b, PROTO_TCP, Some(443)));
+    assert!(acl.allows(addr_a, addr_b) && acl.allows(addr_b, addr_a));
+    assert!(acl.allows(addr_a, addr_c) && acl.allows(addr_c, addr_a));
+    assert!(!acl.allows(addr_b, addr_c) && !acl.allows(addr_c, addr_b));
     assert_eq!(route_peer_names(&control, addr_a).await, vec!["B", "C"]);
     assert_eq!(route_peer_names(&control, addr_b).await, vec!["A"]);
     assert_eq!(route_peer_names(&control, addr_c).await, vec!["A"]);
@@ -255,7 +259,7 @@ async fn overlapping_groups_enforce_ab_and_ac_without_bc() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(updated_b["group_ids"], json!([default_id, group_ac]));
-    assert!(state.snapshot().acl.allows(addr_b, addr_c, PROTO_TCP, Some(80)));
+    assert!(state.snapshot().acl.allows(addr_b, addr_c));
 }
 
 #[tokio::test]
@@ -334,4 +338,35 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
         api_call(&app, "alice-tok", Method::POST, "/devices", Some(json!({ "name": "AfterDel" }))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(after_del["device"]["group_ids"], json!([]));
+}
+
+#[tokio::test]
+async fn create_acl_rejects_unknown_ports_field() {
+    let state = make_state();
+    let admin = state.db.create_user("admin", "unused", "admin").unwrap().id;
+    state.db.create_api_token(admin, "test", &sha256_hex(b"admin-tok")).unwrap();
+    state.rebuild().unwrap();
+    let app = api::router(state.clone());
+
+    let (status, _) = api_call(
+        &app,
+        "admin-tok",
+        Method::POST,
+        "/acl",
+        Some(json!({ "src": "any", "dst": "any", "ports": "tcp:22" })),
+    )
+    .await;
+    assert!(status.is_client_error(), "expected 4xx, got {status}");
+    assert!(state.db.acl_rules().unwrap().is_empty());
+
+    let (status, _) = api_call(
+        &app,
+        "admin-tok",
+        Method::POST,
+        "/acl",
+        Some(json!({ "src": "any", "dst": "any", "description": "allow all" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.db.acl_rules().unwrap().len(), 1);
 }

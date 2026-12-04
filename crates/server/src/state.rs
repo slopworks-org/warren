@@ -268,8 +268,7 @@ impl AppState {
         }
         // A stable order lets the apply task recognize an unchanged peer set.
         peers.sort_by_key(|p| p.ip);
-        let acl_rules: Vec<Rule> =
-            rows.acl_rules.into_iter().map(|r| Rule { src: r.src, dst: r.dst, ports: r.ports }).collect();
+        let acl_rules: Vec<Rule> = rows.acl_rules.into_iter().map(|r| Rule { src: r.src, dst: r.dst }).collect();
         let mut acl = Acl::compile(&nodes, &acl_rules);
         acl.e2ee = acl
             .all
@@ -383,10 +382,7 @@ impl AppState {
                     // Let the first application sender initiate the WireGuard handshake.
                     keepalive: 0,
                 });
-            } else if [(d.address, ip), (ip, d.address)]
-                .iter()
-                .any(|pair| snap.acl.all.contains(pair) || snap.acl.ports.contains_key(pair))
-            {
+            } else if [(d.address, ip), (ip, d.address)].iter().any(|pair| snap.acl.all.contains(pair)) {
                 hub_ips.push(ip);
             }
         }
