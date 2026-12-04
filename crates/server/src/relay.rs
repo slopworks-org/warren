@@ -57,7 +57,7 @@ pub(crate) struct Relay {
 impl Relay {
     pub(crate) fn retain(&mut self, snap: &Snapshot) {
         self.sessions.retain(|ip, s| {
-            snap.active_device(s.device).is_some_and(|d| d.e2ee && d.address == *ip && d.public_key == s.public_key)
+            snap.active_device(s.device).is_some_and(|d| d.address == *ip && d.public_key == s.public_key)
         });
     }
 
@@ -150,7 +150,6 @@ mod tests {
     fn device(db: &Db, owner: i64, host: u8) -> Device {
         let ip = Ipv4Addr::new(10, 77, 0, host);
         let id = db.create_device(owner, "node", &codec::encode_key(&[host; 32]), ip).unwrap();
-        db.enable_e2ee(id, &codec::encode_key(&[host; 32])).unwrap();
         db.device(id).unwrap().unwrap()
     }
 

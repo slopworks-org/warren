@@ -2,9 +2,8 @@
 //!
 //! Devices of the same user reach each other when they share a device group;
 //! anything else needs an administrator rule. Rules are symmetric ("both sides
-//! may reach each other"). The compiled [`Acl`] is what the backends enforce:
-//! the kernel backend turns it into an nftables ruleset, the userspace one
-//! checks it per packet, and the relay enforces E2EE pairs.
+//! may reach each other"), and every allowed pair uses end-to-end encryption.
+//! The compiled [`Acl`] is what the tunnel and blind relay enforce.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -94,12 +93,10 @@ pub struct Node {
     pub groups: BTreeSet<i64>,
 }
 
-/// The compiled allow-list, keyed by `(source, destination)` address.
+/// The compiled allow-list of mutual E2EE pairs, keyed by `(source, destination)` address.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Acl {
-    /// Pairs allowed to exchange traffic.
-    pub all: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
-    /// Mutually allowed pairs that must never be forwarded by the hub, including existing flows.
+    /// Mutually allowed pairs using end-to-end encryption.
     pub e2ee: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
 }
 
@@ -122,12 +119,12 @@ impl OwnerNodes<'_> {
             if source.groups.len() > 1 && groups().map(Vec::len).sum::<usize>() > self.nodes.len() {
                 for dest in &self.nodes {
                     if dest.ip != source.ip && !source.groups.is_disjoint(&dest.groups) {
-                        acl.all.insert((source.ip, dest.ip));
+                        acl.e2ee.insert((source.ip, dest.ip));
                     }
                 }
             } else {
                 for group in groups() {
-                    acl.all.extend(pairs(std::slice::from_ref(&source.ip), group));
+                    acl.e2ee.extend(pairs(std::slice::from_ref(&source.ip), group));
                 }
             }
         }
@@ -170,17 +167,17 @@ impl Acl {
                 continue;
             }
             for (a, b) in pairs(&subjects[&rule.src], dst) {
-                acl.all.insert((a, b));
-                acl.all.insert((b, a));
+                acl.e2ee.insert((a, b));
+                acl.e2ee.insert((b, a));
             }
         }
         acl
     }
 
-    /// True if `src` and `dst` are mutually allowed to exchange traffic.
+    /// True if `src` and `dst` are mutually allowed to exchange encrypted traffic.
     #[must_use]
     pub fn allows(&self, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
-        self.all.contains(&(src, dst))
+        self.e2ee.contains(&(src, dst))
     }
 }
 

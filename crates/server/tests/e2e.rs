@@ -410,7 +410,14 @@ fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &
     check_audit(admin, &bob);
 }
 
-fn check_legacy_trial(dev: &Netns, admin: &Client, agent_bin: &str, dir: &Path, iface: &str, url: &str) {
+fn check_trial_and_non_e2ee_rejection(
+    dev: &Netns,
+    admin: &Client,
+    agent_bin: &str,
+    dir: &Path,
+    iface: &str,
+    url: &str,
+) {
     use warren_proto::{AgentConfig, CONFIG_PATH, Kv, REGISTER_PATH, codec, register};
 
     let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "legacy" })));
@@ -442,7 +449,7 @@ fn check_legacy_trial(dev: &Netns, admin: &Client, agent_bin: &str, dir: &Path, 
     assert_eq!(trial.stdout, b"R", "{}", String::from_utf8_lossy(&trial.stderr));
     assert!(String::from_utf8_lossy(&trial.stderr).contains("waiting for the supervisor to commit"));
 
-    // Restore the old worker's tunnel from disk and poll with its pre-E2EE wire protocol.
+    // Restore the worker's tunnel from disk and verify non-E2EE polls are rejected with 426.
     let rollback = fs::read_to_string(dir.join("agent.conf")).unwrap();
     let legacy = AgentConfig::from_kv(&Kv::parse(&rollback).unwrap()).unwrap();
     let hub = &legacy.peers[0];
@@ -464,10 +471,9 @@ fn check_legacy_trial(dev: &Netns, admin: &Client, agent_bin: &str, dir: &Path, 
     dev.must(&["ip", "link", "set", iface, "up"]);
     let url = format!("http://{}{CONFIG_PATH}?agent=old", legacy.control);
     let poll = dev.exec(&["curl", "-sS", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", &url]);
-    assert_eq!(poll.stdout, b"200", "{}", String::from_utf8_lossy(&poll.stderr));
-    assert_eq!(rollback, config.encode());
+    assert_eq!(poll.stdout, b"426", "non-E2EE poll must return 426: {}", String::from_utf8_lossy(&poll.stderr));
+    assert_eq!(rollback, format!("e2ee_required=1\n{}", config.encode()));
     let device = format!("/devices/{}", legacy.device_id);
-    assert_eq!(admin.ok("GET", &device, None)["e2ee"], false);
     admin.ok("DELETE", &device, None);
 }
 
@@ -490,7 +496,7 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     .map(ToString::to_string)
     .collect();
     let server_url = format!("http://{}.1:{}", s.subnet, s.http_port);
-    check_legacy_trial(dev, admin, agent_bin, &cfg_dir, &iface, &server_url);
+    check_trial_and_non_e2ee_rejection(dev, admin, agent_bin, &cfg_dir, &iface, &server_url);
     let up = agent_args(&common, &[agent_bin, "up", "--server", &server_url, "--token", token]);
     let mut force = up.clone();
     force.push("--force");

@@ -201,8 +201,7 @@ impl Backend {
 }
 
 /// Renders the ACL as an nftables script that atomically replaces the
-/// `inet warren` table. Traffic between devices through `iface` is dropped
-/// unless allowed; replies pass through connection tracking.
+/// `inet warren` table. Traffic between devices through `iface` is dropped.
 #[must_use]
 pub fn nft_ruleset(iface: &str, acl: &Acl) -> String {
     let mut s = String::new();
@@ -215,10 +214,6 @@ pub fn nft_ruleset(iface: &str, acl: &Acl) -> String {
     }
     let _ = writeln!(s, "  }}");
     let _ = writeln!(s, "  set allow_all {{\n    type ipv4_addr . ipv4_addr");
-    if !acl.all.is_empty() {
-        let elems: Vec<String> = acl.all.iter().map(|(a, b)| format!("{a} . {b}")).collect();
-        let _ = writeln!(s, "    elements = {{ {} }}", elems.join(", "));
-    }
     let _ = writeln!(
         s,
         "  }}\n  set allow_port {{\n    type ipv4_addr . ipv4_addr . inet_proto . inet_service\n    flags interval"
@@ -242,7 +237,7 @@ mod tests {
     use crate::acl::{Node, Rule, Subject};
 
     #[test]
-    fn nft_ruleset_lists_pairs() {
+    fn nft_ruleset_lists_e2ee_pairs() {
         let ip = |n| Ipv4Addr::new(10, 77, 0, n);
         let nodes = [
             Node { device: 1, user: 1, ip: ip(2), groups: [1].into() },
@@ -250,12 +245,11 @@ mod tests {
             Node { device: 3, user: 2, ip: ip(4), groups: [2].into() },
         ];
         let rules = [Rule { src: Subject::Device(3), dst: Subject::Device(1) }];
-        let mut acl = Acl::compile(&nodes, &rules);
-        acl.e2ee.extend([(ip(2), ip(3)), (ip(3), ip(2))]);
+        let acl = Acl::compile(&nodes, &rules);
         let s = nft_ruleset("warren0", &acl);
         assert!(s.find("@e2ee counter drop").unwrap() < s.find("ct state established").unwrap());
         assert!(s.starts_with("table inet warren\ndelete table inet warren\n"));
-        assert!(s.contains("elements = { 10.77.0.2 . 10.77.0.3, 10.77.0.3 . 10.77.0.2 }"));
+        assert!(s.contains("10.77.0.2 . 10.77.0.3"));
         assert!(s.contains("10.77.0.4 . 10.77.0.2"));
         assert!(s.contains("10.77.0.2 . 10.77.0.4"));
         assert!(s.contains("iifname \"warren0\" drop"));

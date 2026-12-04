@@ -104,9 +104,6 @@ CREATE TABLE IF NOT EXISTS devices (
     agent_version TEXT NOT NULL DEFAULT '',
     last_seen_at INTEGER
 );
-CREATE TABLE IF NOT EXISTS device_e2ee (
-    device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
-);
 CREATE TABLE IF NOT EXISTS device_updates (
     device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
     allowed INTEGER NOT NULL,
@@ -287,8 +284,6 @@ pub struct Device {
     pub address: Ipv4Addr,
     /// Agent or legacy manual config.
     pub kind: DeviceKind,
-    /// This agent has negotiated peer-to-peer encryption over its control tunnel.
-    pub e2ee: bool,
     /// Disabled devices are removed from the hub but kept.
     pub enabled: bool,
     /// Creation time.
@@ -467,8 +462,7 @@ const DEVICE_COLS: &str =
      (SELECT allowed FROM device_updates WHERE device_id = devices.id),
      (SELECT target FROM device_updates WHERE device_id = devices.id),
      (SELECT generation FROM device_updates WHERE device_id = devices.id),
-     (SELECT channel FROM device_updates WHERE device_id = devices.id),
-     EXISTS(SELECT 1 FROM device_e2ee WHERE device_id = devices.id)";
+     (SELECT channel FROM device_updates WHERE device_id = devices.id)";
 
 fn device_row(r: &Row<'_>) -> DbResult<Device> {
     let address: String = r.get(4)?;
@@ -481,7 +475,6 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
         address: address.parse().map_err(|_| DbError::Corrupt("devices.address"))?,
         kind: enum_from(&kind, "devices.kind")?,
         enabled: r.get(6)?,
-        e2ee: r.get(16)?,
         created_at: r.get(7)?,
         hostname: r.get(8)?,
         os: r.get(9)?,
@@ -770,7 +763,8 @@ impl Db {
             )?;
         }
         tx.execute_batch(
-            "DROP TABLE IF EXISTS resource_grants;
+            "DROP TABLE IF EXISTS device_e2ee;
+             DROP TABLE IF EXISTS resource_grants;
              DROP TABLE IF EXISTS resources;
              UPDATE devices SET enabled = 0 WHERE kind = 'manual';",
         )?;
@@ -1052,14 +1046,6 @@ impl Db {
     }
 
     // ---- devices ----
-
-    pub(crate) fn enable_e2ee(&self, id: i64, key: &str) -> DbResult<()> {
-        self.c().execute(
-            "INSERT OR IGNORE INTO device_e2ee SELECT id FROM devices WHERE id=?1 AND public_key=?2 AND kind='agent' AND enabled",
-            params![id, key],
-        )?;
-        Ok(())
-    }
 
     fn read_devices(c: &Connection) -> DbResult<Vec<Device>> {
         collect(c, &format!("SELECT {DEVICE_COLS} FROM devices ORDER BY id"), [], device_row)
@@ -1426,7 +1412,7 @@ impl Db {
         public_key: &str,
         address: Ipv4Addr,
     ) -> DbResult<Option<i64>> {
-        self.register_device_inner(token_id, name, public_key, address, false, None)
+        self.register_device_inner(token_id, name, public_key, address, None)
     }
 
     pub(crate) fn register_device_inner(
@@ -1435,7 +1421,6 @@ impl Db {
         name: &str,
         public_key: &str,
         address: Ipv4Addr,
-        e2ee: bool,
         receipt: Option<ReceiptSigner<'_>>,
     ) -> DbResult<Option<i64>> {
         let mut c = self.c();
@@ -1453,9 +1438,6 @@ impl Db {
         let Some((user, group_ids)) = token else { return Ok(None) };
         let group_ids = parse_group_ids(group_ids)?;
         let id = insert_device(&tx, user, name, public_key, address, time)?;
-        if e2ee {
-            tx.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [id])?;
-        }
         attach_device_groups(&tx, user, id, group_ids.as_deref())?;
         if let Some(receipt) = receipt {
             let device = read_device(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -1808,7 +1790,6 @@ mod tests {
                 "phone",
                 "key",
                 Ipv4Addr::new(10, 77, 0, 2),
-                false,
                 Some(ReceiptSigner { request_hash: "hash", sign: &|_| "signed reply".into() }),
             )
             .unwrap()
@@ -1930,10 +1911,17 @@ mod tests {
     }
 
     #[test]
-    fn migrating_legacy_manual_devices() {
+    fn migrating_legacy_manual_devices_and_e2ee_table() {
         let (db, u) = db_with_user();
         let agent_id = db.create_device(u.id, "agent", "k-agent", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         let conn = db.conn.into_inner().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE device_e2ee (
+                 device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
+             );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [agent_id]).unwrap();
         conn.execute(
             "INSERT INTO devices (user_id, name, public_key, address, kind, enabled, created_at)
              VALUES (?1, 'legacy-manual', 'k-manual', '10.77.0.3', 'manual', 1, 1)",
@@ -1944,6 +1932,16 @@ mod tests {
 
         let db = Db::init(conn).unwrap();
         let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+
+        let exists: bool = db
+            .c()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'device_e2ee')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!exists, "device_e2ee should be dropped");
 
         let agent = db.device(agent_id).unwrap().unwrap();
         assert!(agent.enabled);

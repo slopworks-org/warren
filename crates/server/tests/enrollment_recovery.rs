@@ -126,7 +126,6 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     drop(abandoned); // The client never reads the committed response.
 
     let device = state.db.devices().unwrap().pop().unwrap();
-    assert!(device.e2ee);
     state.db.update_device(device.id, Some("Renamed"), None).unwrap();
     assert_eq!(request(addr, RESUMABLE, &signed(&token, 43, true)).await.0, StatusCode::FORBIDDEN);
     assert_eq!(request(addr, RESUMABLE, enrollment.split("mac=").next().unwrap()).await.0, StatusCode::FORBIDDEN);
@@ -152,7 +151,6 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     assert!(second.get("relay_secret").is_none());
     let snapshot = state.snapshot();
     let peer = snapshot.devices.get(&second.parse_field("device_id").unwrap()).unwrap();
-    assert!(peer.e2ee);
     // Neither client has polled. Both directions already require peer encryption.
     assert!(snapshot.acl.e2ee.contains(&(peer.address, device.address)));
     assert!(snapshot.acl.e2ee.contains(&(device.address, peer.address)));

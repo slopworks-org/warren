@@ -102,6 +102,7 @@ async fn android_qr_uses_scoped_one_time_agent_tokens() {
     let bytes = to_bytes(Body::new(reply.into_body()), 8192).await.unwrap();
     let reply = Kv::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
     assert!(verify_reply(&token.secret, "test-nonce", &reply));
+    assert_eq!(reply.get("e2ee"), Some("1"));
     let config = AgentConfig::from_kv(&reply).unwrap();
     assert_eq!(config.name, "Lab phone");
     let device = state.db.device(i64::try_from(config.device_id).unwrap()).unwrap().unwrap();
