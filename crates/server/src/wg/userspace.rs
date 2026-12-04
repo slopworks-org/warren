@@ -111,20 +111,18 @@ impl HubSession {
 }
 
 fn allow_flow(acl: &Acl, flows: &mut HashMap<FlowKey, Instant>, key: FlowKey, now: Instant) -> bool {
-    let (src, dst, proto, sport, dport) = key;
+    let (src, dst, _proto, _sport, _dport) = key;
     if acl.e2ee.contains(&(src, dst)) {
         return false;
     }
-    let reverse = (dst, src, proto, dport, sport);
+    let reverse = (dst, src, key.2, key.4, key.3);
     // A cached reply still needs its originating direction to be authorized
     // by the current policy. Never resurrect legacy flows after an ACL edit.
-    if flows.get(&reverse).is_some_and(|t| now.duration_since(*t) < FLOW_TTL)
-        && acl.allows(dst, src, proto, Some(sport))
-    {
+    if flows.get(&reverse).is_some_and(|t| now.duration_since(*t) < FLOW_TTL) && acl.allows(dst, src) {
         flows.insert(reverse, now);
         return true;
     }
-    if !acl.allows(src, dst, proto, Some(dport)) {
+    if !acl.allows(src, dst) {
         return false;
     }
     if flows.len() >= MAX_FLOWS && !flows.contains_key(&key) {
