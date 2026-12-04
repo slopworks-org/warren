@@ -364,9 +364,15 @@ fn scenario(s: &Scenario) {
         std::panic::resume_unwind(panic);
     }
 
-    // A clean shutdown removes the hub interface.
+    // A clean shutdown removes the hub interface and firewall table.
     server.terminate();
     assert!(warren_wgctl::link_index(&server_iface).is_none(), "hub interface left behind");
+    if s.backend == "kernel" {
+        assert!(
+            !Command::new("nft").args(["list", "table", "inet", "warren"]).output().unwrap().status.success(),
+            "nft table inet warren left behind"
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -393,12 +399,24 @@ struct TestEnv<'a> {
     agent_bin: &'a str,
 }
 
+fn assert_hub_forwarding_disabled(s: &Scenario) {
+    let iface = format!("wrs{}", s.tag);
+    let path = format!("/proc/sys/net/ipv4/conf/{iface}/forwarding");
+    assert_eq!(fs::read_to_string(&path).unwrap().trim(), "0", "hub interface forwarding must remain disabled");
+    if s.backend == "kernel" {
+        let rules = must(&["nft", "list", "table", "inet", "warren"]);
+        assert!(rules.contains(&format!("iifname \"{iface}\" drop")), "missing ingress forward drop:\n{rules}");
+        assert!(rules.contains(&format!("oifname \"{iface}\" drop")), "missing egress forward drop:\n{rules}");
+    }
+}
+
 fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &str) {
     let env = TestEnv { s, dir, dev, agent_bin };
     admin.login("admin", "admin-password-1");
     assert_eq!(admin.ok("GET", "/me", None)["user"]["role"], "admin");
     check_admin_edge(s, admin);
     let mut agent = register_agent(s, dir, dev, admin, agent_bin);
+    assert_hub_forwarding_disabled(s);
     let (bob, bob_id) = check_users_and_isolation(s, dir, admin, agent.id);
     let bob = check_two_factor(bob);
     check_mandatory_2fa(dir, admin, s.https_port);
@@ -406,6 +424,7 @@ fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &
     check_symmetric_acl(&env, admin, &bob, bob_id, &agent);
     relay::remote(s, dir, dev, admin, agent_bin, &agent);
     check_lan_peers(s, dir, dev, admin, agent_bin, &agent);
+    assert_hub_forwarding_disabled(s);
     check_failures_restart_revoke(s, dir, dev, admin, &mut agent);
     check_audit(admin, &bob);
 }
