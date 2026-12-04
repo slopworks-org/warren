@@ -470,11 +470,11 @@ async function devicesPage(el) {
           const names = (d.group_ids || []).map((id) => groupById.get(id)).filter(Boolean);
           const isAgent = d.kind === 'agent';
           const encryption = d.e2ee_peer_count
-            ? `E2EE required · ${d.e2ee_peer_count} ${d.e2ee_peer_count === 1 ? 'peer' : 'peers'}`
-            : d.e2ee ? 'E2EE capable' : 'Hub terminated';
+            ? `E2EE · ${d.e2ee_peer_count} ${d.e2ee_peer_count === 1 ? 'peer' : 'peers'}`
+            : 'E2EE · No peers';
           const badge = isAgent
             ? h('span', { class: d.e2ee_peer_count ? 'badge ok' : 'badge plain', text: encryption,
-                title: d.e2ee ? 'Policy requires end-to-end encryption between mutually allowed, capable peers.' : 'The hub terminates WireGuard for this device.' })
+                title: 'End-to-end encryption between mutually allowed peers.' })
             : h('span', { class: 'badge warn', text: 'Legacy · Unsupported',
                 title: 'Manual WireGuard configs are no longer supported. Re-enroll this device with an agent or the Warren Android app.' });
           const subtitle = isAgent

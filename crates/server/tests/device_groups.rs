@@ -132,7 +132,7 @@ async fn control_config(control: &Router, ip: Ipv4Addr, query: &str) -> Kv {
 }
 
 async fn route_peer_names(control: &Router, ip: Ipv4Addr) -> Vec<String> {
-    control_config(control, ip, "route_peers=1")
+    control_config(control, ip, "e2ee=1&session=0123456789abcdef0123456789abcdef&route_peers=1")
         .await
         .get_all("route_peer")
         .map(|row| row.splitn(3, ' ').nth(2).unwrap_or_default().to_string())
@@ -145,15 +145,13 @@ async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
 
     let (state, path) = file_state("historical-device-keys");
     let owner = state.db.create_user("owner", "unused", "user").unwrap().id;
-    let db = rusqlite::Connection::open(&path).unwrap();
     let address = |n| Ipv4Addr::new(10, 77, 0, n);
     let mut one = [0; 32];
     one[0] = 1;
     let valid = [11, 12].map(|n| encode_key(&x25519_dalek::x25519([n; 32], x25519_dalek::X25519_BASEPOINT_BYTES)));
     let invalid = [encode_key(&[0; 32]), encode_key(&one), encode_key(&[0xff; 32]), "malformed".into()];
     for (n, key) in (2..).zip(valid.iter().chain(&invalid)) {
-        let id = state.db.create_device(owner, "agent", key, address(n)).unwrap();
-        db.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [id]).unwrap();
+        state.db.create_device(owner, "agent", key, address(n)).unwrap();
     }
     state.rebuild().unwrap();
     assert_eq!(state.snapshot().peers.iter().map(|p| p.ip).collect::<Vec<_>>(), [address(2), address(3)]);
@@ -166,7 +164,7 @@ async fn invalid_historical_keys_are_excluded_from_live_peer_configs() {
         assert_eq!(&relay.peers[0].public_key, key);
         assert_eq!(relay.peers[0].host_ip(), Some(address(peer)));
     }
-    drop((db, control));
+    drop(control);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -288,6 +286,7 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
         .unwrap();
     state.rebuild().unwrap();
     assert_eq!(state.snapshot().device_groups.get(&iso_id), None);
+
     let (s, tok_resp) = api_call(
         &app,
         "alice-tok",

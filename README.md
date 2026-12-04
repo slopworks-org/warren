@@ -10,11 +10,11 @@
 Connect routers, home servers, laptops, and phones into a private WireGuard overlay network through one small VPS. Devices dial out to the hub, so Warren works behind NAT and CGNAT with no open ports at home.
 
 - **Single-binary hub server** — One Rust binary bundles the WireGuard hub, automatic Let's Encrypt HTTPS, web admin UI, HTTP API, and SQLite.
-- **Tiny router and host agent.** The sub-megabyte static agent runs on OpenWrt and Linux. On macOS it uses `wireguard-go`. Current agents and the Android app encrypt mutually authorized traffic to each other's WireGuard keys. They use a shared LAN when available and a blind UDP relay otherwise. Legacy agents retain hub forwarding.
+- **Tiny router and host agent.** The sub-megabyte static agent runs on OpenWrt and Linux. On macOS it uses `wireguard-go`. Agents and the Android app encrypt all authorized peer traffic end-to-end between their own WireGuard keys, using a shared LAN directly when available and a blind UDP relay otherwise.
 - **Mobile client** — Enroll phones with the native Warren Android app using a one-time QR code.
-- **Access control built in** — Users and roles, TOTP two-factor login, device groups, ACL rules, and an audit log.
+- **Access control built in** — Users and roles, TOTP two-factor login, device groups, symmetric ACL rules, and an audit log.
 
-The authenticated hub supplies peer public keys and access policy. For E2EE pairs the relay learns device addresses, packet sizes, and timing. Only the two endpoints hold the WireGuard session keys. The admin device list shows the number of E2EE peers, and `warren status` shows which transport each peer uses.
+The hub manages registration, peer public keys, and symmetric access policy without forwarding peer traffic. When peers fall back to the blind UDP relay, the relay sees only device addresses, packet sizes, and timing; only the two endpoints hold the WireGuard session keys. The admin device list shows each device's E2EE peer count, and `warren status` shows which transport each peer uses.
 
 ## Quick start
 

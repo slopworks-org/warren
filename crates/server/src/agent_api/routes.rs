@@ -28,7 +28,7 @@ pub(super) fn row(device: &Device) -> String {
 fn destinations(snap: &Snapshot, source: Ipv4Addr, after: Option<Ipv4Addr>) -> impl Iterator<Item = &Device> {
     let start = after.map_or(Included((source, Ipv4Addr::UNSPECIFIED)), |ip| Excluded((source, ip)));
     let range = (start, Included((source, Ipv4Addr::BROADCAST)));
-    snap.acl.all.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip))
+    snap.acl.e2ee.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip))
 }
 
 pub(super) struct Page {

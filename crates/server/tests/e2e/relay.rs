@@ -158,7 +158,7 @@ pub(super) fn enroll(s: &Scenario, dir: &Path, ns: &Netns, admin: &Client, bin: 
     let device =
         || admin.ok("GET", "/devices", None).as_array().unwrap().iter().find(|d| d["name"] == name).unwrap().clone();
     let d = device();
-    assert_eq!(d["e2ee"], true, "hub policy is pinned before the first poll");
+    assert_eq!(d["kind"], "agent");
     let saved = fs::read_to_string(etc.join("agent.conf")).unwrap();
     assert!(saved.lines().any(|line| line == "e2ee_required=1"));
     assert!(!saved.contains("relay_secret"));

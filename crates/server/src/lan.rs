@@ -40,10 +40,10 @@ pub struct LanReport {
 }
 
 impl LanReport {
-    /// Parses the `lan` and `port` poll parameters; `None` when the agent
-    /// reported nothing usable.
+    /// Parses the `lan`, `port` and `direct_port` poll parameters; `None` when
+    /// the agent reported nothing usable.
     #[must_use]
-    pub fn parse(lan: &str, port: u16) -> Option<LanReport> {
+    pub fn parse(lan: &str, port: u16, direct_port: u16) -> Option<LanReport> {
         let addrs: Vec<LanAddr> = lan
             .split(',')
             .filter_map(|a| {
@@ -53,7 +53,7 @@ impl LanReport {
             })
             .take(MAX_ADDRESSES)
             .collect();
-        (port != 0 && !addrs.is_empty()).then_some(LanReport { addrs, port, direct_port: 0 })
+        ((port != 0 || direct_port != 0) && !addrs.is_empty()).then_some(LanReport { addrs, port, direct_port })
     }
 
     /// The address of `self` that `other` can reach on a shared subnet,
@@ -98,7 +98,8 @@ pub fn endpoint(a: &Seen<'_>, b: &Seen<'_>) -> Option<SocketAddrV4> {
     }
     a.report.reachable_from(b.report)?;
     let ip = b.report.reachable_from(a.report)?;
-    Some(SocketAddrV4::new(ip, b.report.port))
+    let port = if b.report.direct_port != 0 { b.report.direct_port } else { b.report.port };
+    (port != 0).then_some(SocketAddrV4::new(ip, port))
 }
 
 #[cfg(test)]
@@ -106,7 +107,7 @@ mod tests {
     use super::*;
 
     fn report(lan: &str, port: u16) -> LanReport {
-        LanReport::parse(lan, port).unwrap()
+        LanReport::parse(lan, port, port).unwrap()
     }
 
     fn seen<'a>(report: &'a LanReport, public: &str) -> Seen<'a> {
@@ -118,9 +119,16 @@ mod tests {
         let r = report("192.168.1.10/24, 8.8.8.8/24,10.0.0.1/32,172.16.0.5/12,junk", 41000);
         assert_eq!(r.addrs.len(), 2);
         assert_eq!(r.addrs[1], LanAddr { ip: Ipv4Addr::new(172, 16, 0, 5), prefix: 12 });
-        assert_eq!(LanReport::parse("192.168.1.10/24", 0), None);
-        assert_eq!(LanReport::parse("8.8.8.8/24", 1), None);
-        assert_eq!(LanReport::parse("", 1), None);
+        assert_eq!(LanReport::parse("192.168.1.10/24", 0, 0), None);
+        let direct_only = LanReport::parse("192.168.1.10/24", 0, 42000).unwrap();
+        assert_eq!((direct_only.port, direct_only.direct_port), (0, 42000));
+        let other = LanReport::parse("192.168.1.11/24", 0, 43000).unwrap();
+        assert_eq!(
+            endpoint(&seen(&direct_only, "203.0.113.5"), &seen(&other, "203.0.113.5")),
+            Some("192.168.1.11:43000".parse().unwrap())
+        );
+        assert_eq!(LanReport::parse("8.8.8.8/24", 1, 0), None);
+        assert_eq!(LanReport::parse("", 1, 0), None);
     }
 
     #[test]
