@@ -6,7 +6,7 @@ use libc::{
     IFA_ADDRESS, IFA_LOCAL, IFLA_IFNAME, IFLA_INFO_KIND, IFLA_LINKINFO, IFLA_MTU, RTM_DELADDR, RTM_DELLINK,
     RTM_GETADDR, RTM_NEWADDR, RTM_NEWLINK,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -387,19 +387,25 @@ fn host_route_header(destination: IpAddr) -> [u8; 12] {
     header
 }
 
-pub fn host_routes(index: u32) -> io::Result<BTreeSet<Ipv4Addr>> {
+pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
     let header = host_route_header(Ipv4Addr::UNSPECIFIED.into());
     let mut query = [0; 12];
     query[0] = header[0];
     let routes = Socket::open(libc::NETLINK_ROUTE)?.request(Msg::new(&query), libc::RTM_GETROUTE, NLM_F_DUMP)?;
-    let mut ips = BTreeSet::new();
+    let mut ips = BTreeMap::new();
     for r in routes {
         let Some(attrs) = r.get(12..) else { continue };
         if r[..8] == header[..8]
             && Attrs(attrs).any(|(t, v)| t == libc::RTA_OIF && ne_u32(v) == Some(index))
             && let Some(IpAddr::V4(ip)) = Attrs(attrs).find(|(t, _)| *t == libc::RTA_DST).and_then(|(_, v)| ip_from(v))
         {
-            ips.insert(ip);
+            let prefsrc = Attrs(attrs).find(|(t, _)| *t == libc::RTA_PREFSRC).and_then(|(_, v)| ip_from(v)).and_then(
+                |ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                },
+            );
+            ips.insert(ip, prefsrc);
         }
     }
     Ok(ips)

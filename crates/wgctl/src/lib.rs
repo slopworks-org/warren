@@ -8,7 +8,7 @@
 //! socket. On other systems every call fails with
 //! [`std::io::ErrorKind::Unsupported`], so the workspace still builds there.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -398,11 +398,11 @@ interface_operations! {
         /// When the interface or the address does not exist.
         fn del_address(addr: AllowedIp) -> () => "removing address from";
 
-        /// Lists static IPv4 host routes through the interface.
+        /// Lists static IPv4 host routes through the interface and their preferred source on Linux.
         ///
         /// # Errors
         /// When the routing table cannot be read.
-        fn host_routes() -> BTreeSet<Ipv4Addr> => "reading host routes on";
+        fn host_routes() -> BTreeMap<Ipv4Addr, Option<Ipv4Addr>> => "reading host routes on";
 
         /// Installs or removes a host route through the interface, using `source` locally.
         /// Removing a route that is already absent succeeds.

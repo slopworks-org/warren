@@ -203,7 +203,7 @@ impl Interfaces {
             && proxy.with_installed(|peers| self.mesh.matches(&mesh, peers))
             && (pinned.is_empty()
                 || iface.host_routes().is_ok_and(|routes| {
-                    pinned.iter().all(|peer| peer.host_ip().is_some_and(|ip| routes.contains(&ip)))
+                    pinned.iter().all(|peer| peer.host_ip().is_some_and(|ip| routes.contains_key(&ip)))
                 }))
     }
 
@@ -334,7 +334,6 @@ fn configure_direct(
     let addresses = probe_addresses(iface, &addresses)?;
     iface.set_addresses(addresses)?;
     iface.allow_asymmetric()?;
-    links.track(iface, source, Vec::new())?;
     managed.configure(mesh, Vec::new(), retained)?;
     let mut pinned = BTreeSet::new();
     let config = if let Some(config) = &saved.tunnel.relay {

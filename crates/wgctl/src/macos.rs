@@ -7,7 +7,7 @@
 //! routes go through `ifconfig` and `route`.
 
 use crate::{AllowedIp, DeviceInfo, DeviceSet, NetworkState, if_index, uapi};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -262,10 +262,10 @@ pub fn set_device_at(_: &str, index: u32, set: &DeviceSet) -> io::Result<()> {
     uapi::set_device(&socket(&real_at(index)?), set)
 }
 
-pub fn host_routes(index: u32) -> io::Result<BTreeSet<Ipv4Addr>> {
+pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
     let real = real_at(index)?;
     let table = route_table("inet")?;
-    Ok(table.static_hosts().filter_map(|(ip, iface)| (iface == real).then_some(ip)).collect())
+    Ok(table.static_hosts().filter_map(|(ip, iface)| (iface == real).then_some((ip, None))).collect())
 }
 
 fn route_table(family: &str) -> io::Result<RouteTable> {

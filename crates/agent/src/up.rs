@@ -116,14 +116,9 @@ pub fn run(args: &Args) -> Result<()> {
     let reply = Kv::parse(&resp.body).map_err(|source| Error::Format { what: "registration reply", source })?;
     let tunnel_cfg = enrollment_config(&token, &nonce, &reply)?;
 
-    let saved = Saved {
-        server: server.clone(),
-        interface: args.interface.clone(),
-        mtu: DEFAULT_MTU,
-        tunnel: tunnel_cfg,
-        e2ee_required: true,
-    }
-    .bootstrap()?;
+    let saved =
+        Saved { server: server.clone(), interface: args.interface.clone(), mtu: DEFAULT_MTU, tunnel: tunnel_cfg }
+            .bootstrap()?;
     state::store_key(&paths.key(), &private)?;
     saved.store(&paths.config())?;
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);

@@ -55,8 +55,6 @@ pub struct Saved {
     pub interface: String,
     pub mtu: u32,
     pub tunnel: AgentConfig,
-    /// Once negotiated, every live config must contain peer encryption.
-    pub e2ee_required: bool,
 }
 
 fn format_err(what: &'static str) -> impl FnOnce(warren_proto::Error) -> Error {
@@ -87,7 +85,6 @@ impl Saved {
             server: kv.req("server").map_err(format_err("agent.conf"))?.to_string(),
             interface: kv.get("interface").unwrap_or(DEFAULT_INTERFACE).to_string(),
             mtu: kv.get("mtu").and_then(|m| m.parse().ok()).unwrap_or(DEFAULT_MTU),
-            e2ee_required: kv.get("e2ee_required") == Some("1") || tunnel.relay.is_some(),
             tunnel,
         })
     }
@@ -108,7 +105,6 @@ impl Saved {
             server: self.server.clone(),
             interface: self.interface.clone(),
             mtu: self.mtu,
-            e2ee_required: self.e2ee_required || config.relay.is_some(),
             tunnel: AgentConfig {
                 version: u64::MAX,
                 device_id: config.device_id,
@@ -128,23 +124,9 @@ impl Saved {
         kv.push("interface", &self.interface);
         kv.push("mtu", self.mtu.to_string());
         bootstrap.tunnel.write_kv(&mut kv);
-        if bootstrap.e2ee_required {
-            kv.push("e2ee_required", "1");
-        }
         let text = format!("# Managed by warren.\n{}", kv.encode());
         write_private(path, text.as_bytes())
     }
-}
-
-/// Record the hub's existing encryption requirement without replacing the rollback binary's configuration.
-pub fn pin_trial_encryption(path: &Path) -> Result<()> {
-    let old = fs::read_to_string(path).map_err(Error::io(format!("reading {}", path.display())))?;
-    let mut text = String::from("e2ee_required=1\n");
-    for line in old.lines().filter(|l| l.split_once('=').is_none_or(|(key, _)| key.trim() != "e2ee_required")) {
-        text.push_str(line);
-        text.push('\n');
-    }
-    write_private(path, text.as_bytes())
 }
 
 /// Atomically writes a file readable only by its owner.
@@ -498,7 +480,6 @@ mod tests {
             server: "https://vpn.example.com".into(),
             interface: "warren0".into(),
             mtu: 1420,
-            e2ee_required: false,
             tunnel: AgentConfig {
                 version: 1,
                 device_id: 2,
@@ -519,7 +500,6 @@ mod tests {
         saved.store(&paths.config()).unwrap();
         let back = Saved::load(&paths.config()).unwrap();
         assert_eq!(back.tunnel, saved.bootstrap().unwrap().tunnel);
-        assert!(!back.e2ee_required);
         assert_eq!(back.server, saved.server);
         let peer = |key, ip: &str| warren_proto::PeerConfig {
             public_key: codec::encode_key(&[key; 32]),
@@ -530,25 +510,22 @@ mod tests {
         saved.tunnel.relay =
             Some(warren_proto::RelayConfig { secret: [9; 32], port: 51821, peers: vec![peer(3, "10.77.0.5/32")] });
         saved.tunnel.update = "9.0.0".into();
-        // Earlier agents wrote the whole live policy (including legacy hub_ip and
-        // lan_peer_v2 lines). Reading it must retain the downgrade protection
-        // when the bootstrap is rewritten.
+        // Earlier agents wrote `e2ee_required`, `hub_ip`, and `lan_peer_v2` lines.
+        // Reading them must silently ignore the legacy fields and strip them on rewrite.
         let raw = format!(
-            "server={}\n{}hub_ip=10.77.0.4\nlan_peer_v2={} - 10.77.0.3/32 0\n",
+            "server={}\ne2ee_required=1\n{}hub_ip=10.77.0.4\nlan_peer_v2={} - 10.77.0.3/32 0\n",
             saved.server,
             saved.tunnel.to_kv().encode(),
             codec::encode_key(&[2; 32]),
         );
         fs::write(paths.config(), raw).unwrap();
         let legacy = Saved::load(&paths.config()).unwrap();
-        assert!(legacy.e2ee_required);
         legacy.store(&paths.config()).unwrap();
         let text = fs::read_to_string(paths.config()).unwrap();
-        for field in ["relay_secret", "relay_port", "e2ee_peer", "hub_ip", "lan_peer_v2", "update="] {
+        for field in ["e2ee_required", "relay_secret", "relay_port", "e2ee_peer", "hub_ip", "lan_peer_v2", "update="] {
             assert!(!text.contains(field), "persisted {field}");
         }
         let back = Saved::load(&paths.config()).unwrap();
-        assert!(back.e2ee_required);
         assert_eq!(back.tunnel.version, u64::MAX);
         assert_eq!(back.tunnel.peers[0].allowed_ips, ["10.77.0.1/32"]);
         let (sk, _) = generate_keypair().unwrap();
