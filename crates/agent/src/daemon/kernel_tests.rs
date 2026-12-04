@@ -470,3 +470,212 @@ fn forced_enrollment_verifies_both_interfaces_before_removing_either() {
     fs::remove_file(f.paths.key()).unwrap();
     assert!(crate::up::prepare_replacement(&args).is_err());
 }
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn upgrade_removes_stale_legacy_mesh_interface_only_when_owned() {
+    let _guard = NETWORK.lock().unwrap();
+    let f = Fixture::new();
+    let legacy_mesh = lan::interface(&f.hub);
+    let own_key = [7; 32];
+    let foreign_key = [99; 32];
+    wg::create_wireguard_link(&legacy_mesh).unwrap();
+    let _scratch = Scratch(legacy_mesh.clone());
+    wg::set_device(&legacy_mesh, &wg::DeviceSet { private_key: Some(foreign_key), ..Default::default() }).unwrap();
+    assert!(!crate::tunnel::remove_owned(&legacy_mesh, public_key(&own_key)).unwrap());
+    assert!(wg::link_index(&legacy_mesh).is_some());
+
+    wg::set_device(&legacy_mesh, &wg::DeviceSet { private_key: Some(own_key), ..Default::default() }).unwrap();
+    assert!(crate::tunnel::remove_owned(&legacy_mesh, public_key(&own_key)).unwrap());
+    assert!(wg::link_index(&legacy_mesh).is_none());
+}
+
+struct LanOverlap {
+    policy: TunnelPolicy,
+    proxy: Proxy,
+    dir: std::path::PathBuf,
+    hub: String,
+    lan: String,
+    _lan_link: Scratch,
+    _relay: UdpSocket,
+    live: AgentConfig,
+    source: Ipv4Addr,
+    control_ip: Ipv4Addr,
+    peer_a: Ipv4Addr,
+    peer_b: Ipv4Addr,
+}
+
+impl Drop for LanOverlap {
+    fn drop(&mut self) {
+        let _ = self.proxy.clear();
+        let _ = self.policy.interfaces.remove();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn lan_overlap_fixture() -> LanOverlap {
+    let hub = format!("wtest{}", codec::hex_encode(&random_bytes::<4>().unwrap()));
+    let lan = format!("lan{}", &hub[5..]);
+    ip(&["link", "add", &lan, "type", "dummy"]);
+    let lan_link = Scratch(lan.clone());
+    ip(&["link", "set", &lan, "up"]);
+    ip(&["address", "add", "10.77.1.2/24", "dev", &lan]);
+
+    let source = Ipv4Addr::new(10, 77, 0, 2);
+    let control_ip = Ipv4Addr::new(10, 77, 0, 1);
+    let peer_a = Ipv4Addr::new(10, 77, 1, 3);
+    let peer_b = Ipv4Addr::new(10, 77, 1, 4);
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let live = AgentConfig {
+        version: 1,
+        address: format!("{source}/16"),
+        control: format!("{control_ip}:7180"),
+        peers: vec![peer(2, "127.0.0.1:51820", "10.77.0.0/16")],
+        relay: Some(RelayConfig {
+            secret: [9; 32],
+            port: relay.local_addr().unwrap().port(),
+            peers: vec![peer(3, "", &format!("{peer_a}/32")), peer(4, "", &format!("{peer_b}/32"))],
+        }),
+        ..Default::default()
+    };
+    let mut legacy = live.clone();
+    legacy.relay = None;
+    let initial = Saved { interface: hub.clone(), server: "test".into(), mtu: 1420, tunnel: legacy };
+    let dir = std::env::temp_dir().join(&hub);
+    let paths = Paths { config_dir: dir.join("etc"), run_dir: dir.join("run") };
+    initial.store(&paths.config()).unwrap();
+
+    LanOverlap {
+        policy: TunnelPolicy::new(&Saved::load(&paths.config()).unwrap()).unwrap(),
+        proxy: Proxy::start().unwrap(),
+        dir,
+        hub,
+        lan,
+        _lan_link: lan_link,
+        _relay: relay,
+        live,
+        source,
+        control_ip,
+        peer_a,
+        peer_b,
+    }
+}
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn host_routes_beat_overlapping_lan_subnets_and_track_peer_changes() {
+    let _guard = NETWORK.lock().unwrap();
+    let mut c = lan_overlap_fixture();
+    let (hub, lan_name) = (c.hub.clone(), c.lan.clone());
+    let (source, control_ip, peer_a, peer_b) = (c.source, c.control_ip, c.peer_a, c.peer_b);
+
+    c.policy.apply(&[7; 32], &c.proxy).unwrap();
+    assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source))]));
+    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
+    assert!(!wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(wg::routes_to(&lan_name, peer_a.into()).unwrap());
+
+    c.policy.accept(Some(c.live.clone()), Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+    assert_eq!(
+        wg::host_routes(&hub).unwrap(),
+        BTreeMap::from([(control_ip, Some(source)), (peer_a, Some(source)), (peer_b, Some(source))])
+    );
+    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
+    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(wg::routes_to(&hub, peer_b.into()).unwrap());
+    assert!(c.policy.intact(&c.proxy));
+
+    // A missing host route causes peer traffic to fall back to the LAN /24 and fails intact().
+    wg::host_route(&hub, peer_a.into(), source.into(), false).unwrap();
+    assert!(!wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(wg::routes_to(&lan_name, peer_a.into()).unwrap());
+    assert!(!c.policy.intact(&c.proxy));
+    c.policy.accept(None, Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+    assert!(c.policy.intact(&c.proxy));
+    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+
+    // Dropping a peer removes its stale /32 host route.
+    c.live.version += 1;
+    c.live.relay.as_mut().unwrap().peers = vec![peer(3, "", &format!("{peer_a}/32"))];
+    c.policy.accept(Some(c.live.clone()), Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+    assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source)), (peer_a, Some(source))]));
+    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
+    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(!wg::routes_to(&hub, peer_b.into()).unwrap());
+    assert!(wg::routes_to(&lan_name, peer_b.into()).unwrap());
+
+    // Lease expiry withdraws the E2EE peer key while keeping /32 host routes pinned to fail closed.
+    c.policy.accept(None, Lease::for_duration(Duration::from_millis(150)), &[7; 32], &c.proxy).unwrap();
+    wait_until_withdrawn(&hub);
+    assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source)), (peer_a, Some(source))]));
+    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
+    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(!wg::routes_to(&lan_name, peer_a.into()).unwrap());
+    let outbound = UdpSocket::bind((source, 0)).unwrap();
+    assert_eq!(outbound.send_to(b"expired lease", (peer_a, 9)).unwrap_err().raw_os_error(), Some(libc::ENOKEY));
+    assert!(c.policy.intact(&c.proxy));
+    c.policy.accept(None, Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+    assert_eq!(wg::get_device(&hub).unwrap().peers.len(), 2);
+    assert!(wg::routes_to(&hub, peer_a.into()).unwrap());
+
+    // Restriction removes E2EE peer /32 routes while keeping the hub control /32 route.
+    c.policy.restrict(&[7; 32], &c.proxy);
+    assert!(c.policy.intact(&c.proxy));
+    assert_eq!(wg::host_routes(&hub).unwrap(), BTreeMap::from([(control_ip, Some(source))]));
+    assert!(wg::routes_to(&hub, control_ip.into()).unwrap());
+    assert!(!wg::routes_to(&hub, peer_a.into()).unwrap());
+    assert!(wg::routes_to(&lan_name, peer_a.into()).unwrap());
+}
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn preferred_source_drift_triggers_repair_while_matching_source_stays_intact() {
+    let _guard = NETWORK.lock().unwrap();
+    let mut c = lan_overlap_fixture();
+    let (hub, source, control_ip) = (c.hub.clone(), c.source, c.control_ip);
+    let hub_key = public_key(&[2; 32]);
+    c.policy.apply(&[7; 32], &c.proxy).unwrap();
+    c.policy.accept(Some(c.live.clone()), Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+
+    // A matching preferred source stays intact without reconfiguring the device.
+    let marker: SocketAddr = "127.0.0.1:51829".parse().unwrap();
+    wg::set_device(
+        &hub,
+        &wg::DeviceSet {
+            peers: vec![wg::PeerSet { public_key: hub_key, endpoint: Some(marker), ..Default::default() }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(c.policy.intact(&c.proxy));
+    c.policy.accept(None, Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+    assert_eq!(
+        wg::get_device(&hub).unwrap().peers.iter().find(|p| p.public_key == hub_key).unwrap().endpoint,
+        Some(marker)
+    );
+
+    // Replacing a managed /32 route with a wrong preferred source fails intact() and repair restores it.
+    let wrong_src = Ipv4Addr::new(10, 77, 1, 2);
+    ip(&[
+        "route",
+        "replace",
+        &format!("{control_ip}/32"),
+        "dev",
+        &hub,
+        "src",
+        &wrong_src.to_string(),
+        "proto",
+        "static",
+        "scope",
+        "link",
+    ]);
+    assert_eq!(wg::host_routes(&hub).unwrap().get(&control_ip), Some(&Some(wrong_src)));
+    assert!(!c.policy.intact(&c.proxy));
+    c.policy.accept(None, Lease::from_poll_start(), &[7; 32], &c.proxy).unwrap();
+    assert!(c.policy.intact(&c.proxy));
+    assert_eq!(wg::host_routes(&hub).unwrap().get(&control_ip), Some(&Some(source)));
+    assert_eq!(
+        wg::get_device(&hub).unwrap().peers.iter().find(|p| p.public_key == hub_key).unwrap().endpoint,
+        Some("127.0.0.1:51820".parse().unwrap())
+    );
+}
