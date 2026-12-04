@@ -50,7 +50,7 @@ impl Session {
 #[derive(Default)]
 pub(crate) struct Relay {
     sessions: HashMap<Ipv4Addr, Session>,
-    /// Cleared under the relay lock before the backend can change any forwarding rules.
+    /// Cleared under the relay lock before the backend can change any hub peers.
     pub(crate) installed: Option<Arc<Snapshot>>,
 }
 
@@ -113,7 +113,7 @@ impl Relay {
         let pair = (src, h.dst);
         if s.address(now) != Some(addr)
             || !snap.acl.e2ee.contains(&pair)
-            || !self.installed.as_ref()?.acl.e2ee.contains(&pair)
+            || !self.installed.as_ref()?.same_hub_policy(snap)
         {
             return None;
         }
@@ -201,12 +201,15 @@ mod tests {
         let mut pass = |r: &mut Relay, s: &Snapshot, at, p: &[u8]| r.process(s, at, p, &mut out, Instant::now());
         assert!(pass(&mut r, &snap, path(10), &frame(src, dst, 2, &kb, &wg)).is_none());
         assert!(pass(&mut r, &snap, path(99), &packet(2)).is_none());
-        // A newly published pair remains unavailable with the old hub policy and throughout a retry.
-        r.installed = Some(Arc::new(Snapshot::default()));
+        // A newly published peer set remains unavailable with the old hub policy and throughout a retry.
+        r.installed = Some(Arc::new(Snapshot {
+            peers: vec![crate::wg::PeerSpec { key: [9; 32], ip: src }],
+            ..Snapshot::default()
+        }));
         assert!(pass(&mut r, &snap, path(10), &packet(3)).is_none());
         r.installed = None;
         assert!(pass(&mut r, &snap, path(10), &packet(4)).is_none());
-        r.installed = Some(Arc::new(Snapshot { acl: snap.acl.clone(), ..Snapshot::default() }));
+        r.installed = Some(Arc::new(Snapshot::default()));
         assert_eq!(pass(&mut r, &snap, path(10), &packet(5)), Some((path(20), 64)));
         assert!(pass(&mut r, &snap, path(10), &packet(5)).is_none());
         assert_eq!(&out[HEADER..64], &wg);

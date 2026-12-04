@@ -1,10 +1,10 @@
-//! Hub on the Linux kernel WireGuard module, with ACLs in nftables.
+//! Hub on the Linux kernel WireGuard module, with a static nftables forward-drop barrier.
 
 use super::{HubSpec, PeerSpec, PeerStats, WgError, nft_ruleset};
-use crate::acl::Acl;
 use crate::util::unix;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -40,27 +40,14 @@ async fn nft(script: &str) -> Result<(), WgError> {
     }
 }
 
-/// Docker and some distributions set the iptables FORWARD policy to DROP,
-/// which would drop device-to-device traffic our nftables table allowed.
-/// Accepting hub-to-hub forwarding there is safe: our table filters it first.
-async fn allow_in_iptables(iface: &str) {
-    let rule = ["FORWARD", "-i", iface, "-o", iface, "-j", "ACCEPT"];
-    let exists = Command::new("iptables").arg("-C").args(rule).stderr(Stdio::null()).status().await;
-    if matches!(exists, Ok(s) if !s.success()) {
-        match Command::new("iptables").arg("-I").args(rule).status().await {
-            Ok(s) if s.success() => tracing::debug!(iface, "added iptables FORWARD accept rule"),
-            _ => tracing::debug!(iface, "could not add iptables FORWARD rule"),
-        }
-    }
-}
-
 /// The kernel hub.
 pub struct Kernel {
     iface: String,
 }
 
 impl Kernel {
-    /// Recreates the interface from scratch with no peers and a deny-all ACL.
+    /// Recreates the interface from scratch with no peers, installs the static
+    /// forward-drop barrier, and disables interface forwarding.
     pub async fn start(spec: HubSpec) -> Result<Kernel, WgError> {
         let iface = spec.iface.as_str();
         if wg::link_index(iface).is_some() {
@@ -78,15 +65,14 @@ impl Kernel {
         )?;
         let addr = AllowedIp { addr: IpAddr::V4(spec.network.server_ip()), cidr: spec.network.prefix };
         wg::ensure_address(iface, addr, spec.mtu)?;
-        nft(&nft_ruleset(iface, &Acl::default())).await?;
-        wg::set_forwarding(iface, true)?;
-        allow_in_iptables(iface).await;
+        nft(&nft_ruleset(iface)).await?;
+        wg::set_forwarding(iface, false)?;
         tracing::info!(iface, port = spec.port, "kernel WireGuard hub up");
         Ok(Kernel { iface: spec.iface })
     }
 
-    /// Updates peers in place (sessions survive) and replaces the ACL table.
-    pub async fn apply(&self, peers: &[PeerSpec], acl: &Acl) -> Result<(), WgError> {
+    /// Updates peers in place (sessions survive) and re-asserts hub forwarding barriers.
+    pub async fn apply(&self, peers: &[PeerSpec]) -> Result<(), WgError> {
         let current = wg::get_device(&self.iface)?;
         let mut set = DeviceSet::default();
         for old in current.peers.iter().filter(|o| !peers.iter().any(|p| p.key == o.public_key)) {
@@ -102,11 +88,17 @@ impl Kernel {
         if !set.peers.is_empty() {
             wg::set_device(&self.iface, &set)?;
         }
-        nft(&nft_ruleset(&self.iface, acl)).await
+        // Keep sysctl forwarding guard best-effort after peer updates so a
+        // sysctl write error never blocks peer revocation.
+        let path = format!("/proc/sys/net/ipv4/conf/{}/forwarding", self.iface);
+        guard_forwarding_at(Path::new(&path), || wg::set_forwarding(&self.iface, false));
+        nft(&nft_ruleset(&self.iface)).await
     }
 
-    /// Reads per-peer counters from the kernel.
+    /// Reads per-peer counters from the kernel and guards forwarding against drift.
     pub fn stats(&self) -> Result<HashMap<[u8; 32], PeerStats>, WgError> {
+        let path = format!("/proc/sys/net/ipv4/conf/{}/forwarding", self.iface);
+        guard_forwarding_at(Path::new(&path), || wg::set_forwarding(&self.iface, false));
         Ok(wg::get_device(&self.iface)?
             .peers
             .into_iter()
@@ -130,5 +122,68 @@ impl Kernel {
         if let Err(e) = wg::delete_link(&self.iface) {
             tracing::warn!(error = %e, "removing interface");
         }
+    }
+}
+
+fn guard_forwarding_at<E: std::fmt::Display>(path: &Path, disable: impl FnOnce() -> Result<(), E>) {
+    let needs_reset = match std::fs::read_to_string(path) {
+        Ok(val) if val.trim() == "0" => false,
+        Ok(val) => {
+            tracing::warn!(
+                path = %path.display(),
+                value = val.trim(),
+                "kernel interface forwarding drifted; disabling"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "reading kernel interface forwarding state; re-asserting disabled"
+            );
+            true
+        }
+    };
+    if needs_reset && let Err(error) = disable() {
+        tracing::warn!(path = %path.display(), %error, "disabling kernel interface forwarding");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn guard_forwarding_skips_disable_when_zero() {
+        let path = std::env::temp_dir().join(format!("warren-fwd-ok-{}.txt", std::process::id()));
+        std::fs::write(&path, "0\n").unwrap();
+        let called = Cell::new(false);
+        guard_forwarding_at(&path, || -> Result<(), &'static str> {
+            called.set(true);
+            Ok(())
+        });
+        let _ = std::fs::remove_file(&path);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn guard_forwarding_disables_on_drift_and_read_error() {
+        let path = std::env::temp_dir().join(format!("warren-fwd-drift-{}.txt", std::process::id()));
+        std::fs::write(&path, "1\n").unwrap();
+        let called = Cell::new(0);
+        guard_forwarding_at(&path, || -> Result<(), &'static str> {
+            called.set(called.get() + 1);
+            Ok(())
+        });
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(called.get(), 1);
+
+        guard_forwarding_at(&path, || {
+            called.set(called.get() + 1);
+            Err("boom")
+        });
+        assert_eq!(called.get(), 2);
     }
 }

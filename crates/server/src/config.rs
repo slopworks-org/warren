@@ -54,7 +54,7 @@ pub enum TlsMode {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WgBackendKind {
-    /// Kernel module when available (with `nft` for ACLs), userspace otherwise.
+    /// Kernel module when available (with `nft` to block forwarding), userspace otherwise.
     #[default]
     Auto,
     /// The Linux kernel module.

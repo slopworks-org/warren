@@ -59,8 +59,8 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    fn same_hub_policy(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || (self.peers == other.peers && self.acl == other.acl)
+    pub(crate) fn same_hub_policy(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.peers == other.peers
     }
 
     pub(crate) fn active_device(&self, id: i64) -> Option<&Device> {
@@ -285,6 +285,11 @@ impl AppState {
         let snap = Arc::new(snap);
         let mut relay = lock(&self.relay);
         relay.retain(&snap);
+        // Keep `installed` aligned with the latest `Arc` when hub peers are unchanged so
+        // `same_hub_policy` hits its O(1) `ptr_eq` fast path on every relay datagram.
+        if relay.installed.as_ref().is_some_and(|installed| installed.same_hub_policy(&snap)) {
+            relay.installed = Some(Arc::clone(&snap));
+        }
         let mut published = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
         *published = snap;
         self.generation.send_modify(|g| *g += 1);
@@ -322,7 +327,7 @@ impl AppState {
             .then_some(key)
     }
 
-    /// Only publish pairings after the hub has installed the corresponding forwarding policy.
+    /// Only publish pairings and relay credentials after the hub has installed the peer set.
     pub(crate) fn policy_installed(&self, snap: &Snapshot) -> bool {
         if !self.backend.has_tunnel() {
             return true;
@@ -556,14 +561,14 @@ impl AppState {
 }
 
 /// Pushes snapshot changes to the WireGuard backend, in order, skipping
-/// snapshots whose peers and ACL equal what was last applied.
+/// snapshots whose peers equal what was last applied.
 pub async fn apply_task(state: Arc<AppState>) {
     let state = &*state;
     apply_snapshots(
         state.subscribe(),
         || state.snapshot(),
         &state.relay,
-        |snap| async move { state.backend.apply(&snap.peers, &snap.acl).await },
+        |snap| async move { state.backend.apply(&snap.peers).await },
         || state.notify_agents(),
     )
     .await;
@@ -578,9 +583,17 @@ async fn apply_snapshots<F: Future<Output = Result<(), crate::wg::WgError>>>(
 ) {
     loop {
         let snap = current();
-        let installed = lock(relay).installed.clone();
-        if !installed.is_some_and(|s| s.same_hub_policy(&snap)) {
-            lock(relay).installed = None;
+        let unchanged = {
+            let mut guard = lock(relay);
+            if guard.installed.as_ref().is_some_and(|s| s.same_hub_policy(&snap)) {
+                guard.installed = Some(Arc::clone(&snap));
+                true
+            } else {
+                guard.installed = None;
+                false
+            }
+        };
+        if !unchanged {
             match apply(Arc::clone(&snap)).await {
                 Ok(()) => {
                     lock(relay).installed = Some(snap);
@@ -659,31 +672,88 @@ mod tests {
             peers: vec![PeerSpec { key: [1; 32], ip: Ipv4Addr::LOCALHOST }],
             ..Snapshot::default()
         });
-        lock(&relay).installed = Some(old);
-        let desired = Arc::new(Snapshot::default());
+        let empty = Arc::new(Snapshot::default());
+        let desired = std::sync::Mutex::new(Arc::clone(&old));
         let mut attempts = 0;
         let mut sender = Some(sender);
         let task = apply_snapshots(
             receiver,
-            || Arc::clone(&desired),
+            || Arc::clone(&desired.lock().unwrap()),
             &relay,
-            |_| {
+            |snap| {
                 attempts += 1;
                 assert!(lock(&relay).installed.is_none(), "relay authority must stay closed during each attempt");
-                if attempts == 1 {
-                    return std::future::ready(Err(crate::wg::WgError::Io {
-                        what: "test backend",
-                        source: std::io::ErrorKind::Interrupted.into(),
-                    }));
+                match attempts {
+                    1 => {
+                        assert!(Arc::ptr_eq(&snap, &old));
+                        *desired.lock().unwrap() = Arc::clone(&empty);
+                        let _ = sender.as_ref().unwrap().send(1);
+                        std::future::ready(Ok(()))
+                    }
+                    2 => {
+                        assert!(Arc::ptr_eq(&snap, &empty));
+                        // Return to `old` before retrying: the cleared `installed` marker
+                        // must still force re-applying `old`.
+                        *desired.lock().unwrap() = Arc::clone(&old);
+                        std::future::ready(Err(crate::wg::WgError::Io {
+                            what: "test backend",
+                            source: std::io::ErrorKind::Interrupted.into(),
+                        }))
+                    }
+                    3 => {
+                        assert!(Arc::ptr_eq(&snap, &old));
+                        // Closing the watch lets the worker exit once our backend recovered.
+                        sender.take();
+                        std::future::ready(Ok(()))
+                    }
+                    _ => panic!("unexpected attempt {attempts}"),
                 }
-                // Closing the watch lets the worker exit once our backend recovered.
-                sender.take();
-                std::future::ready(Ok(()))
             },
-            || assert!(lock(&relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &desired))),
+            || {},
         );
         tokio::time::timeout(Duration::from_secs(3), task).await.unwrap();
-        assert_eq!(attempts, 2);
-        assert!(lock(&relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &desired)));
+        assert_eq!(attempts, 3);
+        assert!(lock(&relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &old)));
+    }
+
+    #[test]
+    fn rebuild_refreshes_installed_only_when_peers_match() {
+        let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
+        let certs = Arc::new(
+            CertStore::new(
+                crate::config::TlsMode::SelfSigned,
+                std::path::PathBuf::new(),
+                config.admin_host(),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let state = AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None);
+        let user = state.db.create_user("alice", "unused", "user").unwrap();
+        let key = |b| codec::encode_key(&x25519_dalek::x25519([b; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
+        state.db.create_device(user.id, "a", &key(4), Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        state.rebuild().unwrap();
+
+        // An ACL-only rebuild before any backend apply must keep `installed` empty.
+        state.db.create_acl_rule(crate::acl::Subject::Any, crate::acl::Subject::Any, "all").unwrap();
+        state.rebuild().unwrap();
+        assert!(lock(&state.relay).installed.is_none());
+
+        let applied = state.snapshot();
+        lock(&state.relay).installed = Some(Arc::clone(&applied));
+
+        // An ACL-only rebuild with unchanged peers refreshes `installed` to `Arc::ptr_eq`.
+        state.db.create_acl_rule(crate::acl::Subject::User(user.id), crate::acl::Subject::Any, "u").unwrap();
+        state.rebuild().unwrap();
+        let acl_snap = state.snapshot();
+        assert!(!Arc::ptr_eq(&applied, &acl_snap));
+        assert!(lock(&state.relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &acl_snap)));
+
+        // Adding a peer changes `peers`, so `installed` stays on the prior snapshot until applied.
+        state.db.create_device(user.id, "b", &key(5), Ipv4Addr::new(10, 77, 0, 3)).unwrap();
+        state.rebuild().unwrap();
+        let installed = lock(&state.relay).installed.clone().unwrap();
+        assert!(Arc::ptr_eq(&installed, &acl_snap) && !installed.same_hub_policy(&state.snapshot()));
     }
 }
