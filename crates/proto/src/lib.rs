@@ -330,8 +330,6 @@ pub struct RelayConfig {
     pub port: u16,
     /// Per-device, per-client-session envelope authentication key.
     pub secret: [u8; 32],
-    /// Compatibility peer addresses that may still use the hub (in addition to control).
-    pub hub_ips: Vec<Ipv4Addr>,
     /// Peer keys and pinned host routes, with an optional direct LAN endpoint.
     pub peers: Vec<PeerConfig>,
 }
@@ -358,10 +356,6 @@ pub struct AgentConfig {
     pub control: String,
     /// Peers to configure; in the hub-and-spoke topology, only the server.
     pub peers: Vec<PeerConfig>,
-    /// Devices on the same LAN to reach directly. The agent routes a device's
-    /// address to it only while the direct path works, and through the server
-    /// otherwise.
-    pub lan_peers: Vec<PeerConfig>,
     /// Blind relay configuration for negotiated end-to-end sessions.
     pub relay: Option<RelayConfig>,
     /// Requested agent version, empty when there is no dashboard request.
@@ -372,8 +366,7 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Serializes into `kv` pairs; peers become repeated `peer` lines and
-    /// LAN peers `lan_peer_v2` lines, which older agents ignore.
+    /// Serializes into `kv` pairs; peers become repeated `peer` lines.
     #[must_use]
     pub fn to_kv(&self) -> Kv {
         let mut kv = Kv::new();
@@ -391,15 +384,9 @@ impl AgentConfig {
         for p in &self.peers {
             kv.push("peer", p.encode());
         }
-        for p in &self.lan_peers {
-            kv.push("lan_peer_v2", p.encode());
-        }
         if let Some(relay) = &self.relay {
             kv.push("relay_port", relay.port.to_string());
             kv.push("relay_secret", codec::hex_encode(&relay.secret));
-            for ip in &relay.hub_ips {
-                kv.push("hub_ip", ip.to_string());
-            }
             for p in &relay.peers {
                 kv.push("e2ee_peer", p.encode());
             }
@@ -417,7 +404,6 @@ impl AgentConfig {
     /// # Errors
     /// When a field is missing or malformed.
     pub fn from_kv(kv: &Kv) -> Result<Self, Error> {
-        let peers = |field| kv.get_all(field).map(|l| PeerConfig::parse(l, field)).collect::<Result<Vec<_>, _>>();
         let mut cfg = AgentConfig {
             relay: None,
             version: kv.parse_field("version")?,
@@ -425,8 +411,7 @@ impl AgentConfig {
             name: kv.req("name")?.to_string(),
             address: kv.req("address")?.to_string(),
             control: kv.req("control")?.to_string(),
-            peers: peers("peer")?,
-            lan_peers: peers("lan_peer_v2")?,
+            peers: kv.get_all("peer").map(|l| PeerConfig::parse(l, "peer")).collect::<Result<Vec<_>, _>>()?,
             update: kv.get("update").unwrap_or_default().to_string(),
             update_generation: kv.get("update_generation").map(str::to_string),
         };
@@ -460,12 +445,6 @@ mod tests {
                 allowed_ips: vec!["10.77.0.0/16".into()],
                 keepalive: 25,
             }],
-            lan_peers: vec![PeerConfig {
-                public_key: codec::encode_key(&[8u8; 32]),
-                endpoint: "192.168.1.10:41000".into(),
-                allowed_ips: vec!["10.77.0.6/32".into()],
-                keepalive: LAN_KEEPALIVE,
-            }],
             relay: None,
             update: String::new(),
             update_generation: None,
@@ -475,32 +454,30 @@ mod tests {
         let back = AgentConfig::from_kv(&Kv::parse(&text).unwrap()).unwrap();
         assert_eq!(cfg, back);
         let host = "10.77.0.7";
+        let peer_line = PeerConfig {
+            public_key: codec::encode_key(&[9; 32]),
+            endpoint: String::new(),
+            allowed_ips: vec![format!("{host}/32")],
+            keepalive: LAN_KEEPALIVE,
+        };
         let encrypted = AgentConfig {
-            relay: Some(RelayConfig {
-                port: 51821,
-                secret: [9; 32],
-                hub_ips: vec!["10.77.0.6".parse().unwrap()],
-                peers: vec![PeerConfig {
-                    public_key: codec::encode_key(&[9; 32]),
-                    endpoint: String::new(),
-                    allowed_ips: vec![format!("{host}/32")],
-                    keepalive: LAN_KEEPALIVE,
-                }],
-            }),
+            relay: Some(RelayConfig { port: 51821, secret: [9; 32], peers: vec![peer_line.clone()] }),
             ..cfg.clone()
         };
         assert_eq!(AgentConfig::from_kv(&encrypted.to_kv()).unwrap(), encrypted);
         let mut overlap = encrypted.to_kv();
-        overlap.push("hub_ip", host);
+        overlap.push("e2ee_peer", PeerConfig { public_key: codec::encode_key(&[8; 32]), ..peer_line }.encode());
         assert_eq!(AgentConfig::from_kv(&overlap), Err(Error::BadField("e2ee_peer")));
         let mut duplicate = encrypted.to_kv();
         duplicate.push("relay_secret", codec::hex_encode(&[0; 32]));
         assert_eq!(AgentConfig::from_kv(&duplicate), Err(Error::BadField("relay_secret")));
         let mut partial = cfg.to_kv();
-        partial.push("hub_ip", host);
+        partial.push("relay_secret", codec::hex_encode(&[0; 32]));
         assert_eq!(AgentConfig::from_kv(&partial), Err(Error::MissingField("relay_port")));
-        let legacy = text.replace("lan_peer_v2=", "lan_peer=");
-        assert_eq!(AgentConfig::from_kv(&Kv::parse(&legacy).unwrap()).unwrap().lan_peers, []);
+        let mut legacy = encrypted.to_kv();
+        legacy.push("hub_ip", "10.77.0.6");
+        legacy.push("lan_peer_v2", format!("{} 192.168.1.10:41000 10.77.0.6/32 10", codec::encode_key(&[8; 32])));
+        assert_eq!(AgentConfig::from_kv(&legacy).unwrap(), encrypted);
         let with_update = AgentConfig { update: "0.2.0".into(), ..cfg.clone() };
         assert_eq!(AgentConfig::from_kv(&with_update.to_kv()).unwrap(), with_update);
         let numbered = AgentConfig { update_generation: Some("epoch:1".into()), ..with_update };
@@ -508,9 +485,6 @@ mod tests {
         let mut kv = Kv::parse(&text).unwrap();
         kv.push("peer", "notakey - x 1");
         assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("peer")));
-        let mut kv = Kv::parse(&text).unwrap();
-        kv.push("lan_peer_v2", "notakey - x 1");
-        assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("lan_peer_v2")));
         assert_eq!(AgentConfig::from_kv(&Kv::new()), Err(Error::MissingField("version")));
     }
 

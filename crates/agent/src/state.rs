@@ -511,7 +511,6 @@ mod tests {
                     allowed_ips: vec!["10.77.0.0/16".into()],
                     keepalive: 25,
                 }],
-                lan_peers: vec![],
                 relay: None,
                 update: String::new(),
                 update_generation: None,
@@ -528,17 +527,19 @@ mod tests {
             allowed_ips: vec![ip.into()],
             keepalive: 0,
         };
-        saved.tunnel.lan_peers.push(peer(2, "10.77.0.3/32"));
-        saved.tunnel.relay = Some(warren_proto::RelayConfig {
-            secret: [9; 32],
-            port: 51821,
-            hub_ips: vec![[10, 77, 0, 4].into()],
-            peers: vec![peer(3, "10.77.0.5/32")],
-        });
+        saved.tunnel.relay =
+            Some(warren_proto::RelayConfig { secret: [9; 32], port: 51821, peers: vec![peer(3, "10.77.0.5/32")] });
         saved.tunnel.update = "9.0.0".into();
-        // Earlier agents wrote the whole live policy. Reading it must retain the
-        // downgrade protection when the bootstrap is rewritten.
-        fs::write(paths.config(), format!("server={}\n{}", saved.server, saved.tunnel.to_kv().encode())).unwrap();
+        // Earlier agents wrote the whole live policy (including legacy hub_ip and
+        // lan_peer_v2 lines). Reading it must retain the downgrade protection
+        // when the bootstrap is rewritten.
+        let raw = format!(
+            "server={}\n{}hub_ip=10.77.0.4\nlan_peer_v2={} - 10.77.0.3/32 0\n",
+            saved.server,
+            saved.tunnel.to_kv().encode(),
+            codec::encode_key(&[2; 32]),
+        );
+        fs::write(paths.config(), raw).unwrap();
         let legacy = Saved::load(&paths.config()).unwrap();
         assert!(legacy.e2ee_required);
         legacy.store(&paths.config()).unwrap();

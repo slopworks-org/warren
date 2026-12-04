@@ -355,8 +355,7 @@ impl AppState {
             }
         }
         peers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
-        cfg.relay =
-            Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, hub_ips: Vec::new() });
+        cfg.relay = Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers });
         cfg.version = 0;
         cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
         cfg
@@ -380,7 +379,6 @@ impl AppState {
                 allowed_ips: vec![self.network.to_string()],
                 keepalive: DEFAULT_KEEPALIVE,
             }],
-            lan_peers: Vec::new(),
             relay: None,
             update: String::new(),
             update_generation: None,

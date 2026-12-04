@@ -224,15 +224,13 @@ impl Interfaces {
         let (hub, _) = self.hub.open(iface, key)?;
         let mut peers = Vec::new();
         for p in &saved.tunnel.peers {
-            let allowed = if let Some(relay) = &saved.tunnel.relay {
+            let allowed = if saved.tunnel.relay.is_some() {
                 let control = saved
                     .tunnel
                     .control
                     .parse::<SocketAddr>()
                     .map_err(|_| Error::InvalidConfig("invalid control address"))?;
-                let mut ips = vec![AllowedIp { addr: control.ip(), cidr: 32 }];
-                ips.extend(relay.hub_ips.iter().map(|&ip| AllowedIp { addr: ip.into(), cidr: 32 }));
-                ips
+                vec![AllowedIp { addr: control.ip(), cidr: 32 }]
             } else {
                 allowed_ips(p)?
             };
@@ -335,22 +333,9 @@ fn configure_direct(
     let addresses = mesh_addresses(source);
     let addresses = probe_addresses(iface, &addresses)?;
     iface.set_addresses(addresses)?;
-    let mut lan_keys = Vec::new();
-    let mut peers = Vec::new();
-    for peer in &saved.tunnel.lan_peers {
-        let mut allowed = allowed_ips(peer)?;
-        let [AllowedIp { addr: IpAddr::V4(ip), cidr: 32 }] = *allowed.as_slice() else {
-            return Err(Error::InvalidConfig("mesh peer must have exactly one IPv4 host address"));
-        };
-        if addresses.len() == 2 {
-            allowed.push(AllowedIp { addr: mesh_probe::address(ip).into(), cidr: 128 });
-            peers.push((peer_key(peer)?, ip));
-        }
-        lan_keys.push(peer_set(peer, allowed)?);
-    }
     iface.allow_asymmetric()?;
-    links.track(iface, source, peers)?;
-    managed.configure(mesh, lan_keys, retained)?;
+    links.track(iface, source, Vec::new())?;
+    managed.configure(mesh, Vec::new(), retained)?;
     let mut pinned = BTreeSet::new();
     let config = if let Some(config) = &saved.tunnel.relay {
         let wg_port =
@@ -360,7 +345,7 @@ fn configure_direct(
         let mut targets = Vec::new();
         for p in &config.peers {
             let ip = p.host_ip().ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
-            if config.hub_ips.contains(&ip) || !pinned.insert(ip) {
+            if !pinned.insert(ip) {
                 return Err(Error::InvalidConfig("overlapping peer route"));
             }
             let public = peer_key(p)?;

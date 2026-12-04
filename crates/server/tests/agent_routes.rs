@@ -239,7 +239,6 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
     assert_ne!(actual.version, expected.version);
     actual.version = expected.version;
     assert_eq!(actual, expected);
-    assert_eq!(actual.lan_peers, []);
     let acl = &state.snapshot().acl;
     assert!(acl.allows(ip(2), ip(4)) && acl.allows(ip(4), ip(2)));
     assert!(acl.allows(ip(2), ip(5)) && acl.allows(ip(5), ip(2)));
@@ -487,15 +486,12 @@ async fn all_peers_require_e2ee_and_hub_collision_is_excluded() {
     }
     let config = live(poll(&control, 2, E2EE_POLL, StatusCode::OK).await);
     assert_eq!(config.peers[0].allowed_ips, ["10.77.0.0/16"]);
-    assert_eq!(config.lan_peers, []);
     let mine = config.relay.unwrap();
-    assert_eq!(mine.hub_ips, Vec::<Ipv4Addr>::new());
     assert_eq!(mine.peers.len(), 1);
     assert_eq!(mine.peers[0].allowed_ips, ["10.77.0.3/32"]);
     let other = live(poll(&control, 3, E2EE_POLL, StatusCode::OK).await).relay.unwrap();
     assert_eq!(other.peers[0].allowed_ips, ["10.77.0.2/32"]);
     assert_eq!(other.peers[0].endpoint, "", "remote peer without LAN");
-    assert_eq!(other.hub_ips, Vec::<Ipv4Addr>::new());
     assert_ne!(mine.secret, other.secret);
     assert!(state.snapshot().acl.e2ee.contains(&(ip(2), ip(3))));
     let d = state.db.device(a).unwrap().unwrap();
@@ -560,16 +556,12 @@ async fn lan_report_accepts_direct_port_without_mesh_or_legacy_port() {
         .await,
     )
     .unwrap();
-    assert_eq!(cfg_b.lan_peers, []);
     let relay_b = cfg_b.relay.unwrap();
-    assert_eq!(relay_b.hub_ips, Vec::<Ipv4Addr>::new());
     assert_eq!(relay_b.peers.len(), 1);
     assert_eq!(relay_b.peers[0].endpoint, "192.168.1.10:41001");
 
     let cfg_a = AgentConfig::from_kv(&poll(&control, 2, E2EE_POLL, StatusCode::OK).await).unwrap();
-    assert_eq!(cfg_a.lan_peers, []);
     let relay_a = cfg_a.relay.unwrap();
-    assert_eq!(relay_a.hub_ips, Vec::<Ipv4Addr>::new());
     assert_eq!(relay_a.peers.len(), 1);
     assert_eq!(relay_a.peers[0].endpoint, "192.168.1.11:41002");
 }
