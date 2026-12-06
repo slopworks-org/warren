@@ -11,13 +11,20 @@ fn dependency_names(manifest: &str, crate_name: &str) -> Vec<String> {
         if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             section = header.trim().to_string();
             assert!(!section.starts_with("target."), "{crate_name} must not add target-specific sections ({section})");
-            assert!(!section.ends_with("build-dependencies"), "{crate_name} must not add build-dependencies");
+            assert!(
+                section != "build-dependencies" && !section.starts_with("build-dependencies."),
+                "{crate_name} must not add build-dependencies ({section})"
+            );
+            if let Some(dep) = section.strip_prefix("dependencies.") {
+                let name = dep.split('.').next().unwrap_or(dep).trim().trim_matches(['"', '\'']);
+                names.push(name.to_string());
+            }
             continue;
         }
         if section == "dependencies"
             && let Some((key, _)) = line.split_once('=')
         {
-            let name = key.split('.').next().unwrap_or(key).trim();
+            let name = key.split('.').next().unwrap_or(key).trim().trim_matches(['"', '\'']);
             names.push(name.to_string());
         }
     }
