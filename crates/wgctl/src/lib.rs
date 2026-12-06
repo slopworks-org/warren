@@ -361,7 +361,7 @@ interface_operations! {
     /// Enables or disables IPv4 forwarding of packets arriving on `name`.
     ///
     /// # Errors
-    /// When the sysctl cannot be written.
+    /// When the interface does not exist or the kernel refuses the change.
     fn set_forwarding(name: &str, on: bool) -> () => "setting forwarding on";
 
     indexed {

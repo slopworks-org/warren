@@ -1,0 +1,22 @@
+# Local or self-hosted run of warren-server.
+# Point WARREN_CONFIG_FILE in .env at your edited server.toml (with real domain
+# and acme_email) before running `docker compose up -d`.
+services:
+  warren-server:
+    image: ghcr.io/slopworks-org/warren:latest
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      WARREN_CONFIG: ${WARREN_CONFIG:-/etc/warren/server.toml}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ${WARREN_CONFIG_FILE:-./dist/server.toml}:${WARREN_CONFIG:-/etc/warren/server.toml}:ro
+      - warren_data:/var/lib/warren
+
+volumes:
+  warren_data:
