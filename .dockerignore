@@ -1,0 +1,7 @@
+.git
+target
+dist/out
+android
+docs
+*.db
+*.db-*

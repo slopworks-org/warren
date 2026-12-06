@@ -13,6 +13,7 @@ crates/
   server/  the `warren-server` binary and library: API, web admin, ACME, hub
     web/   admin UI (HTML/JS/CSS), embedded into the binary with include_str!
     tests/ e2e.rs, the end-to-end test (ignored by default, run by scripts/e2e.sh)
+android/   native Android client (Kotlin/Compose + Go wireguard-go JNI bridge)
 docs/      Android enrollment and lab documentation
 dist/      config sample, systemd units, OpenWrt init scripts, Dockerfiles, install.sh
 scripts/   build, packaging, Linux container and gate scripts
@@ -53,14 +54,8 @@ scripts/   build, packaging, Linux container and gate scripts
 ### Definition of done
 
 - **Everything in the repo is written in English** — code, comments, docs, commit messages, issues and PRs (title and body), whatever language the task was discussed in. The only exception is localization: translations into other languages.
-- **Never commit to main.** Every task starts on a fresh branch off `origin/main`, named `<type>/<short-task>` — `fix/`, `feat/`, `refactor/`, `chore/`.
-- **Repo not on GitHub yet** (no `origin` remote): the project is in very active development. Work straight on `main`, but still split the work into small commits, one per logical change, with conventional-commit messages and no AI attribution. The branch, PR and merge rules below start once the repo is on GitHub.
-- **One task = one branch = one PR.** Past ~300 changed lines, split it into several PRs. `size:XL` or `size:XXL` means split the PR, not "explain why it is large".
-- **PR title is the squash commit subject:** conventional commit with a scope, enforced by `.github/workflows/pr-title.yml`.
-  - Type: `feat` `fix` `refactor` `chore` `docs` `test` `ci` `perf` `revert`.
-  - Scope (required): a crate — `agent` `proto` `server` `wgctl` — or `dist` `scripts` `deps` `github` `docker`. A new crate means adding it to the `scopes:` list in that workflow.
-  - Subject: lowercase start, imperative, no trailing period.
-  - The body describes this PR alone, following the PR template.
-- **No AI attribution.** No `Assisted-by:` / `Co-Authored-By: <LLM>` trailers and no "Generated with …" lines. The PR body becomes the squash commit body, so the PR title workflow fails a PR that carries one.
+- **Branching:** once the repo is on GitHub (`origin` remote exists), never commit to `main` or merge locally — start each task on a fresh branch off `origin/main` named `<type>/<short-task>` (`fix/`, `feat/`, `refactor/`, `chore/`) and squash-merge on GitHub. Before the repo is on GitHub, commit straight to `main`, one logical conventional commit at a time.
+- **One cohesive change = one branch = one PR.** Ship a complete feature in one PR rather than splitting by line count, but keep unrelated refactors or separate tasks in separate PRs.
+- **PR title is the squash commit subject:** conventional commit with a required scope, enforced by `.github/workflows/pr-title.yml` (`feat`, `fix`, `refactor`, `chore`, `docs`, `test`, `ci`, `perf`, `revert`; lowercase imperative subject, no trailing period). Add new module scopes to that workflow. The body follows the PR template and describes this PR alone.
+- **No AI attribution.** No `Assisted-by:` / `Co-Authored-By: <LLM>` trailers, no agent author/committer identities, and no "Generated with …" lines in PRs or commits.
 - **Before opening:** `just check` green, then open the PR and report its URL.
-- **Never merge locally.** Merging happens on GitHub, squash only.

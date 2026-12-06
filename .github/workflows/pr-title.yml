@@ -1,6 +1,6 @@
 # Conventional-commit PR titles and no AI attribution, via the org's reusable
-# workflow. The scopes are this repo's crates plus dist, scripts, deps, github
-# and docker.
+# workflow. The scopes are this repo's crates plus android, dist, scripts, deps,
+# github and docker.
 name: PR title
 
 on:
@@ -21,6 +21,7 @@ jobs:
     with:
       scopes: |
         agent
+        android
         proto
         server
         wgctl
