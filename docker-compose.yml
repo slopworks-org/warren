@@ -15,7 +15,7 @@ services:
       WARREN_CONFIG: ${WARREN_CONFIG:-/etc/warren/server.toml}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
-      - ${WARREN_CONFIG_FILE:-./dist/server.toml}:/etc/warren/server.toml:ro
+      - ${WARREN_CONFIG_FILE:-./dist/server.toml}:${WARREN_CONFIG:-/etc/warren/server.toml}:ro
       - warren_data:/var/lib/warren
 
 volumes:

@@ -62,6 +62,10 @@ const IPS_PER_MSG: usize = 512;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const RTM_SETLINK: u16 = 19;
+const IFLA_AF_SPEC: u16 = 26;
+const IFLA_INET_CONF: u16 = 1;
+const IPV4_DEVCONF_FORWARDING: u16 = 1;
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -675,12 +679,24 @@ pub fn set_device_at(_: &str, index: u32, set: &DeviceSet) -> io::Result<()> {
     Ok(())
 }
 
+fn forwarding_message(index: u32, on: bool) -> Msg {
+    let val = i32::from(on);
+    let mut m = Msg::new(&ifinfomsg(index, 0, 0));
+    // Netlink works even when /proc/sys is mounted read-only (e.g. Docker).
+    m.begin(IFLA_AF_SPEC)
+        .begin(AF_INET)
+        .begin(IFLA_INET_CONF)
+        .attr(IPV4_DEVCONF_FORWARDING, &val.to_ne_bytes())
+        .end()
+        .end()
+        .end();
+    m
+}
+
 pub fn set_forwarding(name: &str, on: bool) -> io::Result<()> {
-    // The name becomes a /proc path component; accept only real interface names.
-    if name.is_empty() || name.len() > 15 || name.contains('/') || name == "." || name == ".." {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"));
-    }
-    std::fs::write(format!("/proc/sys/net/ipv4/conf/{name}/forwarding"), if on { "1" } else { "0" })
+    let idx = index(name)?;
+    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
+    s.request(forwarding_message(idx, on), RTM_SETLINK, 0).map(drop)
 }
 
 #[cfg(test)]
@@ -732,5 +748,21 @@ mod tests {
         let mut m = Msg::new(&[]);
         m.begin(1);
         assert!(m.finish(1, 0, 1).is_err());
+    }
+
+    #[test]
+    fn forwarding_message_layout() {
+        let msg = forwarding_message(7, false).finish(RTM_SETLINK, 0, 1).unwrap();
+        let top: Vec<_> = Attrs(&msg[NLMSG_HDR_LEN + 16..]).collect();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].0, IFLA_AF_SPEC);
+        let af: Vec<_> = Attrs(top[0].1).collect();
+        assert_eq!(af.len(), 1);
+        assert_eq!(af[0].0, AF_INET);
+        let conf: Vec<_> = Attrs(af[0].1).collect();
+        assert_eq!(conf.len(), 1);
+        assert_eq!(conf[0].0, IFLA_INET_CONF);
+        let devconf: Vec<_> = Attrs(conf[0].1).collect();
+        assert_eq!(devconf, vec![(IPV4_DEVCONF_FORWARDING, &0i32.to_ne_bytes()[..])]);
     }
 }
