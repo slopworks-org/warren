@@ -21,7 +21,7 @@ internal class TunnelLifetime {
         }
     }
 
-    suspend fun replace(pause: () -> Unit, stopService: () -> Unit, commit: () -> Unit) {
+    suspend fun replace(pause: suspend () -> Unit, stopService: () -> Unit, commit: suspend () -> Unit) {
         pause()
         active?.cancel()
         val stopped = runCatching(stopService)
