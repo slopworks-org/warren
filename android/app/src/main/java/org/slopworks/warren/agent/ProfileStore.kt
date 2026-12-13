@@ -1,6 +1,7 @@
 package org.slopworks.warren.agent
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
@@ -30,14 +31,50 @@ internal class ProfileStore(
     private val writeBytes: (ByteArray) -> Unit,
     private val key: (create: Boolean) -> SecretKey,
     private val legacyWantsVpn: () -> Boolean,
+    private val fileExists: () -> Boolean = { true },
+    private val readReadyHint: () -> Boolean? = { null },
+    private val writeReadyHint: (Boolean) -> Unit = {},
 ) {
     constructor(context: Context) : this(
-        AtomicFile(File(context.noBackupFilesDir, "agent")),
-        { context.getSharedPreferences("connection", Context.MODE_PRIVATE).getBoolean("connected", false) },
+        File(context.noBackupFilesDir, "agent"),
+        context.getSharedPreferences("connection", Context.MODE_PRIVATE),
     )
 
-    private constructor(file: AtomicFile, legacyWantsVpn: () -> Boolean) :
-        this(file::readFully, { file.writeVerified(it) }, ::androidKey, legacyWantsVpn)
+    private constructor(file: File, prefs: SharedPreferences) :
+        this(
+            AtomicFile(file),
+            { prefs.getBoolean("connected", false) },
+            { file.exists() || File(file.parentFile, "${file.name}.bak").exists() },
+            { if (prefs.contains("ready")) prefs.getBoolean("ready", false) else null },
+            { ready -> prefs.edit().putBoolean("ready", ready).apply() },
+        )
+
+    private constructor(
+        atomic: AtomicFile,
+        legacyWantsVpn: () -> Boolean,
+        fileExists: () -> Boolean,
+        readReadyHint: () -> Boolean?,
+        writeReadyHint: (Boolean) -> Unit,
+    ) : this(
+        atomic::readFully,
+        { atomic.writeVerified(it) },
+        ::androidKey,
+        legacyWantsVpn,
+        fileExists,
+        readReadyHint,
+        writeReadyHint,
+    )
+
+    fun canConnectFast(): Boolean = readReadyHint() ?: fileExists()
+
+    fun enableVpnIfEnrolled(): Boolean = synchronized(lock) {
+        val json = read()
+        if (!json.has("key") || json.retiring()) return false
+        if (!json.wantsVpn()) {
+            write(json.put("connected", true))
+        }
+        true
+    }
 
     var wantsVpn: Boolean
         get() = synchronized(lock) {
@@ -124,6 +161,12 @@ internal class ProfileStore(
 
     private fun JSONObject.retiring(): Boolean = optJSONObject("pending")?.optBoolean("retiring") == true
 
+    private fun JSONObject.ready(): Boolean = has("key") && !retiring()
+
+    private fun syncReadyHint(ready: Boolean) {
+        if (readReadyHint() != ready) writeReadyHint(ready)
+    }
+
     private fun JSONObject.wantsVpn(): Boolean =
         has("key") && !retiring() && optBoolean("connected", legacyWantsVpn())
 
@@ -135,7 +178,12 @@ internal class ProfileStore(
         else null
 
     private fun read(): JSONObject {
-        val bytes = try { readBytes() } catch (_: FileNotFoundException) { return JSONObject() }
+        val bytes = try {
+            readBytes()
+        } catch (_: FileNotFoundException) {
+            syncReadyHint(false)
+            return JSONObject()
+        }
         require(bytes.size in 29..(1024 * 1024))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
@@ -152,6 +200,7 @@ internal class ProfileStore(
             val bootstrap = AgentConfig.bootstrapWire(wire)
             if (wire != bootstrap) write(json.put("config", bootstrap))
         }
+        syncReadyHint(json.ready())
         return json
     }
 
@@ -166,6 +215,7 @@ internal class ProfileStore(
             plain.fill(0)
         }
         writeBytes(bytes)
+        syncReadyHint(json.ready())
     }
 
     companion object {

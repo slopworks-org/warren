@@ -189,13 +189,14 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
     internal val screen = MutableStateFlow(Screen())
 
     init {
+        WarrenTile.requestUpdate(application)
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) { runCatching { store.enrollmentState() } }
             val (profile, pending) = loaded.getOrNull() ?: (null to false)
             update { copy(profile = profile, busy = pending, pending = pending, replacing = pending && profile != null,
                 error = if (loaded.isFailure) WarrenError.ENROLLMENT_FAILED else null) }
             if (profile != null && WarrenVpnService.status.value.phase == Phase.OFF) {
-                runCatching { WarrenVpnService.restore(application) }
+                withContext(Dispatchers.IO) { runCatching { WarrenVpnService.restore(application) } }
             }
             if (pending) submitPending()
         }
