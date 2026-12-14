@@ -35,6 +35,7 @@ internal fun HomeScreen(
     state: WarrenUiState.Home,
     onAction: (WarrenAction) -> Unit,
     onRoutes: () -> Unit,
+    onUpdates: () -> Unit,
 ) {
     var sheet by rememberSaveable { mutableStateOf<ConnectionSheet?>(null) }
     var confirmReplacement by rememberSaveable { mutableStateOf(false) }
@@ -49,13 +50,11 @@ internal fun HomeScreen(
 
     Column(Modifier.fillMaxSize()) {
         BrandBar {
-            if (state.details != null || state.canAddTile) {
-                IconButton(onClick = { sheet = ConnectionSheet.ACTIONS }) {
-                    WarrenIcon(
-                        R.drawable.warren_ui_more,
-                        label = stringResource(R.string.warren_ui_connection_actions),
-                    )
-                }
+            IconButton(onClick = { sheet = ConnectionSheet.ACTIONS }) {
+                WarrenIcon(
+                    R.drawable.warren_ui_more,
+                    label = stringResource(R.string.warren_ui_connection_actions),
+                )
             }
         }
         Landing(stringResource(title), illustration = { TunnelIllustration(status) }) {
@@ -85,23 +84,25 @@ internal fun HomeScreen(
 
     val closeSheet = { sheet = null }
     when (sheet) {
-        ConnectionSheet.ACTIONS -> if (state.details != null || state.canAddTile) {
-            WarrenSheet(stringResource(R.string.warren_ui_connection), closeSheet) {
-                if (state.details != null) {
-                    ActionRow(R.drawable.warren_ui_info, stringResource(R.string.warren_ui_details)) {
-                        sheet = ConnectionSheet.DETAILS
-                    }
-                    ActionRow(R.drawable.warren_ui_qr, stringResource(R.string.warren_ui_replace_profile)) {
-                        closeSheet()
-                        confirmReplacement = true
-                    }
+        ConnectionSheet.ACTIONS -> WarrenSheet(stringResource(R.string.warren_ui_connection), closeSheet) {
+            if (state.details != null) {
+                ActionRow(R.drawable.warren_ui_info, stringResource(R.string.warren_ui_details)) {
+                    sheet = ConnectionSheet.DETAILS
                 }
-                if (state.canAddTile) {
-                    ActionRow(R.drawable.warren_ui_tile, stringResource(R.string.warren_ui_add_tile)) {
-                        closeSheet()
-                        onAction(WarrenAction.ADD_TILE)
-                    }
+                ActionRow(R.drawable.warren_ui_qr, stringResource(R.string.warren_ui_replace_profile)) {
+                    closeSheet()
+                    confirmReplacement = true
                 }
+            }
+            if (state.canAddTile) {
+                ActionRow(R.drawable.warren_ui_tile, stringResource(R.string.warren_ui_add_tile)) {
+                    closeSheet()
+                    onAction(WarrenAction.ADD_TILE)
+                }
+            }
+            ActionRow(R.drawable.warren_ui_download, stringResource(R.string.warren_ui_updates)) {
+                closeSheet()
+                onUpdates()
             }
         }
 
