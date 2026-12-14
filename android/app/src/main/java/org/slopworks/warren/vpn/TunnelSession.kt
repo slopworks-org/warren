@@ -43,6 +43,19 @@ internal enum class PeerPoll(val waitSeconds: Int, private val leaseSeconds: Int
         if (deadline - now >= leaseSeconds * 1_000_000_000L / 2) waitSeconds else 0
 }
 
+internal const val DEFAULT_TUNNEL_MTU = 1376
+internal const val MIN_TUNNEL_MTU = 1280
+// IPv6 (40) + UDP (8) + relay envelope (32) + WireGuard data header/tag (32) + padding (12).
+private const val TUNNEL_OVERHEAD = 124
+
+internal fun tunnelMtu(underlay: UnderlaySnapshot<*>): Int {
+    val linkMtu = underlay.links.mtu
+    if (linkMtu <= 0) {
+        return if (underlay.transport == Transport.OTHER) MIN_TUNNEL_MTU else DEFAULT_TUNNEL_MTU
+    }
+    return (linkMtu - TUNNEL_OVERHEAD).coerceIn(MIN_TUNNEL_MTU, DEFAULT_TUNNEL_MTU)
+}
+
 internal class TunnelSession(
     private val service: WarrenVpnService,
     private val store: ProfileStore,
@@ -57,7 +70,7 @@ internal class TunnelSession(
         var profile = store.activeProfile() ?: return@withContext
         val ip = profile.config.address.ip
         var installed = profile.config
-        val mtu = 1376
+        val mtu = tunnelMtu(underlay)
         val relaySession = java.util.UUID.randomUUID().toString().replace("-", "")
         val builder = service.Builder()
             .setSession("Warren")

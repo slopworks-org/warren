@@ -9,6 +9,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
+#[path = "e2e/impairment.rs"]
+mod impairment;
 #[path = "e2e/relay.rs"]
 mod relay;
 
@@ -172,7 +174,11 @@ fn device_service(mut conn: TcpStream) {
         }
         head.push(line.trim_end().to_string());
     }
-    let body = format!("hello from device\n{}\n", head.join("\n").to_lowercase());
+    let body = if head.first().is_some_and(|line| line.starts_with("GET /large")) {
+        format!("hello from device\n{}\n", "x".repeat(64 * 1024))
+    } else {
+        format!("hello from device\n{}\n", head.join("\n").to_lowercase())
+    };
     let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     let _ = conn.write_all(resp.as_bytes());
 }
@@ -1387,4 +1393,24 @@ fn userspace_backend() {
         https_port: 28443,
         wg_port: 51831,
     });
+}
+
+#[test]
+#[ignore = "needs Linux and root; run scripts/e2e.sh"]
+fn network_conditions() {
+    impairment::run_suite(
+        &Scenario {
+            tag: "n",
+            backend: "kernel",
+            subnet: "192.168.79",
+            acl_subnet: "192.168.209",
+            gw_subnet: "192.168.179",
+            lan_subnet: "172.20.79",
+            network: "10.90.0.0/16",
+            http_port: 38080,
+            https_port: 38443,
+            wg_port: 51832,
+        },
+        "192.168.80",
+    );
 }
