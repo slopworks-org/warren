@@ -4,13 +4,16 @@ import android.Manifest
 import android.app.Activity
 import android.app.Application
 import android.app.StatusBarManager
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -19,6 +22,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.SideEffect
+import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -42,6 +46,25 @@ import org.slopworks.warren.ui.WarrenPath
 import org.slopworks.warren.ui.WarrenPeer
 import org.slopworks.warren.ui.WarrenRoutes
 import org.slopworks.warren.ui.WarrenUiState
+import org.slopworks.warren.ui.WarrenUpdateAction
+import org.slopworks.warren.ui.WarrenUpdateError
+import org.slopworks.warren.updates.UPDATE_NOTIFICATION_CHANNEL
+import org.slopworks.warren.updates.UpdateController
+import org.slopworks.warren.updates.UpdateWorker
+import org.slopworks.warren.updates.appNotificationsEnabled
+import org.slopworks.warren.updates.automaticChecks
+import org.slopworks.warren.updates.cancelUpdateNotification
+import org.slopworks.warren.updates.clearSkippedVersion
+import org.slopworks.warren.updates.installedVersion
+import org.slopworks.warren.updates.installedVersionCode
+import org.slopworks.warren.updates.latestRelease
+import org.slopworks.warren.updates.markPermissionAsked
+import org.slopworks.warren.updates.permissionAsked
+import org.slopworks.warren.updates.setAutomaticChecks
+import org.slopworks.warren.updates.setUpdateChannel
+import org.slopworks.warren.updates.toDomain
+import org.slopworks.warren.updates.updateChannel
+import org.slopworks.warren.updates.updateNotificationsEnabled
 import org.slopworks.warren.vpn.Phase
 import org.slopworks.warren.vpn.VpnStatus
 import org.slopworks.warren.vpn.WarrenTile
@@ -54,6 +77,9 @@ class MainActivity : ComponentActivity() {
         if (model.screen.value.canReadCode) {
             model.update { copy(scanner = allowed, error = if (allowed) null else WarrenError.CAMERA_DENIED) }
         }
+    }
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.updates.setNotificationsEnabled(updateNotificationsEnabled())
     }
     private val photo = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.enrollFromPhoto(uri)
@@ -69,23 +95,35 @@ class MainActivity : ComponentActivity() {
         setContent {
             val screen = model.screen.collectAsStateWithLifecycle().value
             val vpn = WarrenVpnService.status.collectAsStateWithLifecycle().value
+            val updates = model.updates.state.collectAsStateWithLifecycle().value
             SideEffect {
                 // The live preview can show a still-valid enrollment token.
                 if (screen.scanner) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
-            WarrenApp(state = screen.ui(vpn), onAction = ::onAction, cameraPreview = {
-                if (screen.scanner) {
-                    ScanPreview(
-                        canScan = !screen.busy && screen.error != WarrenError.CAMERA_UNAVAILABLE,
-                        onCamera = { camera = it },
-                        onTorch = { value -> model.update { copy(torch = value) } },
-                        onCode = model::enrollFromCamera,
-                        onUnavailable = { model.error(WarrenError.CAMERA_UNAVAILABLE) },
-                    )
-                }
-            })
+            WarrenApp(
+                state = screen.ui(vpn),
+                onAction = ::onAction,
+                updates = updates,
+                onUpdateAction = ::onUpdateAction,
+                cameraPreview = {
+                    if (screen.scanner) {
+                        ScanPreview(
+                            canScan = !screen.busy && screen.error != WarrenError.CAMERA_UNAVAILABLE,
+                            onCamera = { camera = it },
+                            onTorch = { value -> model.update { copy(torch = value) } },
+                            onCode = model::enrollFromCamera,
+                            onUnavailable = { model.error(WarrenError.CAMERA_UNAVAILABLE) },
+                        )
+                    }
+                },
+            )
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        model.updates.setNotificationsEnabled(updateNotificationsEnabled())
     }
 
     private fun onAction(action: WarrenAction) {
@@ -119,6 +157,56 @@ class MainActivity : ComponentActivity() {
             WarrenAction.REPLACE_PROFILE -> model.replaceProfile()
             WarrenAction.RETRY_ENROLLMENT -> model.retryEnrollment()
             WarrenAction.CANCEL_ENROLLMENT -> model.cancelEnrollment()
+        }
+    }
+
+    private fun onUpdateAction(action: WarrenUpdateAction) {
+        when (action) {
+            WarrenUpdateAction.CheckNow -> model.updates.checkForUpdates()
+            WarrenUpdateAction.Download -> downloadUpdate()
+            WarrenUpdateAction.OpenNotificationSettings -> openNotificationSettings()
+            is WarrenUpdateAction.SetAutomatic -> {
+                model.updates.setAutomatic(action.enabled)
+                val notificationsEnabled = updateNotificationsEnabled()
+                model.updates.setNotificationsEnabled(notificationsEnabled)
+                if (
+                    action.enabled &&
+                    Build.VERSION.SDK_INT >= 33 &&
+                    !notificationsEnabled &&
+                    !permissionAsked(this)
+                ) {
+                    markPermissionAsked(this)
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            is WarrenUpdateAction.SelectChannel -> model.updates.selectChannel(action.channel.toDomain())
+        }
+    }
+
+    private fun downloadUpdate() {
+        val url = model.updates.availableDownloadUrl() ?: return
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+            model.updates.clearErrorIf(WarrenUpdateError.NO_BROWSER)
+        } catch (_: ActivityNotFoundException) {
+            model.updates.setError(WarrenUpdateError.NO_BROWSER)
+        }
+    }
+
+    private fun openNotificationSettings() {
+        val appIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        if (!appNotificationsEnabled()) {
+            runCatching { startActivity(appIntent) }
+            return
+        }
+        val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, UPDATE_NOTIFICATION_CHANNEL)
+        try {
+            startActivity(channelIntent)
+        } catch (_: ActivityNotFoundException) {
+            runCatching { startActivity(appIntent) }
         }
     }
 
@@ -187,9 +275,30 @@ internal data class Screen(
 class WarrenModel(private val application: Application) : AndroidViewModel(application) {
     private val store = ProfileStore(application)
     internal val screen = MutableStateFlow(Screen())
+    private val installedVersion = application.installedVersion()
+    private val installedVersionCode = application.installedVersionCode()
+    internal val updates = UpdateController(
+        scope = viewModelScope,
+        installedVersion = installedVersion,
+        installedVersionCode = installedVersionCode,
+        initialChannel = updateChannel(application, installedVersion),
+        initialAutomatic = automaticChecks(application),
+        initialNotificationsEnabled = application.updateNotificationsEnabled(),
+        loadRelease = ::latestRelease,
+        onPersistAutomatic = { enabled ->
+            setAutomaticChecks(application, enabled)
+            UpdateWorker.schedule(application, enabled)
+        },
+        onPersistChannel = { channel ->
+            setUpdateChannel(application, channel)
+            clearSkippedVersion(application)
+            cancelUpdateNotification(application)
+        },
+    )
 
     init {
         WarrenTile.requestUpdate(application)
+        UpdateWorker.sync(application)
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) { runCatching { store.enrollmentState() } }
             val (profile, pending) = loaded.getOrNull() ?: (null to false)

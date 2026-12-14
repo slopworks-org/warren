@@ -45,12 +45,19 @@ import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
 
 @Composable
-internal fun EnrollmentScreen(state: WarrenUiState.Enrollment, onAction: (WarrenAction) -> Unit) {
+internal fun EnrollmentScreen(
+    state: WarrenUiState.Enrollment,
+    onAction: (WarrenAction) -> Unit,
+    onUpdates: () -> Unit,
+) {
     var showHelp by rememberSaveable { mutableStateOf(false) }
     val cancel = { onAction(WarrenAction.CANCEL_ENROLLMENT) }
     BackHandler(enabled = state.replacing && !state.pending) { if (!state.busy) cancel() }
     Column(Modifier.fillMaxSize()) {
         BrandBar {
+            IconButton(onClick = onUpdates) {
+                WarrenIcon(R.drawable.warren_ui_download, label = stringResource(R.string.warren_ui_updates))
+            }
             IconButton(onClick = { showHelp = true }) {
                 WarrenIcon(R.drawable.warren_ui_info, label = stringResource(R.string.warren_ui_qr_help))
             }

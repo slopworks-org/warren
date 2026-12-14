@@ -22,16 +22,39 @@ import androidx.compose.ui.Modifier
 fun WarrenApp(
     state: WarrenUiState,
     onAction: (WarrenAction) -> Unit,
+    updates: WarrenUpdates,
+    onUpdateAction: (WarrenUpdateAction) -> Unit,
     modifier: Modifier = Modifier,
     cameraPreview: @Composable () -> Unit = {},
 ) {
+    var updatesOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        if (state is WarrenUiState.Scanner) updatesOpen = false
+    }
+    BackHandler(enabled = updatesOpen && state !is WarrenUiState.Scanner) { updatesOpen = false }
     WarrenTheme {
         Surface(modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                when (state) {
-                    is WarrenUiState.Enrollment -> EnrollmentScreen(state, onAction)
-                    is WarrenUiState.Scanner -> ScannerScreen(state, onAction, cameraPreview)
-                    is WarrenUiState.Home -> PairedScreens(state, onAction)
+                if (updatesOpen && state !is WarrenUiState.Scanner) {
+                    UpdatesScreen(
+                        updates = updates,
+                        onAction = onUpdateAction,
+                        onBack = { updatesOpen = false },
+                    )
+                } else {
+                    when (state) {
+                        is WarrenUiState.Enrollment -> EnrollmentScreen(
+                            state = state,
+                            onAction = onAction,
+                            onUpdates = { updatesOpen = true },
+                        )
+                        is WarrenUiState.Scanner -> ScannerScreen(state, onAction, cameraPreview)
+                        is WarrenUiState.Home -> PairedScreens(
+                            state = state,
+                            onAction = onAction,
+                            onUpdates = { updatesOpen = true },
+                        )
+                    }
                 }
             }
         }
@@ -39,7 +62,11 @@ fun WarrenApp(
 }
 
 @Composable
-private fun PairedScreens(state: WarrenUiState.Home, onAction: (WarrenAction) -> Unit) {
+private fun PairedScreens(
+    state: WarrenUiState.Home,
+    onAction: (WarrenAction) -> Unit,
+    onUpdates: () -> Unit,
+) {
     var routesOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.status) {
         if (state.status != WarrenVpnStatus.CONNECTED) routesOpen = false
@@ -50,6 +77,6 @@ private fun PairedScreens(state: WarrenUiState.Home, onAction: (WarrenAction) ->
     if (showRoutes) {
         RoutesScreen(state.routes, onBack = { routesOpen = false })
     } else {
-        HomeScreen(state, onAction, onRoutes = { routesOpen = true })
+        HomeScreen(state, onAction, onRoutes = { routesOpen = true }, onUpdates = onUpdates)
     }
 }

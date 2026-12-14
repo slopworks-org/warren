@@ -99,3 +99,33 @@ enum class WarrenError {
     VPN_FAILED,
     TILE_FAILED,
 }
+
+enum class WarrenUpdateChannel {
+    RELEASE,
+    MAIN,
+}
+
+enum class WarrenUpdateError {
+    CHECK_FAILED,
+    NO_BROWSER,
+}
+
+@Immutable
+data class WarrenUpdates(
+    val installedVersion: String,
+    val channel: WarrenUpdateChannel = WarrenUpdateChannel.RELEASE,
+    val automatic: Boolean? = null,
+    val notificationsEnabled: Boolean = true,
+    val busy: Boolean = false,
+    val availableVersion: String? = null,
+    val upToDate: Boolean = false,
+    val error: WarrenUpdateError? = null,
+)
+
+sealed interface WarrenUpdateAction {
+    data object CheckNow : WarrenUpdateAction
+    data object Download : WarrenUpdateAction
+    data object OpenNotificationSettings : WarrenUpdateAction
+    data class SetAutomatic(val enabled: Boolean) : WarrenUpdateAction
+    data class SelectChannel(val channel: WarrenUpdateChannel) : WarrenUpdateAction
+}
