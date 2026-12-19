@@ -22,6 +22,10 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "stopping")
 }
 
+fn reloading_err() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "reloading")
+}
+
 pub fn request(
     addr: &str,
     host: &str,
@@ -30,10 +34,16 @@ pub fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> io::Result<Response> {
-    let (status, body) = exchange(addr, host, method, path, body, timeout, MAX_RESPONSE)?;
+    let (status, body) = exchange(addr, host, method, path, body, timeout, MAX_RESPONSE, false)?;
     Ok(Response { status, body: String::from_utf8_lossy(&body).into_owned() })
 }
 
+pub fn request_poll(addr: &str, host: &str, method: &str, path: &str, timeout: Duration) -> io::Result<Response> {
+    let (status, body) = exchange(addr, host, method, path, None, timeout, MAX_RESPONSE, true)?;
+    Ok(Response { status, body: String::from_utf8_lossy(&body).into_owned() })
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal HTTP/1.0 exchange helper")]
 fn exchange(
     addr: &str,
     host: &str,
@@ -42,6 +52,7 @@ fn exchange(
     body: Option<&str>,
     timeout: Duration,
     max: usize,
+    interrupt_on_reload: bool,
 ) -> io::Result<(u16, Vec<u8>)> {
     let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{addr} did not resolve"));
@@ -49,6 +60,9 @@ fn exchange(
     for a in addrs {
         if crate::stopping() {
             return Err(stopped());
+        }
+        if interrupt_on_reload && crate::reloading() {
+            return Err(reloading_err());
         }
         match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
             Ok(s) => {
@@ -76,6 +90,9 @@ fn exchange(
     loop {
         if crate::stopping() {
             return Err(stopped());
+        }
+        if interrupt_on_reload && crate::reloading() {
+            return Err(reloading_err());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -168,7 +185,7 @@ mod tests {
                     }
                 }
             });
-            let result = exchange(&addr, "localhost", "GET", "/", None, Duration::from_millis(40), MAX_RESPONSE);
+            let result = exchange(&addr, "localhost", "GET", "/", None, Duration::from_millis(40), MAX_RESPONSE, false);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         });
     }

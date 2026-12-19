@@ -135,7 +135,7 @@ pub struct Policy {
 
 const POLICY_NAME: &CStr = c"remote-updates";
 
-fn open_policy_dir(paths: &Paths, create: bool) -> Result<File> {
+pub(crate) fn open_policy_dir(paths: &Paths, create: bool) -> Result<File> {
     let path = protected_dir(&paths.config_dir, create)?;
     let dir = open_dir(&path).map_err(Error::io("opening the registration directory"))?;
     check_root_dir(&dir).map_err(Error::io("checking the registration directory"))?;
@@ -343,6 +343,8 @@ impl<'a> Forget<'a> {
             (c"agent.conf", self.paths.config()),
             (c"private.key", self.paths.key()),
             (CHANNEL_NAME, self.paths.config_dir.join("update-channel")),
+            (crate::routing::GATEWAY_NAME, self.paths.config_dir.join("gateway")),
+            (crate::routing::ACCEPT_ROUTES_NAME, self.paths.config_dir.join("accept-routes")),
         ] {
             if unlink_entry(&self.dir, name).map_err(Error::io(format!("deleting {}", path.display())))? {
                 println!("Deleted {}.", path.display());

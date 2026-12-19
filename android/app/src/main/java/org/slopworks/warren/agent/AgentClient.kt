@@ -94,7 +94,7 @@ internal object AgentClient {
             "&mesh=2&port=$port&lan=${encode(lan.joinToString(","))}"
         } else ""
         val path = "/agent/v1/config?v=${config.version}&wait=$wait&agent=${BuildConfig.VERSION_NAME}" +
-            "&hostname=${encode(name)}&os=${encode(os)}&route_peers=1&route_pages=true&e2ee=1&session=$session&direct_port=$port$lanReport"
+            "&hostname=${encode(name)}&os=${encode(os)}&route_peers=1&route_pages=true&e2ee=1&subnets=1&session=$session&direct_port=$port$lanReport"
         val reply = exchange(config, path, wait)
         return when (reply.status) {
             200 -> reply.config().also {

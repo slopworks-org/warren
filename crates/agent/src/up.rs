@@ -76,10 +76,13 @@ fn enrollment_config(token: &RegToken, nonce: &str, reply: &Kv) -> Result<AgentC
     AgentConfig::from_kv(reply).map_err(|source| Error::Format { what: "registration reply", source })
 }
 
-pub fn run(args: &Args) -> Result<()> {
+pub fn run(args: &Args, gateway: bool, no_accept_routes: bool) -> Result<()> {
     let (Some(server), Some(token)) = (&args.server, &args.token) else {
         return Err(Error::Usage("`warren up` needs --server and --token".into()));
     };
+    if gateway && !cfg!(target_os = "linux") {
+        return Err(Error::Usage(crate::routing::GATEWAY_UNSUPPORTED.into()));
+    }
     let token = RegToken::parse(token).ok_or_else(|| Error::Usage("malformed token".into()))?;
     let paths = &args.paths;
     let (addr, host) = register_target(server)?;
@@ -121,9 +124,17 @@ pub fn run(args: &Args) -> Result<()> {
             .bootstrap()?;
     state::store_key(&paths.key(), &private)?;
     saved.store(&paths.config())?;
+    if gateway || no_accept_routes {
+        crate::routing::store(paths, gateway.then_some(true), no_accept_routes.then_some(false))?;
+    }
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 
-    match tunnel::Interfaces::default().apply(&saved, &private, &std::collections::BTreeSet::new()) {
+    match tunnel::Interfaces::default().apply(
+        &saved,
+        &crate::routing::EffectiveRoutes::default(),
+        &private,
+        &std::collections::BTreeSet::new(),
+    ) {
         Ok(_) => println!("Interface {} is configured.", saved.interface),
         Err(e) => println!("Could not configure the interface yet: {e}"),
     }

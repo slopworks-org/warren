@@ -75,7 +75,12 @@ private fun PairedScreens(
     BackHandler(enabled = showRoutes) { routesOpen = false }
 
     if (showRoutes) {
-        RoutesScreen(state.routes, onBack = { routesOpen = false })
+        RoutesScreen(
+            routes = state.routes,
+            acceptExternalRoutes = state.acceptExternalRoutes,
+            onAction = onAction,
+            onBack = { routesOpen = false },
+        )
     } else {
         HomeScreen(state, onAction, onRoutes = { routesOpen = true }, onUpdates = onUpdates)
     }

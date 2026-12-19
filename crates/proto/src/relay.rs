@@ -5,7 +5,7 @@
 //! Empty payloads are address registration (destination zero), return-path
 //! challenge (source zero), or confirmation (source equals destination).
 
-use crate::{AgentConfig, Error, Kv, PeerConfig, RelayConfig, codec, mac};
+use crate::{AgentConfig, Error, Ipv4Cidr, Kv, PeerConfig, PeerRoute, RelayConfig, codec, mac};
 use hmac::Mac;
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -53,7 +53,7 @@ fn tag(key: &[u8; 32], label: &[u8], head: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// Validate the entire routing policy before the agent changes either device.
 pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayConfig>, Error> {
-    if !["relay_port", "relay_secret", "e2ee_peer"].iter().any(|key| kv.get(key).is_some()) {
+    if !["relay_port", "relay_secret", "e2ee_peer", "e2ee_route"].iter().any(|key| kv.get(key).is_some()) {
         return Ok(None);
     }
     for key in ["relay_port", "relay_secret"] {
@@ -65,28 +65,50 @@ pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayCon
     let secret = codec::hex_decode(kv.req("relay_secret")?)
         .and_then(|v| v.try_into().ok())
         .ok_or(Error::BadField("relay_secret"))?;
-    let (own, prefix) = cfg.address.split_once('/').ok_or(Error::BadField("address"))?;
+    let (own, _) = cfg.address.split_once('/').ok_or(Error::BadField("address"))?;
     let own: Ipv4Addr = own.parse().map_err(|_| Error::BadField("address"))?;
-    let prefix = prefix.parse::<u32>().ok().filter(|n| (1..=32).contains(n)).ok_or(Error::BadField("address"))?;
-    let mask = u32::MAX << (32 - prefix);
+    let overlay = Ipv4Cidr::parse_overlay_network(&cfg.address).ok_or(Error::BadField("address"))?;
     let control = cfg.control.parse::<SocketAddrV4>().map_err(|_| Error::BadField("control"))?;
-    let valid_ip = |ip: Ipv4Addr| ip != own && ip != *control.ip() && (ip.to_bits() ^ own.to_bits()) & mask == 0;
-    let mut routes = BTreeSet::new();
+    let valid_ip = |ip: Ipv4Addr| ip != own && ip != *control.ip() && overlay.contains_ip(ip);
+    let mut host_routes = BTreeSet::new();
+    let mut claimed_subnets: Vec<Ipv4Cidr> = Vec::new();
+    let mut peer_subnets: BTreeSet<(Ipv4Addr, Ipv4Cidr)> = BTreeSet::new();
     let mut keys: BTreeSet<_> = cfg.peers.iter().map(|p| p.public_key.clone()).collect();
     let mut peers = Vec::new();
     for row in kv.get_all("e2ee_peer") {
         let p = PeerConfig::parse(row, "e2ee_peer")?;
         let direct = p.endpoint.is_empty()
             || p.endpoint.parse::<SocketAddrV4>().is_ok_and(|a| a.ip().is_private() && a.port() != 0);
-        if !direct
-            || !p.host_ip().is_some_and(|ip| valid_ip(ip) && routes.insert(ip))
-            || !keys.insert(p.public_key.clone())
-        {
+        let Some(gw_ip) = p.overlay_ip().filter(|&ip| valid_ip(ip) && host_routes.insert(ip)) else {
             return Err(Error::BadField("e2ee_peer"));
+        };
+        if !direct || !keys.insert(p.public_key.clone()) {
+            return Err(Error::BadField("e2ee_peer"));
+        }
+        let subnets = p.subnet_routes().map_err(|_| Error::BadField("e2ee_peer"))?;
+        for cidr in subnets {
+            if cidr.overlaps(overlay)
+                || cidr.contains_ip(*control.ip())
+                || cfg.gateway_routes.iter().any(|g| g.cidr.overlaps(cidr))
+                || claimed_subnets.iter().any(|existing| existing.overlaps(cidr))
+            {
+                return Err(Error::BadField("e2ee_peer"));
+            }
+            claimed_subnets.push(cidr);
+            peer_subnets.insert((gw_ip, cidr));
         }
         peers.push(p);
     }
-    Ok(Some(RelayConfig { port, secret, peers }))
+    let mut routes = Vec::new();
+    let mut seen_meta = BTreeSet::new();
+    for row in kv.get_all("e2ee_route") {
+        let route = PeerRoute::parse(row)?;
+        if !peer_subnets.contains(&(route.gateway, route.cidr)) || !seen_meta.insert((route.gateway, route.cidr)) {
+            return Err(Error::BadField("e2ee_route"));
+        }
+        routes.push(route);
+    }
+    Ok(Some(RelayConfig { port, secret, peers, routes }))
 }
 
 /// Authenticates a fresh LAN challenge with the devices' static X25519

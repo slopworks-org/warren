@@ -49,7 +49,7 @@ internal class LiveRoutes(
     private var routesJob: Job? = null
     private var routeSource: Pair<String, Endpoint>? = null
     private var routePeers: List<RoutePeer>? = null
-    private var latest: Pair<AgentConfig, List<Peer>>? = null
+    private var latest: Triple<AgentConfig, List<Peer>, List<ResolvedExternalRoute>>? = null
     val ready get() = publication.ready
 
     fun clear() {
@@ -73,7 +73,7 @@ internal class LiveRoutes(
         publication.clear()
     }
 
-    fun update(config: AgentConfig, peers: List<Peer>) {
+    fun update(config: AgentConfig, peers: List<Peer>, externalRoutes: List<ResolvedExternalRoute> = emptyList()) {
         val page = config.routePage
         val source = page?.let { it.revision to config.control }
         val changed = source != routeSource
@@ -82,8 +82,8 @@ internal class LiveRoutes(
             routeSource = source
             if (page?.next == null) routePeers = page?.peers
         }
-        latest = config to peers
-        publication.update(config, peers, routePeers)
+        latest = Triple(config, peers, externalRoutes)
+        publication.update(config, peers, routePeers, externalRoutes)
         if (!changed || page?.next == null) return
 
         routesJob = scope.launch {
@@ -102,8 +102,8 @@ internal class LiveRoutes(
                 if (routeSource != source) return@launch
                 if (result != null) {
                     routePeers = result
-                    val (current, eligible) = checkNotNull(latest)
-                    publication.update(current, eligible, result)
+                    val (current, eligible, external) = checkNotNull(latest)
+                    publication.update(current, eligible, result, external)
                     return@launch
                 }
                 delay(1000)

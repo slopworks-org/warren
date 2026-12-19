@@ -3,7 +3,7 @@
 
 mod routes;
 
-use crate::db::{DbError, Device, ReceiptSigner};
+use crate::db::{DbError, Device, ReceiptSigner, is_gateway_eligible_os};
 use crate::lan::LanReport;
 use crate::state::{AppState, Snapshot};
 use crate::util::{fnv64, now, sha256_hex};
@@ -154,6 +154,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
         &clip(field("version"), MAX_VERSION_LEN),
         None,
         None,
+        false,
     ) {
         tracing::warn!(error = %e, "recording agent details");
     }
@@ -199,6 +200,8 @@ struct PollQuery {
     direct_port: u16,
     route_peers: u8,
     route_pages: bool,
+    gateway: Option<u8>,
+    subnets: Option<u8>,
 }
 
 impl PollQuery {
@@ -252,7 +255,7 @@ fn config_body(
     q: &PollQuery,
     secret: [u8; 32],
 ) -> (u64, String, Option<HeaderValue>) {
-    let mut cfg = state.encrypted_config(snap, device, secret);
+    let mut cfg = state.encrypted_config(snap, device, secret, q.subnets == Some(1));
     if let Some((true, generation)) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
@@ -304,7 +307,7 @@ async fn config(
     let Some(device) = snap.active_device_at(ip) else {
         return error(StatusCode::FORBIDDEN, "unknown device");
     };
-    let (id, key) = (device.id, device.public_key.clone());
+    let (id, key, stored_os) = (device.id, device.public_key.clone(), device.os.clone());
     drop(snap);
     if q.e2ee != 1 {
         return error(StatusCode::UPGRADE_REQUIRED, "this server requires an E2EE-capable client");
@@ -312,18 +315,23 @@ async fn config(
     let Some(client): Option<[u8; 16]> = codec::hex_decode(&q.session).and_then(|v| v.try_into().ok()) else {
         return error(StatusCode::BAD_REQUEST, "invalid relay session");
     };
+    let effective_os = if q.os.trim().is_empty() { stored_os.as_str() } else { q.os.as_str() };
+    let gateway_enabled = q.gateway == Some(1) && is_gateway_eligible_os(effective_os);
     if !q.agent.is_empty() {
         state.record_agent_report(
             id,
             &clip(&q.hostname, 64),
-            &clip(&q.os, 64),
+            &clip(effective_os, 64),
             &clip(&q.agent, MAX_VERSION_LEN),
             q.update_consent(),
             q.channel(),
+            gateway_enabled,
         );
         let report =
             (q.mesh == 2 || q.direct_port != 0).then(|| LanReport::parse(&q.lan, q.port, q.direct_port)).flatten();
         state.record_lan(id, report);
+    } else if q.gateway.is_some() {
+        state.record_gateway_enabled(id, gateway_enabled);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(LONG_POLL_SECS + 5));
     let mut rx = state.subscribe();

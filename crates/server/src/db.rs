@@ -13,7 +13,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
-use warren_proto::UpdateChannel;
+use warren_proto::{Ipv4Cidr, UpdateChannel, sanitize_route_label};
 
 /// Default name for the automatic group created for each user.
 pub const DEFAULT_GROUP_NAME: &str = "Default";
@@ -27,6 +27,21 @@ pub enum DbError {
     /// A uniqueness constraint was violated (the name is taken).
     #[error("already exists")]
     Conflict,
+    /// A subnet route overlaps an active route on an enabled device.
+    #[error("subnet overlaps active route {cidr} on {device_name}")]
+    RouteOverlap {
+        /// Existing active subnet CIDR that conflicts.
+        cidr: String,
+        /// Device owning the conflicting active route.
+        device_id: i64,
+        /// User owning the conflicting device.
+        device_user_id: i64,
+        /// Name of the conflicting device.
+        device_name: String,
+    },
+    /// A pre-existing subnet route overlaps the Warren overlay network.
+    #[error("subnet overlaps the Warren overlay network")]
+    OverlayConflict,
     /// A referenced object does not exist or belongs to another user.
     #[error("{0}")]
     Invalid(&'static str),
@@ -102,8 +117,19 @@ CREATE TABLE IF NOT EXISTS devices (
     hostname TEXT NOT NULL DEFAULT '',
     os TEXT NOT NULL DEFAULT '',
     agent_version TEXT NOT NULL DEFAULT '',
-    last_seen_at INTEGER
+    last_seen_at INTEGER,
+    gateway_enabled INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS device_routes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    cidr        TEXT    NOT NULL,
+    label       TEXT    NOT NULL DEFAULT '',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  INTEGER NOT NULL,
+    UNIQUE(device_id, cidr)
+);
+CREATE INDEX IF NOT EXISTS device_routes_device ON device_routes(device_id);
 CREATE TABLE IF NOT EXISTS device_updates (
     device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
     allowed INTEGER NOT NULL,
@@ -305,6 +331,51 @@ pub struct Device {
     pub(crate) update_generation: Option<String>,
     /// Last WireGuard handshake or control-channel contact.
     pub last_seen_at: Option<i64>,
+    /// Whether this device has opted in locally to forward configured subnets.
+    pub gateway_enabled: bool,
+}
+
+/// Whether a device reporting `os` is eligible to act as a subnet gateway.
+///
+/// Only Linux and OpenWrt devices are supported. An empty `os` is treated as
+/// eligible so routes can be staged before a newly registered device polls for
+/// the first time.
+#[must_use]
+pub fn is_gateway_eligible_os(os: &str) -> bool {
+    let os = os.trim();
+    if os.is_empty() {
+        return true;
+    }
+    let lower = os.to_ascii_lowercase();
+    lower == "linux"
+        || lower.starts_with("linux-")
+        || lower.starts_with("linux/")
+        || lower == "openwrt"
+        || lower.starts_with("openwrt-")
+        || lower.starts_with("openwrt/")
+}
+
+/// Whether `device` is an agent running on a gateway-eligible OS.
+#[must_use]
+pub fn is_gateway_eligible_device(device: &Device) -> bool {
+    device.kind == DeviceKind::Agent && is_gateway_eligible_os(&device.os)
+}
+
+/// An external IPv4 subnet configured on a gateway device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeviceRoute {
+    /// Row id.
+    pub id: i64,
+    /// Gateway device id.
+    pub device_id: i64,
+    /// Canonical IPv4 CIDR prefix, e.g. `192.168.10.0/24`.
+    pub cidr: String,
+    /// Optional human-readable label.
+    pub label: String,
+    /// Whether the route is administratively enabled.
+    pub enabled: bool,
+    /// Creation time.
+    pub created_at: i64,
 }
 
 /// A named group of one user's devices. Devices sharing a group can reach each other.
@@ -459,6 +530,7 @@ const SESSION_COLS: &str = "id, user_id, csrf, mfa_passed, created_at, expires_a
 
 const DEVICE_COLS: &str =
     "id, user_id, name, public_key, address, kind, enabled, created_at, hostname, os, agent_version, last_seen_at,
+     gateway_enabled,
      (SELECT allowed FROM device_updates WHERE device_id = devices.id),
      (SELECT target FROM device_updates WHERE device_id = devices.id),
      (SELECT generation FROM device_updates WHERE device_id = devices.id),
@@ -480,10 +552,11 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
         os: r.get(9)?,
         agent_version: r.get(10)?,
         last_seen_at: r.get(11)?,
-        remote_updates: r.get(12)?,
-        update_target: r.get(13)?,
-        update_generation: r.get(14)?,
-        update_channel: r.get::<_, Option<String>>(15)?.as_deref().and_then(UpdateChannel::parse).unwrap_or_default(),
+        gateway_enabled: r.get(12)?,
+        remote_updates: r.get(13)?,
+        update_target: r.get(14)?,
+        update_generation: r.get(15)?,
+        update_channel: r.get::<_, Option<String>>(16)?.as_deref().and_then(UpdateChannel::parse).unwrap_or_default(),
     })
 }
 
@@ -619,6 +692,41 @@ fn check_owners(tx: &Connection, user: i64, ids: &[i64], table: &str, missing: &
     Ok(())
 }
 
+fn check_active_route_overlap(
+    tx: &Connection,
+    candidate: Ipv4Cidr,
+    exclude_route_id: Option<i64>,
+    exclude_device_id: Option<i64>,
+) -> DbResult<()> {
+    let mut stmt = tx.prepare(
+        "SELECT r.id, r.cidr, d.id, d.user_id, d.name
+         FROM device_routes r
+         JOIN devices d ON d.id = r.device_id
+         WHERE r.enabled = 1 AND d.enabled = 1
+         ORDER BY r.id",
+    )?;
+    let rows = stmt.query_and_then([], |r| {
+        Ok::<_, rusqlite::Error>((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (route_id, cidr_str, device_id, device_user_id, device_name) = row?;
+        if exclude_route_id == Some(route_id) || exclude_device_id == Some(device_id) {
+            continue;
+        }
+        let existing = Ipv4Cidr::parse_subnet(&cidr_str).map_err(|_| DbError::Corrupt("device_routes.cidr"))?;
+        if candidate.overlaps(existing) {
+            return Err(DbError::RouteOverlap { cidr: cidr_str, device_id, device_user_id, device_name });
+        }
+    }
+    Ok(())
+}
+
 fn add_group_members(tx: &Connection, group: i64, devices: &[i64]) -> DbResult<()> {
     for &device in devices {
         tx.execute(
@@ -690,6 +798,8 @@ snapshot_queries! {
     roles: Vec<Role> = read_roles;
     /// All devices.
     devices: Vec<Device> = read_devices;
+    /// All configured subnet routes across devices.
+    all_device_routes: Vec<DeviceRoute> = read_all_device_routes;
     /// All device groups.
     device_groups: Vec<DeviceGroup> = read_device_groups;
     /// All (group, device) memberships ordered by ID.
@@ -738,6 +848,7 @@ impl Db {
             ("device_updates", "generation", "TEXT"),
             ("device_updates", "channel", "TEXT NOT NULL DEFAULT 'release'"),
             ("reg_tokens", "group_ids", "TEXT"),
+            ("devices", "gateway_enabled", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -794,6 +905,14 @@ impl Db {
     fn transaction<T>(&self, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
         let mut conn = self.c();
         let tx = conn.transaction()?;
+        let result = body(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn immediate_transaction<T>(&self, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+        let mut conn = self.c();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = body(&tx)?;
         tx.commit()?;
         Ok(result)
@@ -1093,9 +1212,19 @@ impl Db {
     /// Renames and/or enables/disables a device.
     ///
     /// # Errors
-    /// On database failure.
+    /// [`DbError::RouteOverlap`] if enabling would conflict with an active route,
+    /// [`DbError::Invalid`] if attempting to enable a legacy manual device, or on database failure.
     pub fn update_device(&self, id: i64, name: Option<&str>, enabled: Option<bool>) -> DbResult<()> {
-        self.edit_device(id, name, enabled, None)
+        self.edit_device(id, name, enabled, None, None)
+    }
+
+    /// Enables or disables a device, checking enabled routes against `overlay` and active routes.
+    ///
+    /// # Errors
+    /// [`DbError::RouteOverlap`] or [`DbError::OverlayConflict`] if enabling would conflict
+    /// with an active route or the overlay network, or on database failure.
+    pub fn set_device_enabled(&self, id: i64, enabled: bool, overlay: Ipv4Cidr) -> DbResult<()> {
+        self.edit_device(id, None, Some(enabled), None, Some(overlay))
     }
 
     pub(crate) fn edit_device(
@@ -1104,8 +1233,9 @@ impl Db {
         name: Option<&str>,
         enabled: Option<bool>,
         groups: Option<(i64, &[i64])>,
+        overlay: Option<Ipv4Cidr>,
     ) -> DbResult<()> {
-        self.transaction(|tx| {
+        self.immediate_transaction(|tx| {
             if let Some((owner, ids)) = groups {
                 check_user_devices(tx, owner, &[id])?;
                 check_user_groups(tx, owner, ids)?;
@@ -1117,10 +1247,41 @@ impl Db {
             }
             if let Some(e) = enabled {
                 if e {
-                    let kind: Option<String> =
-                        tx.query_row("SELECT kind FROM devices WHERE id = ?1", [id], |r| r.get(0)).optional()?;
-                    if kind.as_deref() == Some("manual") {
-                        return Err(DbError::Invalid("legacy manual devices cannot be enabled"));
+                    let row: Option<(String, i64, String, bool)> = tx
+                        .query_row("SELECT kind, user_id, name, enabled FROM devices WHERE id = ?1", [id], |r| {
+                            r.try_into()
+                        })
+                        .optional()?;
+                    if let Some((kind, user_id, dev_name, was_enabled)) = row {
+                        if kind == "manual" {
+                            return Err(DbError::Invalid("legacy manual devices cannot be enabled"));
+                        }
+                        if !was_enabled {
+                            let routes = collect(
+                                tx,
+                                "SELECT id, cidr FROM device_routes WHERE device_id = ?1 AND enabled = 1 ORDER BY id",
+                                [id],
+                                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                            )?;
+                            let mut seen: Vec<(Ipv4Cidr, String)> = Vec::with_capacity(routes.len());
+                            for (route_id, cidr_str) in routes {
+                                let parsed = Ipv4Cidr::parse_subnet(&cidr_str)
+                                    .map_err(|_| DbError::Corrupt("device_routes.cidr"))?;
+                                if overlay.is_some_and(|ov| parsed.overlaps(ov)) {
+                                    return Err(DbError::OverlayConflict);
+                                }
+                                if let Some((_, prev_cidr)) = seen.iter().find(|(c, _)| parsed.overlaps(*c)) {
+                                    return Err(DbError::RouteOverlap {
+                                        cidr: prev_cidr.clone(),
+                                        device_id: id,
+                                        device_user_id: user_id,
+                                        device_name: dev_name.clone(),
+                                    });
+                                }
+                                check_active_route_overlap(tx, parsed, Some(route_id), Some(id))?;
+                                seen.push((parsed, cidr_str));
+                            }
+                        }
                     }
                 }
                 tx.execute("UPDATE devices SET enabled = ?1 WHERE id = ?2", params![e, id])?;
@@ -1131,8 +1292,12 @@ impl Db {
 
     /// Records what the agent reports about itself.
     ///
+    /// Returns `true` when the device's `gateway_enabled` state or gateway OS
+    /// eligibility changed.
+    ///
     /// # Errors
     /// On database failure.
+    #[expect(clippy::too_many_arguments, reason = "records all agent poll metadata atomically in one transaction")]
     pub fn device_report(
         &self,
         id: i64,
@@ -1141,15 +1306,20 @@ impl Db {
         version: &str,
         remote_updates: Option<(bool, Option<&str>)>,
         update_channel: Option<UpdateChannel>,
-    ) -> DbResult<()> {
+        gateway_enabled: bool,
+    ) -> DbResult<bool> {
         self.transaction(|tx| {
-            if tx.execute(
-                "UPDATE devices SET hostname = ?1, os = ?2, agent_version = ?3, last_seen_at = ?4 WHERE id = ?5",
-                params![hostname, os, version, now(), id],
-            )? == 0
-            {
-                return Ok(());
-            }
+            let previous: Option<(String, bool)> = tx
+                .query_row("SELECT os, gateway_enabled FROM devices WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((previous_os, previous_gateway)) = previous else {
+                return Ok(false);
+            };
+            let gateway_enabled = gateway_enabled && is_gateway_eligible_os(os);
+            tx.execute(
+                "UPDATE devices SET hostname = ?1, os = ?2, agent_version = ?3, last_seen_at = ?4, gateway_enabled = ?5 WHERE id = ?6",
+                params![hostname, os, version, now(), gateway_enabled, id],
+            )?;
             if let Some((allowed, generation)) = remote_updates {
                 let channel = update_channel.unwrap_or_default();
                 // A queued target belongs to this channel and consent generation.
@@ -1168,7 +1338,208 @@ impl Db {
             } else {
                 tx.execute("DELETE FROM device_updates WHERE device_id = ?1", [id])?;
             }
-            Ok(())
+            Ok(previous_gateway != gateway_enabled
+                || is_gateway_eligible_os(&previous_os) != is_gateway_eligible_os(os))
+        })
+    }
+
+    /// Updates only the device's local gateway opt-in state.
+    ///
+    /// Returns `true` when the stored value changed.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn set_device_gateway_enabled(&self, id: i64, gateway_enabled: bool) -> DbResult<bool> {
+        self.transaction(|tx| {
+            let previous: Option<(String, bool)> = tx
+                .query_row("SELECT os, gateway_enabled FROM devices WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let Some((os, previous)) = previous else {
+                return Ok(false);
+            };
+            let gateway_enabled = gateway_enabled && is_gateway_eligible_os(&os);
+            if previous == gateway_enabled {
+                return Ok(false);
+            }
+            tx.execute("UPDATE devices SET gateway_enabled = ?1 WHERE id = ?2", params![gateway_enabled, id])?;
+            Ok(true)
+        })
+    }
+
+    // ---- device subnet routes ----
+
+    fn read_all_device_routes(c: &Connection) -> DbResult<Vec<DeviceRoute>> {
+        collect(
+            c,
+            "SELECT id, device_id, cidr, label, enabled, created_at FROM device_routes ORDER BY device_id, id",
+            [],
+            |r| {
+                let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
+                Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
+            },
+        )
+    }
+
+    /// All configured subnet routes for one device, sorted canonically by CIDR then id.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn device_routes(&self, device_id: i64) -> DbResult<Vec<DeviceRoute>> {
+        let mut routes = collect(
+            &self.c(),
+            "SELECT id, device_id, cidr, label, enabled, created_at FROM device_routes WHERE device_id = ?1 ORDER BY id",
+            [device_id],
+            |r| {
+                let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
+                Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
+            },
+        )?;
+        routes.sort_by_key(|r| (r.cidr.parse::<Ipv4Cidr>().ok(), r.id));
+        Ok(routes)
+    }
+
+    /// One configured subnet route by device id and route id.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn device_route(&self, device_id: i64, route_id: i64) -> DbResult<Option<DeviceRoute>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT id, device_id, cidr, label, enabled, created_at FROM device_routes WHERE id = ?1 AND device_id = ?2",
+                params![route_id, device_id],
+                |r| {
+                    let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
+                    Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Creates a subnet route on `device_id` inside an `IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] on malformed CIDR, reserved/overlay overlap, bad label, or missing device;
+    /// [`DbError::Conflict`] on duplicate `(device_id, cidr)`;
+    /// [`DbError::RouteOverlap`] if enabled on an enabled device and overlapping an active route.
+    pub fn create_device_route(
+        &self,
+        device_id: i64,
+        cidr: &str,
+        label: &str,
+        enabled: bool,
+        overlay: Ipv4Cidr,
+    ) -> DbResult<DeviceRoute> {
+        let parsed = Ipv4Cidr::parse_subnet(cidr).map_err(DbError::Invalid)?;
+        if parsed.overlaps(overlay) {
+            return Err(DbError::Invalid("subnet overlaps the Warren overlay network"));
+        }
+        let clean_label = sanitize_route_label(label).map_err(DbError::Invalid)?;
+        let canonical = parsed.to_string();
+        self.immediate_transaction(|tx| {
+            let device_enabled: Option<bool> =
+                tx.query_row("SELECT enabled FROM devices WHERE id = ?1", [device_id], |r| r.get(0)).optional()?;
+            let Some(device_enabled) = device_enabled else {
+                return Err(DbError::Invalid("no such device"));
+            };
+            let duplicate: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_routes WHERE device_id = ?1 AND cidr = ?2)",
+                params![device_id, &canonical],
+                |r| r.get(0),
+            )?;
+            if duplicate {
+                return Err(DbError::Conflict);
+            }
+            if enabled && device_enabled {
+                check_active_route_overlap(tx, parsed, None, None)?;
+            }
+            let created_at = now();
+            tx.execute(
+                "INSERT INTO device_routes (device_id, cidr, label, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![device_id, &canonical, &clean_label, enabled, created_at],
+            )
+            .map_err(conflict)?;
+            let id = tx.last_insert_rowid();
+            Ok(DeviceRoute { id, device_id, cidr: canonical, label: clean_label, enabled, created_at })
+        })
+    }
+
+    /// Updates a subnet route's label and/or enabled state inside an `IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] on bad label;
+    /// [`DbError::OverlayConflict`] or [`DbError::RouteOverlap`] when enabling conflicts.
+    pub fn update_device_route(
+        &self,
+        device_id: i64,
+        route_id: i64,
+        label: Option<&str>,
+        enabled: Option<bool>,
+        overlay: Ipv4Cidr,
+    ) -> DbResult<Option<DeviceRoute>> {
+        let clean_label = label.map(sanitize_route_label).transpose().map_err(DbError::Invalid)?;
+        self.immediate_transaction(|tx| {
+            let existing: Option<(DeviceRoute, bool)> = tx
+                .query_row(
+                    "SELECT r.id, r.device_id, r.cidr, r.label, r.enabled, r.created_at, d.enabled
+                     FROM device_routes r
+                     JOIN devices d ON d.id = r.device_id
+                     WHERE r.id = ?1 AND r.device_id = ?2",
+                    params![route_id, device_id],
+                    |r| {
+                        Ok((
+                            DeviceRoute {
+                                id: r.get(0)?,
+                                device_id: r.get(1)?,
+                                cidr: r.get(2)?,
+                                label: r.get(3)?,
+                                enabled: r.get(4)?,
+                                created_at: r.get(5)?,
+                            },
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((mut route, device_enabled)) = existing else {
+                return Ok(None);
+            };
+            if let Some(new_enabled) = enabled {
+                if new_enabled && !route.enabled {
+                    let parsed =
+                        Ipv4Cidr::parse_subnet(&route.cidr).map_err(|_| DbError::Corrupt("device_routes.cidr"))?;
+                    if parsed.overlaps(overlay) {
+                        return Err(DbError::OverlayConflict);
+                    }
+                    if device_enabled {
+                        check_active_route_overlap(tx, parsed, Some(route_id), None)?;
+                    }
+                }
+                route.enabled = new_enabled;
+            }
+            if let Some(new_label) = clean_label {
+                route.label = new_label;
+            }
+            tx.execute(
+                "UPDATE device_routes SET label = ?1, enabled = ?2 WHERE id = ?3 AND device_id = ?4",
+                params![&route.label, route.enabled, route_id, device_id],
+            )?;
+            Ok(Some(route))
+        })
+    }
+
+    /// Deletes a subnet route inside an `IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn delete_device_route(&self, device_id: i64, route_id: i64) -> DbResult<bool> {
+        self.immediate_transaction(|tx| {
+            Ok(tx
+                .execute("DELETE FROM device_routes WHERE id = ?1 AND device_id = ?2", params![route_id, device_id])?
+                > 0)
         })
     }
 
@@ -1358,7 +1729,7 @@ impl Db {
     /// # Errors
     /// [`DbError::Invalid`] if any group does not belong to `user_id`.
     pub fn set_device_groups(&self, device_id: i64, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
-        self.edit_device(device_id, None, None, Some((user_id, group_ids)))
+        self.edit_device(device_id, None, None, Some((user_id, group_ids)), None)
     }
 
     // ---- registration tokens ----
@@ -1714,7 +2085,7 @@ mod tests {
     fn migrating_existing_update_requests_preserves_release_consent() {
         let (db, user) = db_with_user();
         let id = db.create_device(user.id, "router", "key", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
-        db.device_report(id, "router", "linux", "0.3.0", Some((true, Some("epoch:1"))), None).unwrap();
+        db.device_report(id, "router", "linux", "0.3.0", Some((true, Some("epoch:1"))), None, false).unwrap();
         db.request_agent_update(&db.device(id).unwrap().unwrap(), "0.4.0").unwrap();
         let conn = db.conn.into_inner().unwrap();
         conn.execute("ALTER TABLE device_updates DROP COLUMN channel", []).unwrap();
@@ -2013,5 +2384,120 @@ mod tests {
         let members = db.device_group_members().unwrap();
         assert!(members.contains(&(migrated_def.id, a)));
         assert!(members.contains(&(migrated_def.id, b)));
+    }
+
+    #[test]
+    fn migrating_gateway_enabled_column_is_idempotent() {
+        let (db, u) = db_with_user();
+        let dev = db.create_device(u.id, "gw", "k-gw", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let conn = db.conn.into_inner().unwrap();
+        conn.execute("ALTER TABLE devices DROP COLUMN gateway_enabled", []).unwrap();
+        let db = Db::init(conn).unwrap();
+        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        assert!(!db.device(dev).unwrap().unwrap().gateway_enabled);
+        assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true).unwrap());
+        assert!(!db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true).unwrap());
+        assert!(db.device(dev).unwrap().unwrap().gateway_enabled);
+        assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, false).unwrap());
+        assert!(!db.device(dev).unwrap().unwrap().gateway_enabled);
+    }
+
+    #[test]
+    fn device_routes_crud_validation_overlap_and_cascade() {
+        let (db, u) = db_with_user();
+        let overlay = Ipv4Cidr::parse_cidr("10.77.0.0/16").unwrap();
+        let gw1 = db.create_device(u.id, "gw1", "k1", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let gw2 = db.create_device(u.id, "gw2", "k2", Ipv4Addr::new(10, 77, 0, 3)).unwrap();
+
+        // Validation rejects bad CIDRs, overlay overlaps, and bad labels.
+        for bad in ["0.0.0.0/0", "10.0.0.0/7", "192.168.1.1/24", "127.0.0.0/8", "10.77.5.0/24", "10.0.0.0/8"] {
+            assert!(matches!(db.create_device_route(gw1, bad, "", true, overlay), Err(DbError::Invalid(_))), "{bad}");
+        }
+        assert!(matches!(
+            db.create_device_route(gw1, "192.168.10.0/24", "bad\nlabel", true, overlay),
+            Err(DbError::Invalid(_))
+        ));
+
+        // Create and sort canonically.
+        let r_hi = db.create_device_route(gw1, "192.168.20.0/24", "  Lab  ", true, overlay).unwrap();
+        let r_lo = db.create_device_route(gw1, "192.168.10.0/24", "Office", true, overlay).unwrap();
+        assert_eq!(r_hi.label, "Lab");
+        let list = db.device_routes(gw1).unwrap();
+        assert_eq!(list.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>(), ["192.168.10.0/24", "192.168.20.0/24"]);
+
+        // Duplicate on same device -> Conflict.
+        assert!(matches!(
+            db.create_device_route(gw1, "192.168.10.0/24", "Dup", false, overlay),
+            Err(DbError::Conflict)
+        ));
+
+        // Overlapping enabled route on another enabled device -> RouteOverlap.
+        assert!(matches!(
+            db.create_device_route(gw2, "192.168.10.128/25", "Sub", true, overlay),
+            Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
+        ));
+
+        // Disabled route staging is allowed, enabling fails until original is disabled.
+        let staged = db.create_device_route(gw2, "192.168.10.0/24", "Failover", false, overlay).unwrap();
+        assert!(matches!(
+            db.update_device_route(gw2, staged.id, None, Some(true), overlay),
+            Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
+        ));
+        db.update_device_route(gw1, r_lo.id, Some("Old Office"), Some(false), overlay).unwrap();
+        let promoted = db.update_device_route(gw2, staged.id, None, Some(true), overlay).unwrap().unwrap();
+        assert!(promoted.enabled);
+
+        // Disabling gw2 frees the subnet; re-enabling gw2 conflicts once gw1 reclaims it.
+        db.set_device_enabled(gw2, false, overlay).unwrap();
+        db.update_device_route(gw1, r_lo.id, None, Some(true), overlay).unwrap();
+        assert!(matches!(
+            db.set_device_enabled(gw2, true, overlay),
+            Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
+        ));
+
+        // Re-enabling a device whose enabled route overlaps a changed overlay fails with OverlayConflict.
+        let new_overlay = Ipv4Cidr::parse_cidr("192.168.10.0/24").unwrap();
+        db.set_device_enabled(gw1, false, overlay).unwrap();
+        assert!(matches!(db.set_device_enabled(gw1, true, new_overlay), Err(DbError::OverlayConflict)));
+
+        // Delete route & cascade on device deletion.
+        assert!(db.delete_device_route(gw1, r_hi.id).unwrap());
+        assert!(!db.delete_device_route(gw1, r_hi.id).unwrap());
+        assert!(db.delete_device(gw1).unwrap());
+        assert_eq!(db.device_routes(gw1).unwrap(), []);
+    }
+
+    #[test]
+    fn gateway_eligible_os_allowlist() {
+        for eligible in [
+            "",
+            "   ",
+            "linux",
+            "Linux",
+            "linux-x86_64",
+            "linux-aarch64",
+            "linux/amd64",
+            "openwrt",
+            "OpenWrt",
+            "openwrt-mips",
+            "openwrt/aarch64",
+        ] {
+            assert!(is_gateway_eligible_os(eligible), "expected eligible: {eligible:?}");
+        }
+        for ineligible in [
+            "macos",
+            "macos-aarch64",
+            "macOS-x86_64",
+            "android",
+            "android-arm64-v8a",
+            "windows",
+            "windows-x86_64",
+            "freebsd",
+            "ios",
+            "linuxish",
+            "openwrt2",
+        ] {
+            assert!(!is_gateway_eligible_os(ineligible), "expected ineligible: {ineligible:?}");
+        }
     }
 }

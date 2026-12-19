@@ -1,6 +1,7 @@
 //! Devices: registration tokens, rename, disable, revoke.
 
 use super::profile::qr_svg;
+use super::routes::map_route_db_err;
 use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, rebuild, required_name};
 use crate::agent_api::clean_name;
 use crate::auth::Perm;
@@ -16,7 +17,7 @@ use serde_json::json;
 use warren_proto::register::{RegToken, TOKEN_ID_LEN, TOKEN_SECRET_LEN};
 
 /// A device the caller may see: their own, or any with `devices.all`.
-fn visible(state: &AppState, auth: &Auth, id: i64) -> ApiResult<Device> {
+pub(super) fn visible(state: &AppState, auth: &Auth, id: i64) -> ApiResult<Device> {
     state.db.device(id)?.filter(|d| auth.sees_devices_of(d.user_id)).ok_or(ApiError::NotFound)
 }
 
@@ -138,7 +139,11 @@ pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateR
     }
     let name = req.name.as_deref().map(|name| required_name(name, "device")).transpose()?;
     let groups = req.group_ids.as_deref().map(|ids| (d.user_id, ids));
-    caller.state.db.edit_device(id, name.as_deref(), req.enabled, groups)?;
+    caller
+        .state
+        .db
+        .edit_device(id, name.as_deref(), req.enabled, groups, Some(caller.state.network.cidr()))
+        .map_err(|e| map_route_db_err(&caller.auth, e))?;
     rebuild(&caller.state)?;
     let mut what = Vec::new();
     if let Some(n) = &name {

@@ -203,15 +203,7 @@ fn read_network_state(real: &str, index: u32) -> io::Result<NetworkState> {
 
 /// The network of `a`: its address with the host bits cleared.
 fn network(a: AllowedIp) -> AllowedIp {
-    let addr = match a.addr {
-        IpAddr::V4(v) => {
-            IpAddr::V4(Ipv4Addr::from(u32::from(v) & u32::MAX.checked_shl(32 - u32::from(a.cidr)).unwrap_or(0)))
-        }
-        IpAddr::V6(v) => {
-            IpAddr::V6(Ipv6Addr::from(u128::from(v) & u128::MAX.checked_shl(128 - u32::from(a.cidr)).unwrap_or(0)))
-        }
-    };
-    AllowedIp { addr, cidr: a.cidr }
+    a.network()
 }
 
 fn family(a: AllowedIp) -> &'static str {
@@ -262,10 +254,109 @@ pub fn set_device_at(_: &str, index: u32, set: &DeviceSet) -> io::Result<()> {
     uapi::set_device(&socket(&real_at(index)?), set)
 }
 
+pub fn routes(index: u32) -> io::Result<BTreeMap<AllowedIp, Option<Ipv4Addr>>> {
+    let real = real_at(index)?;
+    let connected = connected_networks(&read_network_state(&real, index)?.addresses);
+    let mut out = BTreeMap::new();
+    collect_interface_routes(&route_table("inet")?, true, &real, &connected, &mut out);
+    collect_interface_routes(&route_table("inet6")?, false, &real, &connected, &mut out);
+    Ok(out)
+}
+
 pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
     let real = real_at(index)?;
     let table = route_table("inet")?;
     Ok(table.static_hosts().filter_map(|(ip, iface)| (iface == real).then_some((ip, None))).collect())
+}
+
+fn connected_networks(addresses: &[AllowedIp]) -> Vec<AllowedIp> {
+    addresses
+        .iter()
+        .copied()
+        .filter(|a| a.cidr < if a.addr.is_ipv4() { 32 } else { 128 })
+        .map(AllowedIp::network)
+        .collect()
+}
+
+fn collect_interface_routes(
+    table: &RouteTable,
+    ipv4: bool,
+    real: &str,
+    connected: &[AllowedIp],
+    out: &mut BTreeMap<AllowedIp, Option<Ipv4Addr>>,
+) {
+    for (prefix, iface) in table.static_routes(ipv4) {
+        if iface == real && !connected.contains(&prefix) {
+            out.insert(prefix, None);
+        }
+    }
+}
+
+fn is_static_interface_route(flags: &str) -> bool {
+    // Interface-scoped, gateway, cloning, link-layer, and multicast entries are not
+    // unscoped static interface routes installed by Warren. Note lowercase `c`
+    // (RTF_PRCLONING) is normal on Darwin utun subnet routes.
+    flags.contains('U')
+        && flags.contains('S')
+        && !flags.contains('I')
+        && !flags.contains('G')
+        && !flags.contains('C')
+        && !flags.contains('L')
+        && !flags.contains('m')
+}
+
+fn parse_abbreviated_ipv4(s: &str) -> Option<(Ipv4Addr, usize)> {
+    let mut octets = [0u8; 4];
+    let mut count = 0;
+    for part in s.split('.') {
+        if count >= 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        octets[count] = part.parse().ok()?;
+        count += 1;
+    }
+    (count > 0).then_some((Ipv4Addr::from(octets), count))
+}
+
+fn parse_netstat_destination(dest: &str, flags: &str, ipv4: bool) -> Option<AllowedIp> {
+    if dest == "default" {
+        return None;
+    }
+    if ipv4 {
+        let dest = dest.split('%').next()?;
+        if let Some((addr_part, prefix_str)) = dest.split_once('/') {
+            let cidr: u8 = prefix_str.parse().ok()?;
+            if !(1..=32).contains(&cidr) {
+                return None;
+            }
+            let (ip, _) = parse_abbreviated_ipv4(addr_part)?;
+            Some(AllowedIp { addr: IpAddr::V4(ip), cidr }.network())
+        } else if flags.contains('H') {
+            let ip: Ipv4Addr = dest.parse().ok()?;
+            Some(AllowedIp { addr: IpAddr::V4(ip), cidr: 32 })
+        } else {
+            let (ip, count) = parse_abbreviated_ipv4(dest)?;
+            if count >= 4 {
+                return None;
+            }
+            let cidr = u8::try_from(count * 8).ok()?;
+            Some(AllowedIp { addr: IpAddr::V4(ip), cidr }.network())
+        }
+    } else if let Some((addr_part, prefix_str)) = dest.split_once('/') {
+        let addr_part = addr_part.split('%').next()?;
+        let ip: Ipv6Addr = addr_part.parse().ok()?;
+        let cidr: u8 = prefix_str.parse().ok()?;
+        if !(1..=128).contains(&cidr) {
+            return None;
+        }
+        Some(AllowedIp { addr: IpAddr::V6(ip), cidr }.network())
+    } else if flags.contains('H') {
+        let dest = dest.split('%').next()?;
+        let ip: Ipv6Addr = dest.parse().ok()?;
+        Some(AllowedIp { addr: IpAddr::V6(ip), cidr: 128 })
+    } else {
+        None
+    }
 }
 
 fn route_table(family: &str) -> io::Result<RouteTable> {
@@ -308,7 +399,7 @@ impl RouteTable {
             let field = |index| line.split_whitespace().nth(index);
             let flags = field(self.flags)?;
             // Interface-scoped entries cannot pin traffic from an unbound application.
-            if flags.contains('U') && flags.contains('H') && flags.contains('S') && !flags.contains('I') {
+            if is_static_interface_route(flags) && flags.contains('H') {
                 let ip = field(self.destination)?.split('%').next()?.parse().ok()?;
                 Some((ip, field(self.netif)?))
             } else {
@@ -316,10 +407,29 @@ impl RouteTable {
             }
         })
     }
+
+    fn static_routes(&self, ipv4: bool) -> impl Iterator<Item = (AllowedIp, &str)> {
+        self.rows.lines().filter_map(move |line| {
+            let field = |index| line.split_whitespace().nth(index);
+            let flags = field(self.flags)?;
+            if !is_static_interface_route(flags) {
+                return None;
+            }
+            let prefix = parse_netstat_destination(field(self.destination)?, flags, ipv4)?;
+            Some((prefix, field(self.netif)?))
+        })
+    }
 }
 
+fn owns_route(table: &RouteTable, prefix: AllowedIp, index: u32) -> bool {
+    let prefix = prefix.network();
+    table.static_routes(prefix.addr.is_ipv4()).any(|(route, iface)| route == prefix && if_index(iface) == Some(index))
+}
+
+#[cfg(test)]
 fn owns_host_route(table: &RouteTable, destination: IpAddr, index: u32) -> bool {
-    table.static_hosts::<IpAddr>().any(|(ip, iface)| ip == destination && if_index(iface) == Some(index))
+    let cidr = if destination.is_ipv4() { 32 } else { 128 };
+    owns_route(table, AllowedIp { addr: destination, cidr }, index)
 }
 
 fn route_result(op: &str, success: bool, stdout: &str, stderr: &str) -> io::Result<()> {
@@ -341,7 +451,7 @@ fn route_result(op: &str, success: bool, stdout: &str, stderr: &str) -> io::Resu
     Err(io::Error::new(kind, format!("route {op} failed: {diagnostic}")))
 }
 
-fn install_host_route(
+fn install_route(
     mut run: impl FnMut(&str) -> io::Result<()>,
     owns: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<()> {
@@ -349,23 +459,47 @@ fn install_host_route(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => run("change")?,
         result => result?,
     }
-    if owns()? { Ok(()) } else { Err(io::Error::other("host route does not use the verified interface")) }
+    if owns()? { Ok(()) } else { Err(io::Error::other("route does not use the verified interface")) }
 }
 
-pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
-    let family = if destination.is_ipv4() { "inet" } else { "inet6" };
-    let family_flag = format!("-{family}");
-    let host = destination.to_string();
-    let source = source.to_string();
+fn route_args(op: &str, prefix: AllowedIp, real: &str, source: IpAddr, present: bool) -> Vec<String> {
+    let prefix = prefix.network();
+    let family_flag = if prefix.addr.is_ipv4() { "-inet" } else { "-inet6" };
+    let max = if prefix.addr.is_ipv4() { 32 } else { 128 };
+    let mut args = vec!["-q".into(), "-n".into(), op.into(), family_flag.into()];
+    if prefix.cidr == max {
+        args.push("-host".into());
+        args.push(prefix.addr.to_string());
+    } else {
+        args.push("-net".into());
+        args.push(prefix.to_string());
+    }
+    args.push("-interface".into());
+    args.push(real.into());
+    if present {
+        // Both tunnels own the same IPv4 address. Pin both the interface and the source.
+        args.extend(["-ifp".into(), real.into(), "-ifa".into(), source.to_string()]);
+    }
+    args
+}
+
+pub fn set_route(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -> io::Result<()> {
+    let max = if prefix.addr.is_ipv4() { 32 } else { 128 };
+    if prefix.cidr == 0 || prefix.cidr > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid route prefix length"));
+    }
+    if present && prefix.addr.is_ipv4() != source.is_ipv4() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "route destination and source address family mismatch",
+        ));
+    }
+    let prefix = prefix.network();
+    let family = if prefix.addr.is_ipv4() { "inet" } else { "inet6" };
     let run = |op: &str| {
         let real = real_at(index)?;
-        let mut cmd = Command::new("/sbin/route");
-        cmd.args(["-q", "-n", op, &family_flag, "-host", &host, "-interface", &real]);
-        if present {
-            // Both tunnels own the same IPv4 address. Pin both the interface and the source.
-            cmd.args(["-ifp", &real, "-ifa", &source]);
-        }
-        let output = cmd.env("LC_ALL", "C").output()?;
+        let args = route_args(op, prefix, &real, source, present);
+        let output = Command::new("/sbin/route").args(&args).env("LC_ALL", "C").output()?;
         route_result(
             op,
             output.status.success(),
@@ -373,15 +507,20 @@ pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool
             &String::from_utf8_lossy(&output.stderr),
         )
     };
-    let owns = || Ok(owns_host_route(&route_table(family)?, destination, index));
+    let owns = || Ok(owns_route(&route_table(family)?, prefix, index));
     if present {
-        install_host_route(run, owns)
+        install_route(run, owns)
     } else if owns()? {
         // Darwin selects an unscoped route by destination and mask even with -interface.
         run("delete")
     } else {
         Ok(())
     }
+}
+
+pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
+    let cidr = if destination.is_ipv4() { 32 } else { 128 };
+    set_route(index, AllowedIp { addr: destination, cidr }, source, present)
 }
 
 pub fn set_forwarding(_: &str, _: bool) -> io::Result<()> {
@@ -433,7 +572,7 @@ mod tests {
             ] {
                 for owned in [true, false] {
                     let mut ops = Vec::new();
-                    let result = install_host_route(
+                    let result = install_route(
                         |op| {
                             ops.push(op.to_owned());
                             if op == "add" {
@@ -531,5 +670,122 @@ mod tests {
         192.0.2.3 link#2 UHS 0 0 utun1";
         let replaced = RouteTable::parse(true, replaced, "").unwrap();
         assert!(!owns_host_route(&replaced, peer, index));
+    }
+
+    #[test]
+    fn abbreviated_netstat_cidrs_and_subnet_route_ownership() {
+        let index = if_index("lo0").unwrap();
+        let table = "Routing tables
+
+        Internet:
+        Destination        Gateway            Flags               Netif Expire
+        default            192.168.2.1        UGScg                 en0
+        10                 link#30            USc                 utun5
+        10/8               link#31            USc                 utun6
+        10.77/16           link#18            USc                 utun0
+        10.77.0.5          link#18            UHS                 utun0
+        10.77.0.6/32       link#18            US                  utun0
+        172.16/12          link#18            USc                 utun0
+        192.168.1          link#18            USc                 utun0
+        192.168.2/24       link#18            US                  utun0
+        192.168.1.128/25   link#18            USc                 utun0
+        192.168.10.0/24    192.168.2.1        UGS                   en0
+        192.168.20/24      link#15            UCS                   en0
+        192.168.30/24      link#18            UScI                utun0
+        224.0.0/4          link#15            UmCS                  en0
+        192.168.99/24      link#1             USc                   lo0";
+        let table = RouteTable::parse(true, table, "").unwrap();
+
+        let parsed: Vec<(String, &str)> = table.static_routes(true).map(|(p, i)| (p.to_string(), i)).collect();
+        assert_eq!(
+            parsed,
+            vec![
+                ("10.0.0.0/8".into(), "utun5"),
+                ("10.0.0.0/8".into(), "utun6"),
+                ("10.77.0.0/16".into(), "utun0"),
+                ("10.77.0.5/32".into(), "utun0"),
+                ("10.77.0.6/32".into(), "utun0"),
+                ("172.16.0.0/12".into(), "utun0"),
+                ("192.168.1.0/24".into(), "utun0"),
+                ("192.168.2.0/24".into(), "utun0"),
+                ("192.168.1.128/25".into(), "utun0"),
+                ("192.168.99.0/24".into(), "lo0"),
+            ]
+        );
+
+        // Connected overlay network on utun0 (10.77.0.2/16 -> 10.77.0.0/16) is excluded by routes().
+        let connected = connected_networks(&["10.77.0.2/16".parse().unwrap()]);
+        let mut utun0_routes = BTreeMap::new();
+        collect_interface_routes(&table, true, "utun0", &connected, &mut utun0_routes);
+        let keys: Vec<String> = utun0_routes.keys().map(ToString::to_string).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "10.77.0.5/32",
+                "10.77.0.6/32",
+                "172.16.0.0/12",
+                "192.168.1.0/24",
+                "192.168.1.128/25",
+                "192.168.2.0/24"
+            ]
+        );
+
+        assert!(owns_route(&table, "192.168.99.0/24".parse().unwrap(), index));
+        assert!(owns_route(&table, "192.168.99.42/24".parse().unwrap(), index));
+        assert!(!owns_route(&table, "192.168.99.0/24".parse().unwrap(), u32::MAX));
+        assert!(!owns_route(&table, "192.168.10.0/24".parse().unwrap(), index));
+
+        // IPv6 static routes parse host and subnet forms.
+        let v6_table = "Destination Gateway Flags Netif Expire
+        default fe80::1%en0 UGcg en0
+        fd00:1::/48 link#18 USc utun0
+        fd00::5 link#18 UHS utun0
+        fe80::%utun0/64 link#18 UScI utun0";
+        let v6_table = RouteTable::parse(true, v6_table, "").unwrap();
+        let v6_parsed: Vec<(String, &str)> = v6_table.static_routes(false).map(|(p, i)| (p.to_string(), i)).collect();
+        assert_eq!(v6_parsed, vec![("fd00:1::/48".into(), "utun0"), ("fd00::5/128".into(), "utun0")]);
+    }
+
+    #[test]
+    fn route_args_distinguish_host_and_subnet_prefixes() {
+        let src: IpAddr = "10.77.0.2".parse().unwrap();
+        assert_eq!(
+            route_args("add", "10.77.0.5/32".parse().unwrap(), "utun2", src, true),
+            [
+                "-q",
+                "-n",
+                "add",
+                "-inet",
+                "-host",
+                "10.77.0.5",
+                "-interface",
+                "utun2",
+                "-ifp",
+                "utun2",
+                "-ifa",
+                "10.77.0.2"
+            ]
+        );
+        assert_eq!(
+            route_args("add", "192.168.10.99/24".parse().unwrap(), "utun2", src, true),
+            [
+                "-q",
+                "-n",
+                "add",
+                "-inet",
+                "-net",
+                "192.168.10.0/24",
+                "-interface",
+                "utun2",
+                "-ifp",
+                "utun2",
+                "-ifa",
+                "10.77.0.2",
+            ]
+        );
+        assert_eq!(
+            route_args("delete", "192.168.10.0/24".parse().unwrap(), "utun2", src, false),
+            ["-q", "-n", "delete", "-inet", "-net", "192.168.10.0/24", "-interface", "utun2"]
+        );
     }
 }

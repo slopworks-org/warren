@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"encoding/binary"
+	"errors"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +22,20 @@ type lanPeer struct {
 	probe   probe
 }
 
+type subnetRoute struct {
+	net  uint32
+	mask uint32
+	bits uint8
+	gw   uint32
+}
+
 type engine struct {
 	tun              tun.Device
 	hubPort, lanPort *packetPort
 	hub, lan         *device.Device
 	relay            *relayBind
 	pinned           map[uint32]bool
+	subnets          []subnetRoute
 	relayConfig      string
 	local            uint32
 	control          uint32
@@ -75,17 +86,132 @@ func (e *engine) setForwarding(enabled bool) {
 	}
 }
 
+func (e *engine) lookupSubnet(ip uint32) (uint32, bool) {
+	for _, r := range e.subnets {
+		if ip&r.mask == r.net {
+			return r.gw, true
+		}
+	}
+	return 0, false
+}
+
+func (e *engine) isPinnedSubnet(ip uint32) bool {
+	gw, ok := e.lookupSubnet(ip)
+	return ok && e.pinned[gw]
+}
+
+func sortSubnets(routes []subnetRoute) {
+	slices.SortFunc(routes, func(a, b subnetRoute) int {
+		if a.bits != b.bits {
+			return cmp.Compare(b.bits, a.bits)
+		}
+		if a.net != b.net {
+			return cmp.Compare(a.net, b.net)
+		}
+		return cmp.Compare(a.gw, b.gw)
+	})
+}
+
+func mergeSubnets(old, next []subnetRoute) []subnetRoute {
+	if len(old) == 0 && len(next) == 0 {
+		return nil
+	}
+	merged := make([]subnetRoute, 0, len(old)+len(next))
+	merged = append(merged, old...)
+	for _, r := range next {
+		if !slices.Contains(merged, r) {
+			merged = append(merged, r)
+		}
+	}
+	sortSubnets(merged)
+	return merged
+}
+
+func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error) {
+	var routes []subnetRoute
+	var hasGW bool
+	var gwIP uint32
+	var pending []netip.Prefix
+
+	flush := func() error {
+		if !hasGW || !pins[gwIP] {
+			return nil
+		}
+		for _, p := range pending {
+			if !p.Addr().Is4() {
+				continue
+			}
+			bits := p.Bits()
+			raw := p.Addr().As4()
+			addr := binary.BigEndian.Uint32(raw[:])
+			if bits == 32 && addr == gwIP {
+				continue
+			}
+			if bits < 8 || bits > 32 {
+				return errors.New("invalid subnet prefix length")
+			}
+			mask := ^uint32(0) << (32 - bits)
+			if addr&mask != addr {
+				return errors.New("non-canonical subnet route")
+			}
+			routes = append(routes, subnetRoute{
+				net:  addr,
+				mask: mask,
+				bits: uint8(bits),
+				gw:   gwIP,
+			})
+		}
+		return nil
+	}
+
+	for line := range strings.SplitSeq(uapi, "\n") {
+		switch {
+		case strings.HasPrefix(line, "public_key="):
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			hasGW = false
+			gwIP = 0
+			pending = pending[:0]
+		case strings.HasPrefix(line, "endpoint="):
+			if addr, ok := strings.CutPrefix(line, "endpoint=e2ee/"); ok {
+				ip, err := netip.ParseAddr(addr)
+				if err != nil || !ip.Is4() {
+					return nil, errors.New("invalid e2ee peer endpoint")
+				}
+				raw := ip.As4()
+				gwIP = binary.BigEndian.Uint32(raw[:])
+				hasGW = true
+			}
+		case strings.HasPrefix(line, "allowed_ip="):
+			cidr := strings.TrimPrefix(line, "allowed_ip=")
+			p, err := netip.ParsePrefix(cidr)
+			if err != nil {
+				return nil, err
+			}
+			pending = append(pending, p)
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	sortSubnets(routes)
+	return routes, nil
+}
+
 func (e *engine) receiveHub(packet []byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return !e.pinned[ipv4(packet, 12)] && ipv4(packet, 16) == e.local &&
+	src := ipv4(packet, 12)
+	return !e.pinned[src] && !e.isPinnedSubnet(src) && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
 }
 
 func (e *engine) transmitHub(packet []byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return !e.pinned[ipv4(packet, 16)] && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
+	dst := ipv4(packet, 16)
+	return !e.pinned[dst] && !e.isPinnedSubnet(dst) && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
 }
 
 // During bootstrap only unfragmented IPv4 TCP to/from the control listener
@@ -122,7 +248,7 @@ func (e *engine) dispatch() {
 		}
 		packet := append([]byte(nil), buf[:sizes[0]]...)
 		e.mu.Lock()
-		if dst := ipv4(packet, 16); e.pinned[dst] || e.direct(dst, e.elapsed()) {
+		if dst := ipv4(packet, 16); e.pinned[dst] || e.isPinnedSubnet(dst) || e.direct(dst, e.elapsed()) {
 			e.lanPort.enqueue(packet)
 		} else if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
 			e.hubPort.enqueue(packet)
@@ -153,6 +279,9 @@ func (e *engine) transmitLAN(packet []byte) bool {
 		if e.pinned[dst] {
 			return e.authorized(now) && e.peers[dst] != nil
 		}
+		if gw, ok := e.lookupSubnet(dst); ok && e.pinned[gw] {
+			return e.authorized(now) && e.peers[gw] != nil
+		}
 		if e.direct(dst, now) {
 			return true
 		}
@@ -175,8 +304,14 @@ func (e *engine) receiveLAN(packet []byte) bool {
 	}
 	// WireGuard checked the decrypted packet against its peer's allowed IPs.
 	// Our own round-trip proof only controls where we send traffic.
-	if ipv4(packet, 16) == e.local && e.peers[ipv4(packet, 12)] != nil {
-		return true
+	if ipv4(packet, 16) == e.local {
+		src := ipv4(packet, 12)
+		if e.peers[src] != nil {
+			return true
+		}
+		if gw, ok := e.lookupSubnet(src); ok && e.pinned[gw] && e.peers[gw] != nil {
+			return true
+		}
 	}
 	if validProbe(packet, e.local) {
 		src := binary.BigEndian.Uint32(packet[20:])
@@ -252,6 +387,13 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		e.mu.Unlock()
 		return err
 	}
+	subnets, err := parseSubnetRoutes(config, pins)
+	if err != nil {
+		e.forwarding = false
+		e.lease = 0
+		e.mu.Unlock()
+		return err
+	}
 	// Hold both old and new pins closed across IpcSet and expired leases.
 	if e.pinned == nil {
 		e.pinned = make(map[uint32]bool)
@@ -259,6 +401,7 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	for ip := range pins {
 		e.pinned[ip] = true
 	}
+	e.subnets = mergeSubnets(e.subnets, subnets)
 	e.peers = nil
 	e.lease = 0
 	e.lanConfig = ""
@@ -280,6 +423,7 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	if beforeDeadline(e.elapsed(), deadline) {
 		e.peers = peers
 		e.pinned = pins
+		e.subnets = subnets
 		e.lease = deadline
 	}
 	e.lanConfig = config

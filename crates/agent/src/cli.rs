@@ -9,10 +9,13 @@ pub const HELP: &str = "\
 warren — Warren agent
 
 USAGE:
-    warren up --server <URL> --token <TOKEN> [--name <NAME>] [--interface <IFACE>] [--force]
+    warren up --server <URL> --token <TOKEN> [--name <NAME>] [--interface <IFACE>]
+              [--gateway] [--no-accept-routes] [--force]
     warren run                 keep the tunnel up (run this as a service)
     warren service <install|uninstall|restart>   manage the background service
     warren status              show the agent version and connection state
+    warren routes [--gateway <on|off>] [--accept <on|off>]
+                               show or update local subnet routing settings
     warren update              install the latest build on the configured channel
     warren update --check [--channel <release|main>]
                                check a channel without changing settings
@@ -58,9 +61,10 @@ pub enum Service {
 pub enum Command {
     Service(Service),
     ServiceHelp,
-    Up,
+    Up { gateway: bool, no_accept_routes: bool },
     Run,
     Status,
+    Routes { gateway: Option<bool>, accept: Option<bool> },
     Update { check: bool, remote: Option<bool>, channel: Option<UpdateChannel> },
     Down,
     Version,
@@ -81,26 +85,39 @@ pub struct Args {
     pub paths: Paths,
 }
 
+fn parse_on_off(flag: &str, value: &str) -> Result<bool> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(Error::Usage(format!("{flag} needs on or off"))),
+    }
+}
+
+fn parse_command(it: &mut impl Iterator<Item = String>) -> Result<Command> {
+    match it.next().as_deref() {
+        Some("service") => match it.next().as_deref() {
+            Some("install") => Ok(Command::Service(Service::Install)),
+            Some("uninstall") => Ok(Command::Service(Service::Uninstall)),
+            Some("restart") => Ok(Command::Service(Service::Restart)),
+            Some("--help" | "-h" | "help") | None => Ok(Command::ServiceHelp),
+            Some(other) => Err(Error::Usage(format!("unknown service command {other:?}"))),
+        },
+        Some("up") => Ok(Command::Up { gateway: false, no_accept_routes: false }),
+        Some("run") => Ok(Command::Run),
+        Some("status") => Ok(Command::Status),
+        Some("routes") => Ok(Command::Routes { gateway: None, accept: None }),
+        Some("update") => Ok(Command::Update { check: false, remote: None, channel: None }),
+        Some("down") => Ok(Command::Down),
+        Some("version" | "--version" | "-V") => Ok(Command::Version),
+        Some("help" | "--help" | "-h") | None => Ok(Command::Help),
+        Some(other) => Err(Error::Usage(format!("unknown command {other:?}"))),
+    }
+}
+
 impl Args {
     pub fn parse(words: impl IntoIterator<Item = String>) -> Result<Args> {
         let mut it = words.into_iter();
-        let command = match it.next().as_deref() {
-            Some("service") => match it.next().as_deref() {
-                Some("install") => Command::Service(Service::Install),
-                Some("uninstall") => Command::Service(Service::Uninstall),
-                Some("restart") => Command::Service(Service::Restart),
-                Some("--help" | "-h" | "help") | None => Command::ServiceHelp,
-                Some(other) => return Err(Error::Usage(format!("unknown service command {other:?}"))),
-            },
-            Some("up") => Command::Up,
-            Some("run") => Command::Run,
-            Some("status") => Command::Status,
-            Some("update") => Command::Update { check: false, remote: None, channel: None },
-            Some("down") => Command::Down,
-            Some("version" | "--version" | "-V") => Command::Version,
-            Some("help" | "--help" | "-h") | None => Command::Help,
-            Some(other) => return Err(Error::Usage(format!("unknown command {other:?}"))),
-        };
+        let command = parse_command(&mut it)?;
         let mut args = Args {
             command,
             server: None,
@@ -127,9 +144,27 @@ impl Args {
                 "--config-dir" => args.paths.config_dir = PathBuf::from(value()?),
                 "--run-dir" => args.paths.run_dir = PathBuf::from(value()?),
                 "--log-level" => args.log_level = Some(value()?),
-                "--force" | "--forget" if inline.is_some() => {
+                "--force" | "--forget" | "--no-accept-routes" if inline.is_some() => {
                     return Err(Error::Usage(format!("{flag} takes no value")));
                 }
+                "--gateway" => match &mut args.command {
+                    Command::Up { gateway, .. } => {
+                        if inline.is_some() {
+                            return Err(Error::Usage("--gateway takes no value on `warren up`".into()));
+                        }
+                        *gateway = true;
+                    }
+                    Command::Routes { gateway, .. } => *gateway = Some(parse_on_off("--gateway", &value()?)?),
+                    _ => return Err(Error::Usage("--gateway is only for `warren up` or `warren routes`".into())),
+                },
+                "--accept" => match &mut args.command {
+                    Command::Routes { accept, .. } => *accept = Some(parse_on_off("--accept", &value()?)?),
+                    _ => return Err(Error::Usage("--accept is only for `warren routes`".into())),
+                },
+                "--no-accept-routes" => match &mut args.command {
+                    Command::Up { no_accept_routes, .. } => *no_accept_routes = true,
+                    _ => return Err(Error::Usage("--no-accept-routes is only for `warren up`".into())),
+                },
                 "--check" if inline.is_none() => match &mut args.command {
                     Command::Update { check, remote: None, .. } => *check = true,
                     _ => return Err(Error::Usage("--check is only for `warren update` without --remote".into())),
@@ -145,11 +180,7 @@ impl Args {
                 },
                 "--remote" => match &mut args.command {
                     Command::Update { check: false, remote, .. } => {
-                        *remote = Some(match value()?.as_str() {
-                            "on" => true,
-                            "off" => false,
-                            _ => return Err(Error::Usage("--remote needs on or off".into())),
-                        });
+                        *remote = Some(parse_on_off("--remote", &value()?)?);
                     }
                     _ => return Err(Error::Usage("--remote is only for `warren update` without --check".into())),
                 },
@@ -159,7 +190,7 @@ impl Args {
                 _ => return Err(Error::Usage(format!("unknown option {flag:?}"))),
             }
         }
-        if args.command == Command::Up && (args.server.is_none() || args.token.is_none()) {
+        if matches!(args.command, Command::Up { .. }) && (args.server.is_none() || args.token.is_none()) {
             return Err(Error::Usage("`warren up` needs --server and --token".into()));
         }
         if args.interface.is_empty() || args.interface.len() > 15 {
@@ -180,7 +211,7 @@ mod tests {
     #[test]
     fn parses_up() {
         let a = parse("up --server=https://x --token wrt_a -n box --config-dir /tmp/w").unwrap();
-        assert_eq!(a.command, Command::Up);
+        assert_eq!(a.command, Command::Up { gateway: false, no_accept_routes: false });
         assert_eq!(a.server.as_deref(), Some("https://x"));
         assert_eq!(a.token.as_deref(), Some("wrt_a"));
         assert_eq!(a.name.as_deref(), Some("box"));
@@ -206,6 +237,38 @@ mod tests {
             "update --remote off --check",
         ] {
             assert!(parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_routes_and_up_routing_flags() {
+        assert_eq!(parse("routes").unwrap().command, Command::Routes { gateway: None, accept: None });
+        assert_eq!(
+            parse("routes --gateway on --accept off").unwrap().command,
+            Command::Routes { gateway: Some(true), accept: Some(false) }
+        );
+        assert_eq!(
+            parse("routes --gateway=off --accept=on").unwrap().command,
+            Command::Routes { gateway: Some(false), accept: Some(true) }
+        );
+
+        let up = parse("up --server https://x --token wrt_a --gateway --no-accept-routes").unwrap();
+        assert_eq!(up.command, Command::Up { gateway: true, no_accept_routes: true });
+
+        for invalid in [
+            "routes --gateway",
+            "routes --gateway yes",
+            "routes --accept",
+            "routes --accept nope",
+            "routes --no-accept-routes",
+            "status --gateway on",
+            "status --accept off",
+            "status --no-accept-routes",
+            "up --server https://x --token wrt_a --gateway=on",
+            "up --server https://x --token wrt_a --no-accept-routes=1",
+            "up --server https://x --token wrt_a --accept off",
+        ] {
+            assert!(parse(invalid).is_err(), "expected error for {invalid:?}");
         }
     }
 

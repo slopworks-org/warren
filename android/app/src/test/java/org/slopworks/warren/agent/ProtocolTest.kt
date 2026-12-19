@@ -93,6 +93,103 @@ class ProtocolTest {
         assertEquals(null, AgentConfig.parse(Pairs.parse(config)).relay)
     }
 
+    @Test
+    fun parsesMultiCidrGatewaysAndRouteLabels() {
+        val gw1Key = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 8 })
+        val gw2Key = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 9 })
+        val wire = config +
+            "relay_port=51821\n" +
+            "relay_secret=" + "ab".repeat(32) + "\n" +
+            "e2ee_peer=$gw1Key 192.168.1.3:52000 10.77.0.7/32,192.168.10.0/24,10.20.0.0/16 10\n" +
+            "e2ee_peer=$gw2Key - 10.77.0.8/32,172.20.5.9/32 15\n" +
+            "e2ee_route=10.77.0.7 192.168.10.0/24 Home LAN\n" +
+            "e2ee_route=10.77.0.8 172.20.5.9/32\n"
+        val relay = requireNotNull(AgentConfig.parse(Pairs.parse(wire)).relay)
+        assertEquals(2, relay.peers.size)
+        assertEquals(
+            listOf(Prefix.parse("192.168.10.0/24"), Prefix.parse("10.20.0.0/16")),
+            relay.peers[0].subnets,
+        )
+        assertEquals(listOf(Prefix.parse("172.20.5.9/32")), relay.peers[1].subnets)
+        assertEquals(
+            listOf(
+                ExternalRoute(Ipv4.parse("10.77.0.7"), Prefix.parse("192.168.10.0/24"), "Home LAN"),
+                ExternalRoute(Ipv4.parse("10.77.0.7"), Prefix.parse("10.20.0.0/16"), null),
+                ExternalRoute(Ipv4.parse("10.77.0.8"), Prefix.parse("172.20.5.9/32"), null),
+            ),
+            relay.routes,
+        )
+        assertFalse(AgentConfig.bootstrapWire(wire).contains("e2ee_route"))
+    }
+
+    @Test
+    fun rejectsInvalidSubnetCidrsOverlapsAndMismatchedRouteLabels() {
+        val gw1Key = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 8 })
+        val gw2Key = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 9 })
+        val base = config + "relay_port=51821\nrelay_secret=" + "ab".repeat(32) + "\n"
+
+        // Prefix helper checks.
+        val p24 = Prefix.parseSubnet("192.168.10.0/24")
+        assertTrue(p24.isCanonical())
+        assertEquals(Ipv4.parse("192.168.10.0"), p24.network())
+        assertTrue(Prefix.parse("192.168.10.5/24").overlaps(p24))
+        assertFalse(Prefix.parse("192.168.10.5/24").isCanonical())
+        assertTrue(Prefix.parseSubnet("10.20.0.0/16").overlaps(Prefix.parseSubnet("10.20.1.0/24")))
+        assertFalse(Prefix.parseSubnet("192.168.10.0/24").overlaps(Prefix.parseSubnet("192.168.11.0/24")))
+
+        val invalidSubnets = listOf(
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "128.0.0.0/1",
+            "192.168.10.1/24", // non-canonical
+            "0.0.0.0/8",
+            "0.10.0.0/16",
+            "127.0.0.0/8",
+            "127.0.1.0/24",
+            "169.254.0.0/16",
+            "169.254.10.0/24",
+            "169.0.0.0/8", // overlaps link-local 169.254.0.0/16
+            "224.0.0.0/8", // multicast
+            "240.0.0.0/8", // reserved
+            "255.255.255.255/32",
+            "10.77.5.0/24", // inside hub.allowed (10.77.0.0/16)
+            "10.0.0.0/8", // supernet of hub.allowed (10.77.0.0/16)
+            "", // trailing comma
+        )
+        for (bad in invalidSubnets) {
+            val wire = base + "e2ee_peer=$gw1Key - 10.77.0.7/32,$bad 10\n"
+            assertThrows("Expected rejection for subnet $bad", IllegalArgumentException::class.java) {
+                AgentConfig.parse(Pairs.parse(wire))
+            }
+        }
+
+        // Overlapping subnets on the same peer.
+        val samePeerOverlap = base + "e2ee_peer=$gw1Key - 10.77.0.7/32,192.168.0.0/16,192.168.10.0/24 10\n"
+        assertThrows(IllegalArgumentException::class.java) { AgentConfig.parse(Pairs.parse(samePeerOverlap)) }
+
+        // Overlapping subnets across two gateways.
+        val crossPeerOverlap = base +
+            "e2ee_peer=$gw1Key - 10.77.0.7/32,192.168.0.0/16 10\n" +
+            "e2ee_peer=$gw2Key - 10.77.0.8/32,192.168.10.0/24 10\n"
+        assertThrows(IllegalArgumentException::class.java) { AgentConfig.parse(Pairs.parse(crossPeerOverlap)) }
+
+        // Mismatched / duplicate / malformed e2ee_route rows.
+        val validPeer = base + "e2ee_peer=$gw1Key - 10.77.0.7/32,192.168.10.0/24 10\n"
+        val badRoutes = listOf(
+            validPeer + "e2ee_route=10.77.0.8 192.168.10.0/24 Wrong GW\n",
+            validPeer + "e2ee_route=10.77.0.7 192.168.11.0/24 Unknown CIDR\n",
+            validPeer + "e2ee_route=10.77.0.7 192.168.10.0/24 First\ne2ee_route=10.77.0.7 192.168.10.0/24 Second\n",
+            validPeer + "e2ee_route=10.77.0.7 192.168.10.0/24 ${"a".repeat(65)}\n",
+            validPeer + "e2ee_route=10.77.0.7 192.168.10.0/24 bad\tcontrol\n",
+        )
+        for (bad in badRoutes) {
+            assertThrows(IllegalArgumentException::class.java) { AgentConfig.parse(Pairs.parse(bad)) }
+        }
+        assertThrows(NoSuchElementException::class.java) {
+            AgentConfig.parse(Pairs.parse(config + "e2ee_route=10.77.0.7 192.168.10.0/24 Stray\n"))
+        }
+    }
+
     private companion object {
         const val token = "wrt_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"
         const val config =
