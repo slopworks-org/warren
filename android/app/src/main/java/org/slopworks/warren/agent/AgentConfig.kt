@@ -27,11 +27,46 @@ internal data class Ipv4(val bits: Int) {
 
 internal data class Prefix(val ip: Ipv4, val bits: Int) {
     init { require(bits in 1..32) }
-    fun contains(other: Ipv4) = ip.bits ushr (32 - bits) == other.bits ushr (32 - bits)
+
+    val mask: Int
+        get() = if (bits == 0) 0 else (-1 shl (32 - bits))
+
+    fun network(): Ipv4 = Ipv4(ip.bits and mask)
+
+    fun isCanonical(): Boolean = (ip.bits and mask) == ip.bits
+
+    fun contains(other: Ipv4) = (ip.bits and mask) == (other.bits and mask)
+
+    fun overlaps(other: Prefix): Boolean {
+        val minBits = minOf(bits, other.bits)
+        val commonMask = if (minBits == 0) 0 else (-1 shl (32 - minBits))
+        return (ip.bits and commonMask) == (other.ip.bits and commonMask)
+    }
+
     override fun toString() = "$ip/$bits"
 
     companion object {
-        fun parse(text: String) = Prefix(Ipv4.parse(text.substringBefore('/')), text.substringAfter('/').toInt())
+        private val SPECIAL_RANGES = listOf(
+            parse("0.0.0.0/8"),
+            parse("127.0.0.0/8"),
+            parse("169.254.0.0/16"),
+            parse("224.0.0.0/4"),
+            parse("240.0.0.0/4"),
+        )
+
+        fun parse(text: String): Prefix {
+            val slash = text.indexOf('/')
+            require(slash > 0 && slash == text.lastIndexOf('/'))
+            return Prefix(Ipv4.parse(text.substring(0, slash)), text.substring(slash + 1).toInt())
+        }
+
+        fun parseSubnet(text: String): Prefix {
+            val prefix = parse(text)
+            require(prefix.bits in 8..32)
+            require(prefix.isCanonical())
+            require(SPECIAL_RANGES.none { it.overlaps(prefix) })
+            return prefix
+        }
     }
 }
 
@@ -64,19 +99,51 @@ internal data class Peer(val key: String, val endpoint: Endpoint, val allowed: L
     }
 }
 
-internal data class EncryptedPeer(val key: String, val address: Ipv4, val direct: Endpoint?, val keepalive: Int) {
+internal data class EncryptedPeer(
+    val key: String,
+    val address: Ipv4,
+    val direct: Endpoint?,
+    val keepalive: Int,
+    val subnets: List<Prefix> = emptyList(),
+) {
     companion object {
         fun parse(row: String): EncryptedPeer {
-            val (key, endpoint, route, interval) = row.split(' ').also { require(it.size == 4) }
-            val host = Prefix.parse(route).also { require(it.bits == 32) }.ip
+            val (key, endpoint, routes, interval) = row.split(' ').also { require(it.size == 4) }
+            val cidrs = routes.split(',')
+            val host = Prefix.parse(cidrs.first()).also { require(it.bits == 32) }.ip
+            val subnets = cidrs.drop(1).map(Prefix::parseSubnet)
             val direct = endpoint.takeUnless { it == "-" }?.let(Endpoint::parse)
             require(direct == null || Ipv4.parse(direct.host).isPrivate)
-            return EncryptedPeer(peerKey(key), host, direct, interval.toInt().also { require(it in 0..65535) })
+            return EncryptedPeer(peerKey(key), host, direct, interval.toInt().also { require(it in 0..65535) }, subnets)
         }
     }
 }
 
-internal class RelayConfig(val port: Int, val secret: String, val peers: List<EncryptedPeer>, val hubIps: List<Ipv4>)
+internal data class ExternalRoute(
+    val gatewayIp: Ipv4,
+    val cidr: Prefix,
+    val label: String? = null,
+) {
+    companion object {
+        fun parse(row: String): ExternalRoute {
+            val parts = row.split(' ', limit = 3)
+            require(parts.size >= 2)
+            val gatewayIp = Ipv4.parse(parts[0])
+            val cidr = Prefix.parseSubnet(parts[1])
+            val label = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }
+            require(label == null || (label.codePointCount(0, label.length) <= 64 && label.none(Char::isISOControl)))
+            return ExternalRoute(gatewayIp, cidr, label)
+        }
+    }
+}
+
+internal class RelayConfig(
+    val port: Int,
+    val secret: String,
+    val peers: List<EncryptedPeer>,
+    val hubIps: List<Ipv4>,
+    val routes: List<ExternalRoute> = emptyList(),
+)
 
 private fun Pairs.requiresEncryption() =
     all("e2ee") == listOf("1") || all("e2ee_required") == listOf("1") || all("relay_secret").isNotEmpty()
@@ -150,7 +217,7 @@ internal class AgentConfig(
                 route.ip
             }
             require(addresses.distinct().size == lan.size && lan.map(Peer::key).distinct().size == lan.size)
-            val relay = if (listOf("relay_port", "relay_secret", "e2ee_peer", "hub_ip").any { fields.all(it).isNotEmpty() }) {
+            val relay = if (listOf("relay_port", "relay_secret", "e2ee_peer", "e2ee_route", "hub_ip").any { fields.all(it).isNotEmpty() }) {
                 val port = fields.one("relay_port").toInt().also { require(it in 1..65535) }
                 val secret = fields.one("relay_secret").also { require(it.matches(Regex("[0-9a-f]{64}"))) }
                 val peers = fields.all("e2ee_peer").map(EncryptedPeer::parse)
@@ -160,7 +227,23 @@ internal class AgentConfig(
                 require(peers.none { it.key == hub.key || lan.any { l -> l.key == it.key } })
                 require(pins.none { it in addresses || it in hubIps })
                 require((pins + hubIps).all { ip -> ip != address.ip && ip != controlIp && hub.allowed.any { it.contains(ip) } })
-                RelayConfig(port, secret, peers, hubIps)
+                val allSubnets = peers.flatMap { peer -> peer.subnets.map { peer.address to it } }
+                require(allSubnets.all { (_, cidr) -> hub.allowed.none { it.overlaps(cidr) } })
+                for (i in allSubnets.indices) {
+                    for (j in i + 1 until allSubnets.size) {
+                        require(!allSubnets[i].second.overlaps(allSubnets[j].second))
+                    }
+                }
+                val subnetKeys = allSubnets.toSet()
+                val routeMeta = fields.all("e2ee_route").map(ExternalRoute::parse)
+                val seenMeta = mutableSetOf<Pair<Ipv4, Prefix>>()
+                for (meta in routeMeta) {
+                    val key = meta.gatewayIp to meta.cidr
+                    require(key in subnetKeys && seenMeta.add(key))
+                }
+                val labels = routeMeta.associate { (it.gatewayIp to it.cidr) to it.label }
+                val routes = allSubnets.map { (gw, cidr) -> ExternalRoute(gw, cidr, labels[gw to cidr]) }
+                RelayConfig(port, secret, peers, hubIps, routes)
             } else null
             val marker = fields.all("route_peers")
             require(marker in listOf(emptyList(), listOf("1"), listOf("2")))

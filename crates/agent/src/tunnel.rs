@@ -1,13 +1,15 @@
 //! Applying the server's desired state to the single kernel WireGuard interface.
 
 use crate::error::{Error, Result};
+use crate::gateway::GatewayState;
 use crate::relay::{Direct, MeshConfig, Proxy, Target};
+use crate::routing::EffectiveRoutes;
 use crate::state::Saved;
 use crate::{lan, state};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, SystemTime};
-use warren_proto::{PeerConfig, codec};
+use warren_proto::{Ipv4Cidr, PeerConfig, codec};
 use warren_wgctl::{self as wg, AllowedIp, DeviceInfo, DeviceSet, PeerSet};
 
 /// Resolves `host:port`, preferring IPv4 (most CGNAT links lack IPv6).
@@ -169,74 +171,128 @@ impl Managed {
     }
 }
 
-/// Manages the single WireGuard interface shared by the hub control peer and E2EE peers.
+/// Manages the single WireGuard interface shared by the hub control peer and E2EE peers,
+/// along with any Linux/OpenWrt gateway forwarding state.
 #[derive(Default)]
-pub struct Interfaces(Managed);
+pub struct Interfaces {
+    managed: Managed,
+    gateway: GatewayState,
+}
 
 impl Interfaces {
     pub fn check_ownership(&self, name: &str) -> Result<()> {
-        if wg::link_index(name).is_some() && self.0.device().is_none() {
+        if wg::link_index(name).is_some() && self.managed.device().is_none() {
             return Err(Error::InvalidConfig("an agent interface was replaced"));
         }
         Ok(())
     }
 
-    pub fn intact(&self, saved: &Saved, proxy: &Proxy) -> bool {
+    pub fn intact(&self, saved: &Saved, effective: &EffectiveRoutes, proxy: &Proxy) -> bool {
         let Ok(address) = parse_ip(&saved.tunnel.address) else { return false };
         let IpAddr::V4(source) = address.addr else { return false };
+        let Some(overlay) = Ipv4Cidr::parse_overlay_network(&saved.tunnel.address) else { return false };
         let Ok(control) = saved.tunnel.control.parse::<SocketAddr>() else { return false };
-        let Some((iface, dev)) = self.0.ready(&[address], saved.mtu.min(warren_proto::relay::MTU)) else {
+        let Some((iface, dev)) = self.managed.ready(&[address], saved.mtu.min(warren_proto::relay::MTU)) else {
             return false;
         };
-        let Some(expected) = expected_routes(saved, control.ip(), source) else { return false };
-        let Ok(routes) = iface.host_routes() else { return false };
+        let Ok(expected) = expected_routes(saved, effective, control.ip(), source) else { return false };
+        let Ok(routes) = iface.routes() else { return false };
         let expected_source = cfg!(target_os = "linux").then_some(source);
         routes.len() == expected.len()
-            && expected.iter().all(|ip| routes.get(ip) == Some(&expected_source))
-            && proxy.with_installed(|peers| self.0.matches(&dev, peers))
+            && expected.iter().all(|prefix| routes.get(prefix) == Some(&expected_source))
+            && proxy.with_installed(|peers| self.managed.matches(&dev, peers))
+            && self.gateway.intact(&saved.interface, overlay, &effective.gateway_cidrs())
     }
 
-    pub fn remove(&self) -> Result<()> {
-        self.0.remove()
+    pub fn apply_gateway(&mut self, iface: &str, overlay: Ipv4Cidr, active_cidrs: &[Ipv4Cidr]) -> Result<()> {
+        self.gateway.apply(iface, overlay, active_cidrs)
+    }
+
+    pub fn clear_gateway(&mut self, iface: Option<&str>) {
+        self.gateway.clear(iface);
+    }
+
+    pub fn remove(&mut self) -> Result<()> {
+        let name = self.managed.link.as_ref().map(|link| link.iface.name().to_owned());
+        self.gateway.clear(name.as_deref());
+        self.managed.remove()
     }
 
     pub fn hub(&self) -> Option<&Link> {
-        self.0.link.as_ref()
+        self.managed.link.as_ref()
+    }
+
+    /// Returns the resolved IPv4 endpoint of the primary hub peer, if known.
+    pub fn hub_ipv4(&self, saved: &Saved) -> Option<Ipv4Addr> {
+        let endpoint = self
+            .managed
+            .peers
+            .first()
+            .and_then(|p| p.endpoint)
+            .or_else(|| saved.tunnel.peers.first().and_then(|p| resolve(&p.endpoint)));
+        match endpoint?.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        }
     }
 
     /// Configures the hub control peer, interface address and MTU, then builds any E2EE relay policy.
-    pub fn apply(&mut self, saved: &Saved, key: &wg::Key, retained: &BTreeSet<wg::Key>) -> Result<Option<MeshConfig>> {
+    pub fn apply(
+        &mut self,
+        saved: &Saved,
+        effective: &EffectiveRoutes,
+        key: &wg::Key,
+        retained: &BTreeSet<wg::Key>,
+    ) -> Result<Option<MeshConfig>> {
         let address = parse_ip(&saved.tunnel.address)?;
         if !address.addr.is_ipv4() {
             return Err(Error::InvalidConfig("tunnel requires an IPv4 address"));
         }
         let control =
             saved.tunnel.control.parse::<SocketAddr>().map_err(|_| Error::InvalidConfig("invalid control address"))?;
-        let (mesh, replaced) = self.0.open(&saved.interface, key)?;
+        let (mesh, replaced) = self.managed.open(&saved.interface, key)?;
         let empty = BTreeSet::new();
-        let result =
-            configure_direct(&mut self.0, &mesh, saved, key, control.ip(), if replaced { &empty } else { retained });
+        let result = configure_direct(
+            &mut self.managed,
+            &mesh,
+            saved,
+            effective,
+            key,
+            control.ip(),
+            if replaced { &empty } else { retained },
+        );
         if result.is_err() && replaced {
             if let Err(err) = mesh.link.remove() {
                 crate::log!(Warn, "cannot remove partially configured interface", iface = saved.interface, error = err);
             } else {
-                self.0.link = None;
+                self.managed.link = None;
             }
         }
         result
     }
 }
 
-fn expected_routes(saved: &Saved, control: IpAddr, source: Ipv4Addr) -> Option<BTreeSet<Ipv4Addr>> {
-    let mut routes: BTreeSet<_> =
-        saved.tunnel.relay.iter().flat_map(|r| &r.peers).map(PeerConfig::host_ip).collect::<Option<_>>()?;
+fn expected_routes(
+    saved: &Saved,
+    effective: &EffectiveRoutes,
+    control: IpAddr,
+    source: Ipv4Addr,
+) -> Result<BTreeSet<AllowedIp>> {
+    let mut routes = BTreeSet::new();
+    for peer in saved.tunnel.relay.iter().flat_map(|r| &r.peers) {
+        let gw_ip = peer.overlay_ip().ok_or(Error::InvalidConfig("expected an IPv4 /32 overlay route"))?;
+        routes.insert(AllowedIp { addr: IpAddr::V4(gw_ip), cidr: 32 });
+    }
+    for cidr in effective.active_external_cidrs() {
+        routes.insert(AllowedIp { addr: IpAddr::V4(cidr.addr()), cidr: cidr.prefix() });
+    }
     if let IpAddr::V4(ip) = control
         && !ip.is_loopback()
         && ip != source
     {
-        routes.insert(ip);
+        routes.insert(AllowedIp { addr: IpAddr::V4(ip), cidr: 32 });
     }
-    Some(routes)
+    Ok(routes)
 }
 
 fn listen_port(mut read_port: impl FnMut() -> Result<u16>) -> Result<u16> {
@@ -255,6 +311,7 @@ fn configure_direct(
     managed: &mut Managed,
     mesh: &OpenDevice,
     saved: &Saved,
+    effective: &EffectiveRoutes,
     key: &wg::Key,
     control: IpAddr,
     retained: &BTreeSet<wg::Key>,
@@ -278,7 +335,14 @@ fn configure_direct(
     let relay = if let Some(config) = &saved.tunnel.relay {
         let mut server = hub_endpoint.ok_or(Error::InvalidConfig("cannot resolve relay host"))?;
         server.set_port(config.port);
-        let targets = relay_targets(&config.peers, key, mesh.link.public, peers.iter().map(|p| p.public_key), control)?;
+        let targets = relay_targets(
+            &config.peers,
+            effective,
+            key,
+            mesh.link.public,
+            peers.iter().map(|p| p.public_key),
+            control,
+        )?;
         Some((server, config.secret, targets))
     } else {
         None
@@ -287,13 +351,13 @@ fn configure_direct(
     managed.configure(mesh, peers, retained)?;
     // set_link_up(mtu) + set_addresses must precede reading listen_port() for wireguard-go on macOS.
     iface.ensure_addresses(&[address], saved.mtu.min(warren_proto::relay::MTU))?;
-    let wanted = expected_routes(saved, control, source).ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
-    let current = iface.host_routes()?;
-    for &ip in current.keys().filter(|ip| !wanted.contains(ip)) {
-        iface.host_route(ip.into(), source.into(), false)?;
+    let wanted = expected_routes(saved, effective, control, source)?;
+    let current = iface.routes()?;
+    for &prefix in current.keys().filter(|prefix| !wanted.contains(prefix)) {
+        iface.set_route(prefix, source.into(), false)?;
     }
-    for &ip in &wanted {
-        iface.host_route(ip.into(), source.into(), true)?;
+    for &prefix in &wanted {
+        iface.set_route(prefix, source.into(), true)?;
     }
     let Some((server, key, targets)) = relay else {
         return Ok(None);
@@ -304,6 +368,7 @@ fn configure_direct(
 
 fn relay_targets(
     peers: &[PeerConfig],
+    effective: &EffectiveRoutes,
     key: &wg::Key,
     own_public: wg::Key,
     hub_keys: impl IntoIterator<Item = wg::Key>,
@@ -314,7 +379,8 @@ fn relay_targets(
     seen_keys.insert(own_public);
     let mut targets = Vec::with_capacity(peers.len());
     for p in peers {
-        let ip = p.host_ip().ok_or(Error::InvalidConfig("expected an IPv4 host route"))?;
+        let ip = p.overlay_ip().ok_or(Error::InvalidConfig("expected an IPv4 /32 overlay route"))?;
+        let _ = p.subnet_routes().map_err(|_| Error::InvalidConfig("invalid peer subnet route"))?;
         if IpAddr::V4(ip) == control_ip || !seen_ips.insert(ip) {
             return Err(Error::InvalidConfig("overlapping peer route"));
         }
@@ -329,7 +395,8 @@ fn relay_targets(
             let shared = x25519_dalek::x25519(*key, public);
             (shared != [0; 32]).then_some(Direct { endpoint, shared })
         };
-        targets.push(Target { ip, public, keepalive: p.keepalive, direct });
+        let allowed_ips = effective.allowed_ips_for(ip);
+        targets.push(Target { ip, public, keepalive: p.keepalive, direct, allowed_ips });
     }
     Ok(targets)
 }
@@ -490,25 +557,115 @@ mod tests {
         let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
 
         let valid = [test_peer(peer_a, "10.77.0.2"), test_peer(peer_b, "10.77.0.3")];
-        let targets = relay_targets(&valid, &key, own_public, [hub_public], control_ip).unwrap();
+        let empty = EffectiveRoutes::default();
+        let targets = relay_targets(&valid, &empty, &key, own_public, [hub_public], control_ip).unwrap();
         assert_eq!(targets.len(), 2);
 
         let hub_collision = [test_peer(hub_public, "10.77.0.2")];
         assert!(matches!(
-            relay_targets(&hub_collision, &key, own_public, [hub_public], control_ip),
+            relay_targets(&hub_collision, &empty, &key, own_public, [hub_public], control_ip),
             Err(Error::InvalidConfig("overlapping peer public key"))
         ));
 
         let self_collision = [test_peer(own_public, "10.77.0.2")];
         assert!(matches!(
-            relay_targets(&self_collision, &key, own_public, [hub_public], control_ip),
+            relay_targets(&self_collision, &empty, &key, own_public, [hub_public], control_ip),
             Err(Error::InvalidConfig("overlapping peer public key"))
         ));
 
         let duplicate_e2ee = [test_peer(peer_a, "10.77.0.2"), test_peer(peer_a, "10.77.0.3")];
         assert!(matches!(
-            relay_targets(&duplicate_e2ee, &key, own_public, [hub_public], control_ip),
+            relay_targets(&duplicate_e2ee, &empty, &key, own_public, [hub_public], control_ip),
             Err(Error::InvalidConfig("overlapping peer public key"))
         ));
+    }
+
+    #[test]
+    fn multi_gateway_targets_and_expected_routes_respect_policy_and_conflicts() {
+        let key = [7; 32];
+        let own_public = state::public_key(&key);
+        let hub_public = [1; 32];
+        let gw1_pub = [2; 32];
+        let gw2_pub = [3; 32];
+        let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
+        let source = Ipv4Addr::new(10, 77, 0, 5);
+
+        let peers = vec![
+            PeerConfig {
+                public_key: codec::encode_key(&gw1_pub),
+                endpoint: String::new(),
+                allowed_ips: vec!["10.77.0.10/32".into(), "192.168.10.0/24".into(), "192.168.1.0/24".into()],
+                keepalive: 0,
+            },
+            PeerConfig {
+                public_key: codec::encode_key(&gw2_pub),
+                endpoint: String::new(),
+                allowed_ips: vec!["10.77.0.11/32".into(), "172.16.0.0/20".into(), "203.0.113.0/24".into()],
+                keepalive: 0,
+            },
+        ];
+        let saved = Saved {
+            server: "https://vpn.example.com".into(),
+            interface: "warren0".into(),
+            mtu: 1420,
+            tunnel: warren_proto::AgentConfig {
+                address: "10.77.0.5/16".into(),
+                control: "10.77.0.1:7180".into(),
+                relay: Some(warren_proto::RelayConfig {
+                    port: 51821,
+                    secret: [9; 32],
+                    peers: peers.clone(),
+                    routes: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        };
+
+        let local_subnets = vec!["192.168.1.0/24".parse().unwrap()];
+        let server_ip = Some(Ipv4Addr::new(203, 0, 113, 5));
+
+        let eff = crate::routing::effective_routes(
+            &saved.tunnel,
+            crate::routing::RoutingPolicy { gateway: false, accept_routes: true },
+            &local_subnets,
+            server_ip,
+        )
+        .unwrap();
+        let targets = relay_targets(&peers, &eff, &key, own_public, [hub_public], control_ip).unwrap();
+        assert_eq!(targets[0].allowed_ips, vec!["10.77.0.10/32".parse().unwrap(), "192.168.10.0/24".parse().unwrap()]);
+        assert_eq!(targets[1].allowed_ips, vec!["10.77.0.11/32".parse().unwrap(), "172.16.0.0/20".parse().unwrap()]);
+
+        let routes = expected_routes(&saved, &eff, control_ip, source).unwrap();
+        assert_eq!(
+            routes,
+            BTreeSet::from([
+                "10.77.0.1/32".parse().unwrap(),
+                "10.77.0.10/32".parse().unwrap(),
+                "10.77.0.11/32".parse().unwrap(),
+                "192.168.10.0/24".parse().unwrap(),
+                "172.16.0.0/20".parse().unwrap(),
+            ])
+        );
+
+        // Local opt-out strips all external subnets from both WG targets and OS routes.
+        let opted_out = crate::routing::effective_routes(
+            &saved.tunnel,
+            crate::routing::RoutingPolicy { gateway: false, accept_routes: false },
+            &local_subnets,
+            server_ip,
+        )
+        .unwrap();
+        let targets = relay_targets(&peers, &opted_out, &key, own_public, [hub_public], control_ip).unwrap();
+        assert_eq!(targets[0].allowed_ips, vec!["10.77.0.10/32".parse().unwrap()]);
+        assert_eq!(targets[1].allowed_ips, vec!["10.77.0.11/32".parse().unwrap()]);
+        let routes = expected_routes(&saved, &opted_out, control_ip, source).unwrap();
+        assert_eq!(
+            routes,
+            BTreeSet::from([
+                "10.77.0.1/32".parse().unwrap(),
+                "10.77.0.10/32".parse().unwrap(),
+                "10.77.0.11/32".parse().unwrap(),
+            ])
+        );
     }
 }

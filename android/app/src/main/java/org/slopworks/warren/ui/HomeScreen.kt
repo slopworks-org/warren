@@ -9,12 +9,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,7 +26,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
 
@@ -106,7 +111,7 @@ internal fun HomeScreen(
             }
         }
 
-        ConnectionSheet.DETAILS -> state.details?.let { ConnectionDetailsSheet(it, closeSheet) }
+        ConnectionSheet.DETAILS -> state.details?.let { ConnectionDetailsSheet(it, onAction, closeSheet) }
         null -> Unit
     }
     if (confirmReplacement) {
@@ -142,19 +147,35 @@ private fun ActionRow(icon: Int, title: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ConnectionDetailsSheet(details: WarrenConnectionDetails, onDismiss: () -> Unit) {
+private fun ConnectionDetailsSheet(
+    details: WarrenConnectionDetails,
+    onAction: (WarrenAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
     WarrenSheet(stringResource(R.string.warren_ui_connection_details), onDismiss) {
         DetailRow(R.drawable.warren_ui_cloud, stringResource(R.string.warren_ui_server), details.server)
         if (details.splitTunnel) {
             DetailRow(
                 R.drawable.warren_ui_lan,
                 stringResource(R.string.warren_ui_resources),
-                stringResource(R.string.warren_ui_through_vpn),
+                stringResource(
+                    if (details.hasActiveExternalRoutes) R.string.warren_ui_through_vpn_with_external
+                    else R.string.warren_ui_through_vpn,
+                ),
             )
             DetailRow(
                 R.drawable.warren_ui_internet,
                 stringResource(R.string.warren_ui_other_internet),
                 stringResource(R.string.warren_ui_bypasses_vpn),
+            )
+            ToggleDetailRow(
+                icon = R.drawable.warren_ui_lan,
+                title = stringResource(R.string.warren_ui_accept_external_routes),
+                description = stringResource(R.string.warren_ui_accept_external_routes_detail),
+                checked = details.acceptExternalRoutes,
+                onCheckedChange = { enabled ->
+                    onAction(if (enabled) WarrenAction.ENABLE_EXTERNAL_ROUTES else WarrenAction.DISABLE_EXTERNAL_ROUTES)
+                },
             )
         }
         if (details.reconnects) {
@@ -162,6 +183,46 @@ private fun ConnectionDetailsSheet(details: WarrenConnectionDetails, onDismiss: 
                 R.drawable.warren_ui_sync,
                 stringResource(R.string.warren_ui_auto_connect),
                 stringResource(R.string.warren_ui_auto_connect_detail),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToggleDetailRow(
+    icon: Int,
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth()
+            .clip(shape)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
+        shape = shape,
+        color = colors.surfaceContainer,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(13.dp), color = colors.surfaceContainerHigh) {
+                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
+                    WarrenIcon(icon, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(description, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.clearAndSetSemantics {},
             )
         }
     }

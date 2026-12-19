@@ -9,6 +9,7 @@ mod admin;
 mod devices;
 mod groups;
 mod profile;
+mod routes;
 mod session;
 mod ui;
 
@@ -97,6 +98,8 @@ impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
         match e {
             DbError::Conflict => ApiError::Conflict("that name is already taken".into()),
+            DbError::RouteOverlap { .. } => ApiError::Conflict("Subnet overlaps an active route.".into()),
+            DbError::OverlayConflict => ApiError::Conflict("Subnet overlaps the Warren overlay network.".into()),
             DbError::Invalid(msg) => ApiError::BadRequest(msg.into()),
             other => ApiError::internal(other),
         }
@@ -336,6 +339,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/devices", get(devices::list))
         .route("/devices/tokens", post(devices::create_token))
         .route("/devices/{id}/update", post(devices::request_update))
+        .route("/devices/{id}/routes", get(routes::list).post(routes::create))
+        .route("/devices/{id}/routes/{route_id}", axum::routing::patch(routes::update).delete(routes::remove))
         .route("/devices/{id}", get(devices::get_one).patch(devices::update).delete(devices::remove))
         .route("/groups", get(groups::list).post(groups::create))
         .route("/groups/{id}", axum::routing::patch(groups::update).delete(groups::remove))

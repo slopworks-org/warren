@@ -77,6 +77,7 @@ pub struct Target {
     pub public: Key,
     pub keepalive: u16,
     pub direct: Option<Direct>,
+    pub allowed_ips: Vec<AllowedIp>,
 }
 
 pub struct MeshConfig {
@@ -442,9 +443,13 @@ impl Proxy {
         result
     }
 
-    /// Withdraw removed identities immediately. Unchanged key/address pairs can
+    /// Withdraw removed identities immediately. Unchanged key/allowed-IP pairs can
     /// keep their WireGuard sessions under their original deadline during setup.
-    pub fn retain(&self, policy: &warren_proto::RelayConfig) -> Result<BTreeSet<Key>> {
+    pub fn retain(
+        &self,
+        policy: &warren_proto::RelayConfig,
+        effective: &crate::routing::EffectiveRoutes,
+    ) -> Result<BTreeSet<Key>> {
         let mut t = self.lock();
         t.expire()?;
         let Some(mesh) = t.mesh.as_mut().filter(|m| m.installed) else { return Ok(BTreeSet::new()) };
@@ -452,15 +457,11 @@ impl Proxy {
             .peers
             .iter()
             .filter_map(|p| {
-                Some((
-                    warren_proto::codec::decode_key(&p.public_key)?,
-                    AllowedIp { addr: p.host_ip()?.into(), cidr: 32 },
-                ))
+                Some((warren_proto::codec::decode_key(&p.public_key)?, effective.allowed_ips_for(p.overlay_ip()?)))
             })
             .collect();
-        let keep = |p: &PeerSet| {
-            wanted.get(&p.public_key).is_some_and(|ip| p.allowed_ips.as_deref() == Some(std::slice::from_ref(ip)))
-        };
+        let keep =
+            |p: &PeerSet| wanted.get(&p.public_key).is_some_and(|ips| p.allowed_ips.as_deref() == Some(ips.as_slice()));
         mesh.remove(mesh.authorized.peers.iter().filter(|p| !keep(p)))?;
         mesh.authorized.peers.retain(keep);
         let keys: BTreeSet<_> = mesh.authorized.peers.iter().map(|p| p.public_key).collect();
@@ -538,27 +539,27 @@ impl Transport {
         let wanted: BTreeSet<_> = peers.iter().map(|p| p.ip).collect();
         self.peers.retain(|ip, _| wanted.contains(ip));
         let mut authorized = DeviceSet::default();
-        for &Target { ip, public, keepalive, direct } in peers {
-            let p = match self.peers.entry(ip) {
+        for Target { ip, public, keepalive, direct, allowed_ips } in peers {
+            let p = match self.peers.entry(*ip) {
                 std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Peer {
-                    public,
+                    public: *public,
                     local: Arc::new(socket("127.0.0.1:0")?),
-                    direct,
+                    direct: *direct,
                     probe: mesh_probe::Probe::default(),
                 }),
                 std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             };
-            if p.public != public || p.direct != direct {
-                p.public = public;
-                p.direct = direct;
+            if p.public != *public || p.direct != *direct {
+                p.public = *public;
+                p.direct = *direct;
                 p.probe = mesh_probe::Probe::default();
             }
             p.local.connect((Ipv4Addr::LOCALHOST, wg_port))?;
             authorized.peers.push(PeerSet {
-                public_key: public,
+                public_key: *public,
                 endpoint: Some(p.local.local_addr()?),
-                keepalive: Some(keepalive),
-                allowed_ips: Some(vec![AllowedIp { addr: ip.into(), cidr: 32 }]),
+                keepalive: Some(*keepalive),
+                allowed_ips: Some(allowed_ips.clone()),
                 remove: false,
             });
         }
@@ -631,8 +632,16 @@ mod tests {
         let ip = Ipv4Addr::new(10, 77, 0, 2);
         let other = Ipv4Addr::new(10, 77, 0, 3);
         let update = |peers: &[(Ipv4Addr, Option<Direct>)]| {
-            let targets: Vec<_> =
-                peers.iter().map(|&(ip, direct)| Target { ip, direct, public: [3; 32], keepalive: 0 }).collect();
+            let targets: Vec<_> = peers
+                .iter()
+                .map(|&(ip, direct)| Target {
+                    ip,
+                    direct,
+                    public: [3; 32],
+                    keepalive: 0,
+                    allowed_ips: vec![AllowedIp { addr: ip.into(), cidr: 32 }],
+                })
+                .collect();
             let mut t = p.lock();
             let set = t
                 .configure(ip, wg.local_addr().unwrap().port(), server.local_addr().unwrap(), [7; 32], &targets)
@@ -684,5 +693,30 @@ mod tests {
         let port = p.port;
         drop(p);
         released((Ipv4Addr::UNSPECIFIED, port).into());
+    }
+
+    #[test]
+    fn transport_configure_preserves_multi_cidr_allowed_ips_per_gateway_peer() {
+        let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let p = Proxy::start().unwrap();
+        let local_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let gw1 = Ipv4Addr::new(10, 77, 0, 10);
+        let gw2 = Ipv4Addr::new(10, 77, 0, 11);
+        let gw1_ips = vec!["10.77.0.10/32".parse().unwrap(), "192.168.10.0/24".parse().unwrap()];
+        let gw2_ips =
+            vec!["10.77.0.11/32".parse().unwrap(), "172.16.0.0/20".parse().unwrap(), "10.99.0.0/16".parse().unwrap()];
+        let targets = vec![
+            Target { ip: gw1, public: [3; 32], keepalive: 0, direct: None, allowed_ips: gw1_ips.clone() },
+            Target { ip: gw2, public: [4; 32], keepalive: 10, direct: None, allowed_ips: gw2_ips.clone() },
+        ];
+        let set = p
+            .lock()
+            .configure(local_ip, wg.local_addr().unwrap().port(), server.local_addr().unwrap(), [7; 32], &targets)
+            .unwrap();
+        assert_eq!(set.peers.len(), 2);
+        assert_eq!(set.peers[0].allowed_ips.as_ref(), Some(&gw1_ips));
+        assert_eq!(set.peers[1].allowed_ips.as_ref(), Some(&gw2_ips));
+        assert_eq!(p.lock().peers.keys().copied().collect::<Vec<_>>(), vec![gw1, gw2]);
     }
 }

@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "a failed kernel fixture operation must fail the test")]
 
-use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, Saved, TunnelPolicy, lan, poll};
+use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, RoutingPolicy, Saved, TunnelPolicy, lan, poll};
 use crate::state::{public_key, random_bytes};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +14,7 @@ use std::{fs, thread};
 use warren_proto::{PeerConfig, RelayConfig, UpdateChannel::Release, codec};
 use warren_wgctl as wg;
 
-static NETWORK: Mutex<()> = Mutex::new(());
+pub(crate) static NETWORK: Mutex<()> = Mutex::new(());
 const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
 
@@ -90,6 +90,7 @@ impl Fixture {
                 secret: [9; 32],
                 port: relay.local_addr().unwrap().port(),
                 peers: vec![peer(3, "", &format!("{REMOTE}/32"))],
+                routes: Vec::new(),
             }),
             ..Default::default()
         };
@@ -113,7 +114,7 @@ impl Fixture {
         let listener = &self.control;
         let (lease, config) = thread::scope(|scope| {
             scope.spawn(|| reply(listener, status, body, before_reply));
-            poll(&self.policy.desired, 0, Release, None, &self.proxy).unwrap()
+            poll(&self.policy.desired, 0, Release, None, self.policy.routing.gateway, &self.proxy).unwrap()
         });
         self.accept(config, lease);
         lease
@@ -123,7 +124,7 @@ impl Fixture {
         let (listener, policy, proxy) = (&self.control, &self.policy, &self.proxy);
         let (lease, config) = thread::scope(|s| {
             s.spawn(|| reply(listener, status, body, || f(policy, proxy)));
-            poll(&policy.desired, 0, Release, None, proxy).unwrap()
+            poll(&policy.desired, 0, Release, None, policy.routing.gateway, proxy).unwrap()
         });
         self.accept(config, lease);
         lease
@@ -544,6 +545,7 @@ fn lan_overlap_fixture() -> LanOverlap {
             secret: [9; 32],
             port: relay.local_addr().unwrap().port(),
             peers: vec![peer(3, "", &format!("{peer_a}/32")), peer(4, "", &format!("{peer_b}/32"))],
+            routes: Vec::new(),
         }),
         ..Default::default()
     };
@@ -687,4 +689,121 @@ fn preferred_source_drift_triggers_repair_while_matching_source_stays_intact() {
         wg::get_device(&hub).unwrap().peers.iter().find(|p| p.public_key == hub_key).unwrap().endpoint,
         Some("127.0.0.1:51820".parse().unwrap())
     );
+}
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn multi_gateway_subnet_routes_opt_out_and_local_conflict_reconcile_in_kernel() {
+    let _guard = NETWORK.lock().unwrap();
+    let mut f = Fixture::new();
+    let local_lan = format!("gl{}", &f.hub[5..]);
+    ip(&["link", "add", &local_lan, "type", "dummy"]);
+    let _lan_link = Scratch(local_lan.clone());
+    ip(&["link", "set", &local_lan, "up"]);
+    ip(&["address", "add", "198.51.100.1/24", "dev", &local_lan]);
+
+    let gw1_ip = Ipv4Addr::new(192, 0, 2, 10);
+    let gw2_ip = Ipv4Addr::new(192, 0, 2, 11);
+    let ext_ok_1: wg::AllowedIp = "203.0.113.0/25".parse().unwrap();
+    let ext_ok_2: wg::AllowedIp = "203.0.113.128/25".parse().unwrap();
+    let ext_conflict: wg::AllowedIp = "198.51.100.0/24".parse().unwrap();
+
+    f.live.version += 1;
+    f.live.relay.as_mut().unwrap().peers = vec![
+        PeerConfig {
+            public_key: codec::encode_key(&public_key(&[10; 32])),
+            endpoint: String::new(),
+            allowed_ips: vec![format!("{gw1_ip}/32"), ext_ok_1.to_string(), ext_conflict.to_string()],
+            keepalive: 0,
+        },
+        PeerConfig {
+            public_key: codec::encode_key(&public_key(&[11; 32])),
+            endpoint: String::new(),
+            allowed_ips: vec![format!("{gw2_ip}/32"), ext_ok_2.to_string()],
+            keepalive: 0,
+        },
+    ];
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+
+    let routes = wg::routes(&f.mesh).unwrap();
+    assert_eq!(routes.get(&ext_ok_1), Some(&Some(LOCAL)));
+    assert_eq!(routes.get(&ext_ok_2), Some(&Some(LOCAL)));
+    assert!(!routes.contains_key(&ext_conflict));
+    assert!(routes_to(&f.mesh, Ipv4Addr::new(203, 0, 113, 5)));
+    assert!(routes_to(&f.mesh, Ipv4Addr::new(203, 0, 113, 200)));
+    assert!(routes_to(&local_lan, Ipv4Addr::new(198, 51, 100, 9)));
+    assert!(f.policy.intact(&f.proxy));
+
+    let gw1_peer = e2ee_peers(&f.mesh).into_iter().find(|p| p.public_key == public_key(&[10; 32])).unwrap();
+    assert!(gw1_peer.allowed_ips.contains(&ext_ok_1));
+    assert!(!gw1_peer.allowed_ips.contains(&ext_conflict));
+
+    // Removing an external route externally fails intact() and poll repairs it.
+    wg::set_route(&f.mesh, ext_ok_1, LOCAL.into(), false).unwrap();
+    assert!(!f.policy.intact(&f.proxy));
+    f.accept(None, Lease::from_poll_start());
+    assert!(f.policy.intact(&f.proxy));
+    assert_eq!(wg::routes(&f.mesh).unwrap().get(&ext_ok_1), Some(&Some(LOCAL)));
+
+    // Local opt-out removes external subnet routes while keeping overlay /32 routes.
+    assert!(f.policy.set_routing(RoutingPolicy { gateway: false, accept_routes: false }));
+    f.policy.apply(&[7; 32], &f.proxy).unwrap();
+    let routes = wg::routes(&f.mesh).unwrap();
+    assert!(!routes.contains_key(&ext_ok_1));
+    assert!(!routes.contains_key(&ext_ok_2));
+    assert!(routes.contains_key(&wg::AllowedIp { addr: gw1_ip.into(), cidr: 32 }));
+    assert!(routes.contains_key(&wg::AllowedIp { addr: gw2_ip.into(), cidr: 32 }));
+    assert!(f.policy.intact(&f.proxy));
+}
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn gateway_forwarding_and_nftables_lifecycle_preserves_preexisting_ip_forward() {
+    let _guard = NETWORK.lock().unwrap();
+    let orig_ip_forward = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap();
+    let mut f = Fixture::new();
+
+    let has_gw_table =
+        || Command::new("nft").args(["list", "table", "inet", "warren_gw"]).output().unwrap().status.success();
+
+    // Pre-existing ip_forward=1 must not be turned off when gateway clears.
+    fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n").unwrap();
+    f.live.gateway_routes = vec![
+        warren_proto::SubnetRoute { cidr: "203.0.113.0/25".parse().unwrap(), label: "Lab A".into() },
+        warren_proto::SubnetRoute { cidr: "203.0.113.128/25".parse().unwrap(), label: "Lab B".into() },
+    ];
+    assert!(f.policy.set_routing(RoutingPolicy { gateway: true, accept_routes: true }));
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert!(f.policy.intact(&f.proxy));
+    assert_eq!(fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{}/forwarding", f.mesh)).unwrap().trim(), "1");
+    assert!(has_gw_table());
+    let postrouting = Command::new("nft").args(["list", "chain", "inet", "warren_gw", "postrouting"]).output().unwrap();
+    assert!(postrouting.status.success());
+    let postrouting_text = String::from_utf8_lossy(&postrouting.stdout);
+    assert!(postrouting_text.contains("ip saddr 192.0.2.0/24"), "postrouting:\n{postrouting_text}");
+    assert!(!postrouting_text.contains("iifname"), "postrouting:\n{postrouting_text}");
+
+    // External deletion of table inet warren_gw is detected by intact() and repaired.
+    assert!(Command::new("nft").args(["delete", "table", "inet", "warren_gw"]).status().unwrap().success());
+    assert!(!f.policy.intact(&f.proxy));
+    f.accept(None, Lease::from_poll_start());
+    assert!(f.policy.intact(&f.proxy));
+    assert!(has_gw_table());
+
+    // restrict() tears down table inet warren_gw and interface forwarding, keeping pre-existing ip_forward=1.
+    f.policy.restrict(&[7; 32], &f.proxy);
+    assert!(!has_gw_table());
+    assert_eq!(fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{}/forwarding", f.mesh)).unwrap().trim(), "0");
+    assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "1");
+
+    // When Warren itself flips ip_forward 0 -> 1, clearing restores it to 0.
+    fs::write("/proc/sys/net/ipv4/ip_forward", b"0\n").unwrap();
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "1");
+    assert!(f.policy.set_routing(RoutingPolicy { gateway: false, accept_routes: true }));
+    f.policy.apply(&[7; 32], &f.proxy).unwrap();
+    assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "0");
+    assert!(!has_gw_table());
+
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", orig_ip_forward);
 }

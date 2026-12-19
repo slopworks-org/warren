@@ -42,6 +42,8 @@ import org.slopworks.warren.ui.WarrenAction
 import org.slopworks.warren.ui.WarrenApp
 import org.slopworks.warren.ui.WarrenConnectionDetails
 import org.slopworks.warren.ui.WarrenError
+import org.slopworks.warren.ui.WarrenExternalRoute
+import org.slopworks.warren.ui.WarrenExternalRouteStatus
 import org.slopworks.warren.ui.WarrenPath
 import org.slopworks.warren.ui.WarrenPeer
 import org.slopworks.warren.ui.WarrenRoutes
@@ -65,7 +67,9 @@ import org.slopworks.warren.updates.setUpdateChannel
 import org.slopworks.warren.updates.toDomain
 import org.slopworks.warren.updates.updateChannel
 import org.slopworks.warren.updates.updateNotificationsEnabled
+import org.slopworks.warren.vpn.ExternalRouteStatus
 import org.slopworks.warren.vpn.Phase
+import org.slopworks.warren.vpn.RoutePrefs
 import org.slopworks.warren.vpn.VpnStatus
 import org.slopworks.warren.vpn.WarrenTile
 import org.slopworks.warren.vpn.WarrenVpnService
@@ -95,6 +99,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val screen = model.screen.collectAsStateWithLifecycle().value
             val vpn = WarrenVpnService.status.collectAsStateWithLifecycle().value
+            val acceptExternalRoutes = RoutePrefs.acceptExternalRoutes(this).collectAsStateWithLifecycle().value
             val updates = model.updates.state.collectAsStateWithLifecycle().value
             SideEffect {
                 // The live preview can show a still-valid enrollment token.
@@ -102,7 +107,7 @@ class MainActivity : ComponentActivity() {
                 else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
             WarrenApp(
-                state = screen.ui(vpn),
+                state = screen.ui(vpn, acceptExternalRoutes),
                 onAction = ::onAction,
                 updates = updates,
                 onUpdateAction = ::onUpdateAction,
@@ -157,6 +162,8 @@ class MainActivity : ComponentActivity() {
             WarrenAction.REPLACE_PROFILE -> model.replaceProfile()
             WarrenAction.RETRY_ENROLLMENT -> model.retryEnrollment()
             WarrenAction.CANCEL_ENROLLMENT -> model.cancelEnrollment()
+            WarrenAction.ENABLE_EXTERNAL_ROUTES -> RoutePrefs.setAcceptExternalRoutes(this, true)
+            WarrenAction.DISABLE_EXTERNAL_ROUTES -> RoutePrefs.setAcceptExternalRoutes(this, false)
         }
     }
 
@@ -246,7 +253,7 @@ internal data class Screen(
     val canReadCode get() = !busy && !pending && (profile == null || replacing)
     val canConnect get() = !busy && !replacing && profile != null
 
-    fun ui(vpn: VpnStatus): WarrenUiState {
+    fun ui(vpn: VpnStatus, acceptExternalRoutes: Boolean = true): WarrenUiState {
         if (profile == null || replacing) {
             return if (scanner) WarrenUiState.Scanner(torch, busy, error)
             else WarrenUiState.Enrollment(busy, error, replacing, pending)
@@ -258,14 +265,40 @@ internal data class Screen(
                 else -> WarrenPath.RELAY
             }, encrypted = peer.encrypted)
         }
+        val externalRoutes = vpn.externalRoutes.map { route ->
+            WarrenExternalRoute(
+                id = "${route.gatewayIp}/${route.cidr}",
+                cidr = route.cidr,
+                label = route.label,
+                gatewayName = route.gatewayName,
+                gatewayAddress = route.gatewayIp,
+                path = when {
+                    route.direct && route.wifi -> WarrenPath.DIRECT_WIFI
+                    route.direct -> WarrenPath.DIRECT
+                    else -> WarrenPath.RELAY
+                },
+                status = when (route.status) {
+                    ExternalRouteStatus.ACTIVE -> WarrenExternalRouteStatus.ACTIVE
+                    ExternalRouteStatus.OPTED_OUT -> WarrenExternalRouteStatus.OPTED_OUT
+                    ExternalRouteStatus.LOCAL_CONFLICT -> WarrenExternalRouteStatus.LOCAL_CONFLICT
+                },
+            )
+        }
         return WarrenUiState.Home(
             status = vpn.phase,
             routes = when {
-                paths != null -> WarrenRoutes.Ready(paths)
+                paths != null -> WarrenRoutes.Ready(paths, externalRoutes)
                 vpn.routesLoading || vpn.phase == Phase.CONNECTING || vpn.phase == Phase.RECOVERING -> WarrenRoutes.Loading
                 else -> WarrenRoutes.Unavailable
             },
-            details = WarrenConnectionDetails(profile.server, splitTunnel = true, reconnects = true),
+            details = WarrenConnectionDetails(
+                profile.server,
+                splitTunnel = true,
+                reconnects = true,
+                acceptExternalRoutes = acceptExternalRoutes,
+                hasActiveExternalRoutes = vpn.externalRoutes.any { it.status == ExternalRouteStatus.ACTIVE },
+            ),
+            acceptExternalRoutes = acceptExternalRoutes,
             canAddTile = !tileAdded && Build.VERSION.SDK_INT >= 33,
             error = error ?: if (vpn.failed) WarrenError.VPN_FAILED else null,
         )

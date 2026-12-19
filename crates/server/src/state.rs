@@ -8,7 +8,10 @@
 use crate::acl::{Acl, Node, Rule};
 use crate::auth::RateLimiter;
 use crate::config::{Config, Net4};
-use crate::db::{AuditEntry, Db, DbError, Device, DeviceGroup, Settings, User};
+use crate::db::{
+    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceRoute, Settings, User, is_gateway_eligible_device,
+    is_gateway_eligible_os,
+};
 use crate::lan::{self, LanReport, Seen};
 use crate::relay::Relay;
 use crate::tls::CertStore;
@@ -21,7 +24,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
-use warren_proto::{AgentConfig, DEFAULT_KEEPALIVE, PeerConfig, UpdateChannel, codec};
+use warren_proto::{
+    AgentConfig, DEFAULT_KEEPALIVE, Ipv4Cidr, PeerConfig, PeerRoute, SubnetRoute, UpdateChannel, codec,
+};
 
 /// A device counts as online if it completed a handshake this recently.
 /// Agents send a keepalive every 25 s, and WireGuard re-handshakes on the
@@ -38,6 +43,8 @@ pub struct Snapshot {
     pub roles: HashMap<String, Vec<String>>,
     /// Devices by id.
     pub devices: HashMap<i64, Device>,
+    /// Configured subnet routes per device, sorted canonically by CIDR then id.
+    pub device_routes: HashMap<i64, Vec<DeviceRoute>>,
     /// Device groups by id.
     pub groups: HashMap<i64, DeviceGroup>,
     /// Sorted group ids per device.
@@ -139,12 +146,33 @@ pub struct AppState {
     lan_reports: RwLock<HashMap<i64, LanReport>>,
 }
 
+/// A configured subnet route as returned by the admin API.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceRouteView {
+    /// Stored route fields.
+    #[serde(flatten)]
+    pub route: DeviceRoute,
+    /// Whether the route is currently active (`device.enabled && device.gateway_enabled && route.enabled` on a gateway-eligible agent).
+    pub active: bool,
+}
+
+impl DeviceRouteView {
+    /// Combines a stored route with its owning device to compute whether it is active.
+    #[must_use]
+    pub fn from_parts(device: &Device, route: DeviceRoute) -> Self {
+        let active = device.enabled && device.gateway_enabled && route.enabled && is_gateway_eligible_device(device);
+        Self { route, active }
+    }
+}
+
 /// Device fields plus live tunnel state, as the API shows them.
 #[derive(Serialize)]
 pub struct DeviceView {
     /// Stored fields.
     #[serde(flatten)]
     pub device: Device,
+    /// Configured subnet routes on this device.
+    pub routes: Vec<DeviceRouteView>,
     /// Number of active device pairs for which the hub requires end-to-end encryption.
     pub e2ee_peer_count: usize,
     /// Latest stable release for a device running the agent.
@@ -245,6 +273,14 @@ impl AppState {
             group_devices.entry(group_id).or_default().push(device_id);
         }
 
+        let mut device_routes: HashMap<i64, Vec<DeviceRoute>> = HashMap::new();
+        for route in rows.all_device_routes {
+            device_routes.entry(route.device_id).or_default().push(route);
+        }
+        for routes in device_routes.values_mut() {
+            routes.sort_by_key(|r| (r.cidr.parse::<Ipv4Cidr>().ok(), r.id));
+        }
+
         let mut peers = Vec::new();
         let mut nodes = Vec::new();
         let mut device_by_ip = HashMap::new();
@@ -273,6 +309,7 @@ impl AppState {
             users,
             roles,
             devices,
+            device_routes,
             groups,
             device_groups,
             group_devices,
@@ -337,17 +374,55 @@ impl AppState {
     }
 
     /// The desired tunnel state for one E2EE agent, as served over its control channel.
-    pub(crate) fn encrypted_config(&self, snap: &Snapshot, d: &Device, secret: [u8; 32]) -> AgentConfig {
+    pub(crate) fn encrypted_config(
+        &self,
+        snap: &Snapshot,
+        d: &Device,
+        secret: [u8; 32],
+        subnets_capable: bool,
+    ) -> AgentConfig {
         let mut cfg = self.build_agent_config(d);
+        let overlay = self.network.cidr();
+        if subnets_capable
+            && d.enabled
+            && d.gateway_enabled
+            && is_gateway_eligible_device(d)
+            && let Some(routes) = snap.device_routes.get(&d.id)
+        {
+            for r in routes.iter().filter(|r| r.enabled) {
+                let Ok(cidr) = Ipv4Cidr::parse_subnet(&r.cidr) else { continue };
+                if cidr.overlaps(overlay) {
+                    continue;
+                }
+                cfg.gateway_routes.push(SubnetRoute { cidr, label: r.label.clone() });
+            }
+        }
         let direct = self.direct_lan_endpoints(snap, d);
         let mut peers = Vec::new();
+        let mut peer_routes = Vec::new();
         for other in snap.device_by_ip.values().filter(|&&id| id != d.id).filter_map(|id| snap.devices.get(id)) {
             let ip = other.address;
             if snap.acl.e2ee.contains(&(d.address, ip)) {
+                let mut allowed_ips = vec![format!("{ip}/32")];
+                if subnets_capable
+                    && other.enabled
+                    && other.gateway_enabled
+                    && is_gateway_eligible_device(other)
+                    && let Some(routes) = snap.device_routes.get(&other.id)
+                {
+                    for r in routes.iter().filter(|r| r.enabled) {
+                        let Ok(cidr) = Ipv4Cidr::parse_subnet(&r.cidr) else { continue };
+                        if cidr.overlaps(overlay) {
+                            continue;
+                        }
+                        allowed_ips.push(cidr.to_string());
+                        peer_routes.push(PeerRoute { gateway: ip, cidr, label: r.label.clone() });
+                    }
+                }
                 peers.push(PeerConfig {
                     public_key: other.public_key.clone(),
                     endpoint: direct.get(&ip).cloned().unwrap_or_default(),
-                    allowed_ips: vec![format!("{ip}/32")],
+                    allowed_ips,
                     // The shared relay binding and direct probes maintain NAT.
                     // Let the first application sender initiate the WireGuard handshake.
                     keepalive: 0,
@@ -355,7 +430,9 @@ impl AppState {
             }
         }
         peers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
-        cfg.relay = Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers });
+        peer_routes.sort();
+        cfg.relay =
+            Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, routes: peer_routes });
         cfg.version = 0;
         cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
         cfg
@@ -380,6 +457,7 @@ impl AppState {
                 keepalive: DEFAULT_KEEPALIVE,
             }],
             relay: None,
+            gateway_routes: Vec::new(),
             update: String::new(),
             update_generation: None,
         };
@@ -459,7 +537,8 @@ impl AppState {
         s.last_handshake.is_some_and(|t| now() - t <= ONLINE_WINDOW)
     }
 
-    /// Records changed metadata. Version and consent changes take effect immediately.
+    /// Records changed metadata. Version, consent, and gateway opt-in changes take effect immediately.
+    #[expect(clippy::too_many_arguments, reason = "records all agent poll metadata in one report")]
     pub fn record_agent_report(
         &self,
         device: i64,
@@ -468,22 +547,57 @@ impl AppState {
         version: &str,
         remote_updates: Option<(bool, Option<&str>)>,
         update_channel: Option<UpdateChannel>,
+        gateway_enabled: bool,
     ) {
-        let update_fields = format!("\n{version}\n{remote_updates:?}\n{update_channel:?}");
+        let update_fields = format!(
+            "\n{version}\n{remote_updates:?}\n{update_channel:?}\n{gateway_enabled}\n{}",
+            is_gateway_eligible_os(os)
+        );
         let fingerprint = format!("{hostname}\n{os}{update_fields}");
         let t = now();
-        let mut reports = lock(&self.agent_reports);
-        if reports
-            .get(&device)
-            .is_some_and(|(last, fp)| fp == &fingerprint || (t - last < 600 && fp.ends_with(&update_fields)))
-        {
-            return;
-        }
-        match self.db.device_report(device, hostname, os, version, remote_updates, update_channel) {
-            Ok(()) => {
-                reports.insert(device, (t, fingerprint));
+        let gateway_changed = {
+            let mut reports = lock(&self.agent_reports);
+            if reports
+                .get(&device)
+                .is_some_and(|(last, fp)| fp == &fingerprint || (t - last < 600 && fp.ends_with(&update_fields)))
+            {
+                return;
             }
-            Err(e) => tracing::warn!(error = %e, "recording agent details"),
+            match self.db.device_report(device, hostname, os, version, remote_updates, update_channel, gateway_enabled)
+            {
+                Ok(changed) => {
+                    reports.insert(device, (t, fingerprint));
+                    changed
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "recording agent details");
+                    false
+                }
+            }
+        };
+        if gateway_changed && let Err(e) = self.rebuild() {
+            tracing::warn!(error = %e, "reloading state after gateway opt-in change");
+        }
+    }
+
+    /// Records a local gateway opt-in update when an agent polls without full metadata.
+    pub fn record_gateway_enabled(&self, device: i64, gateway_enabled: bool) {
+        let gateway_changed = {
+            let mut reports = lock(&self.agent_reports);
+            match self.db.set_device_gateway_enabled(device, gateway_enabled) {
+                Ok(true) => {
+                    reports.remove(&device);
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    tracing::warn!(error = %e, "recording gateway opt-in state");
+                    false
+                }
+            }
+        };
+        if gateway_changed && let Err(e) = self.rebuild() {
+            tracing::warn!(error = %e, "reloading state after gateway opt-in change");
         }
     }
 
@@ -520,7 +634,13 @@ impl AppState {
         let agent_outdated = agent_latest_version
             .as_ref()
             .is_some_and(|version| warren_proto::is_update_available(d.update_channel, version, &d.agent_version));
+        let routes = snap
+            .device_routes
+            .get(&d.id)
+            .map(|list| list.iter().map(|r| DeviceRouteView::from_parts(d, r.clone())).collect())
+            .unwrap_or_default();
         DeviceView {
+            routes,
             e2ee_peer_count: snap
                 .acl
                 .e2ee
@@ -753,5 +873,53 @@ mod tests {
         state.rebuild().unwrap();
         let installed = lock(&state.relay).installed.clone().unwrap();
         assert!(Arc::ptr_eq(&installed, &acl_snap) && !installed.same_hub_policy(&state.snapshot()));
+    }
+
+    #[test]
+    fn encrypted_config_and_route_view_suppress_ineligible_os_even_if_gateway_flag_set() {
+        let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
+        let certs = Arc::new(
+            CertStore::new(
+                crate::config::TlsMode::SelfSigned,
+                std::path::PathBuf::new(),
+                config.admin_host(),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let state = AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None);
+        let user = state.db.create_user("alice", "unused", "user").unwrap();
+        let key = |b| codec::encode_key(&x25519_dalek::x25519([b; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
+        let mac_id = state.db.create_device(user.id, "mac", &key(4), Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let peer_id = state.db.create_device(user.id, "peer", &key(5), Ipv4Addr::new(10, 77, 0, 3)).unwrap();
+        let route =
+            state.db.create_device_route(mac_id, "192.168.90.0/24", "Staged", true, state.network.cidr()).unwrap();
+        state.rebuild().unwrap();
+
+        // Simulate a snapshot with an ineligible OS and a stale `gateway_enabled = true`.
+        let mut snap = Snapshot {
+            devices: state.snapshot().devices.clone(),
+            device_routes: state.snapshot().device_routes.clone(),
+            device_by_ip: state.snapshot().device_by_ip.clone(),
+            acl: state.snapshot().acl.clone(),
+            ..Snapshot::default()
+        };
+        let mac = snap.devices.get_mut(&mac_id).unwrap();
+        mac.os = "macos-aarch64".to_string();
+        mac.gateway_enabled = true;
+        let mac_copy = mac.clone();
+        let peer = snap.devices.get(&peer_id).unwrap().clone();
+
+        assert!(!DeviceRouteView::from_parts(&mac_copy, route).active);
+
+        let mac_cfg = state.encrypted_config(&snap, &mac_copy, [9; 32], true);
+        assert_eq!(mac_cfg.gateway_routes, []);
+
+        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], true);
+        let relay = peer_cfg.relay.as_ref().unwrap();
+        assert_eq!(relay.routes, []);
+        assert_eq!(relay.peers.len(), 1);
+        assert_eq!(relay.peers[0].allowed_ips, ["10.77.0.2/32"]);
     }
 }

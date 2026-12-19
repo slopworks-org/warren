@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
 #[cfg(target_os = "linux")]
@@ -30,12 +30,42 @@ mod uapi;
 pub type Key = [u8; 32];
 
 /// An IP network: address plus prefix length.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AllowedIp {
     /// Network or host address.
     pub addr: IpAddr,
     /// Prefix length in bits.
     pub cidr: u8,
+}
+
+impl AllowedIp {
+    /// Returns this prefix with all host bits cleared.
+    #[must_use]
+    pub fn network(self) -> Self {
+        let addr = match self.addr {
+            IpAddr::V4(v) => {
+                let mask = if self.cidr == 0 {
+                    0
+                } else if self.cidr >= 32 {
+                    u32::MAX
+                } else {
+                    !0u32 << (32 - self.cidr)
+                };
+                IpAddr::V4(Ipv4Addr::from(u32::from(v) & mask))
+            }
+            IpAddr::V6(v) => {
+                let mask = if self.cidr == 0 {
+                    0
+                } else if self.cidr >= 128 {
+                    u128::MAX
+                } else {
+                    !0u128 << (128 - self.cidr)
+                };
+                IpAddr::V6(Ipv6Addr::from(u128::from(v) & mask))
+            }
+        };
+        Self { addr, cidr: self.cidr }
+    }
 }
 
 /// Why a string is not a valid [`AllowedIp`].
@@ -389,6 +419,21 @@ interface_operations! {
         /// When the interface or the address does not exist.
         fn del_address(addr: AllowedIp) -> () => "removing address from";
 
+        /// Lists static routes through the interface and their preferred IPv4 source on Linux.
+        ///
+        /// Excludes kernel-generated connected interface routes.
+        ///
+        /// # Errors
+        /// When the routing table cannot be read.
+        fn routes() -> BTreeMap<AllowedIp, Option<Ipv4Addr>> => "reading routes on";
+
+        /// Installs or removes a static route for `prefix` through the interface, using `source` locally.
+        /// Removing a route that is already absent succeeds.
+        ///
+        /// # Errors
+        /// When the interface is absent or the operating system rejects the route.
+        fn set_route(prefix: AllowedIp, source: IpAddr, present: bool) -> () => "updating route on";
+
         /// Lists static IPv4 host routes through the interface and their preferred source on Linux.
         ///
         /// # Errors
@@ -469,5 +514,10 @@ mod tests {
         assert_eq!("fd00::/8".parse::<AllowedIp>().unwrap().cidr, 8);
         assert_eq!("10.0.0.1/33".parse::<AllowedIp>(), Err(ParseAllowedIpError::Prefix("33".into())));
         assert!(matches!("x/1".parse::<AllowedIp>(), Err(ParseAllowedIpError::Address(_))));
+        assert_eq!("10.77.0.5/16".parse::<AllowedIp>().unwrap().network().to_string(), "10.77.0.0/16");
+        assert_eq!("10.77.0.5/0".parse::<AllowedIp>().unwrap().network().to_string(), "0.0.0.0/0");
+        assert_eq!("10.77.0.5/32".parse::<AllowedIp>().unwrap().network().to_string(), "10.77.0.5/32");
+        assert_eq!("fd00::1:2/112".parse::<AllowedIp>().unwrap().network().to_string(), "fd00::1:0/112");
+        assert_eq!("fd00::1:2/0".parse::<AllowedIp>().unwrap().network().to_string(), "::/0");
     }
 }

@@ -62,6 +62,7 @@ const IPS_PER_MSG: usize = 512;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const RT_SCOPE_UNIVERSE: u8 = 0;
 const RTM_SETLINK: u16 = 19;
 const IFLA_AF_SPEC: u16 = 26;
 const IFLA_INET_CONF: u16 = 1;
@@ -383,45 +384,76 @@ pub fn del_address(index: u32, a: AllowedIp) -> io::Result<()> {
     s.request(m, RTM_DELADDR, 0).map(drop)
 }
 
-fn host_route_header(destination: IpAddr) -> [u8; 12] {
+fn route_header(prefix: AllowedIp) -> [u8; 12] {
     let mut header = [0; 12];
-    header[0] = u8::try_from(family(&destination)).unwrap_or_default();
-    header[1] = if destination.is_ipv4() { 32 } else { 128 };
-    header[4..8].copy_from_slice(&[libc::RT_TABLE_MAIN, libc::RTPROT_STATIC, libc::RT_SCOPE_LINK, libc::RTN_UNICAST]);
+    let fam = family(&prefix.addr);
+    let scope = if fam == AF_INET { libc::RT_SCOPE_LINK } else { RT_SCOPE_UNIVERSE };
+    header[0] = u8::try_from(fam).unwrap_or_default();
+    header[1] = prefix.cidr;
+    header[4..8].copy_from_slice(&[libc::RT_TABLE_MAIN, libc::RTPROT_STATIC, scope, libc::RTN_UNICAST]);
     header
 }
 
-pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
-    let header = host_route_header(Ipv4Addr::UNSPECIFIED.into());
-    let mut query = [0; 12];
-    query[0] = header[0];
-    let routes = Socket::open(libc::NETLINK_ROUTE)?.request(Msg::new(&query), libc::RTM_GETROUTE, NLM_F_DUMP)?;
-    let mut ips = BTreeMap::new();
-    for r in routes {
-        let Some(attrs) = r.get(12..) else { continue };
-        if r[..8] == header[..8]
-            && Attrs(attrs).any(|(t, v)| t == libc::RTA_OIF && ne_u32(v) == Some(index))
-            && let Some(IpAddr::V4(ip)) = Attrs(attrs).find(|(t, _)| *t == libc::RTA_DST).and_then(|(_, v)| ip_from(v))
-        {
-            let prefsrc = Attrs(attrs).find(|(t, _)| *t == libc::RTA_PREFSRC).and_then(|(_, v)| ip_from(v)).and_then(
-                |ip| match ip {
-                    IpAddr::V4(v4) => Some(v4),
-                    IpAddr::V6(_) => None,
-                },
-            );
-            ips.insert(ip, prefsrc);
-        }
-    }
-    Ok(ips)
-}
-
-pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
-    let mut socket = Socket::open(libc::NETLINK_ROUTE)?;
-    let mut msg = Msg::new(&host_route_header(destination));
-    msg.attr(libc::RTA_DST, &ip_bytes(&destination)).attr(libc::RTA_OIF, &index.to_ne_bytes());
+fn route_message(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -> Msg {
+    let prefix = prefix.network();
+    let mut msg = Msg::new(&route_header(prefix));
+    msg.attr(libc::RTA_DST, &ip_bytes(&prefix.addr)).attr(libc::RTA_OIF, &index.to_ne_bytes());
     if present {
         msg.attr(libc::RTA_PREFSRC, &ip_bytes(&source));
     }
+    msg
+}
+
+fn parse_route_reply(reply: &[u8], index: u32) -> Option<(AllowedIp, Option<Ipv4Addr>)> {
+    let attrs = reply.get(12..)?;
+    let fam = u16::from(reply[0]);
+    let expected_scope = match fam {
+        AF_INET => libc::RT_SCOPE_LINK,
+        AF_INET6 => RT_SCOPE_UNIVERSE,
+        _ => return None,
+    };
+    if reply[2] != 0
+        || reply[3] != 0
+        || reply[4..8] != [libc::RT_TABLE_MAIN, libc::RTPROT_STATIC, expected_scope, libc::RTN_UNICAST]
+    {
+        return None;
+    }
+    let dst_len = reply[1];
+    let valid_len = match fam {
+        AF_INET => (1..=32).contains(&dst_len),
+        AF_INET6 => (1..=128).contains(&dst_len),
+        _ => false,
+    };
+    if !valid_len || !Attrs(attrs).any(|(t, v)| t == libc::RTA_OIF && ne_u32(v) == Some(index)) {
+        return None;
+    }
+    let dst = Attrs(attrs).find(|(t, _)| *t == libc::RTA_DST).and_then(|(_, v)| ip_from(v))?;
+    if (fam == AF_INET) != dst.is_ipv4() {
+        return None;
+    }
+    let prefsrc =
+        Attrs(attrs).find(|(t, _)| *t == libc::RTA_PREFSRC).and_then(|(_, v)| ip_from(v)).and_then(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        });
+    Some((AllowedIp { addr: dst, cidr: dst_len }.network(), prefsrc))
+}
+
+pub fn routes(index: u32) -> io::Result<BTreeMap<AllowedIp, Option<Ipv4Addr>>> {
+    let replies = Socket::open(libc::NETLINK_ROUTE)?.request(Msg::new(&[0; 12]), libc::RTM_GETROUTE, NLM_F_DUMP)?;
+    Ok(replies.iter().filter_map(|r| parse_route_reply(r, index)).collect())
+}
+
+pub fn set_route(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -> io::Result<()> {
+    let max = if prefix.addr.is_ipv4() { 32 } else { 128 };
+    if prefix.cidr == 0 || prefix.cidr > max {
+        return Err(invalid("invalid route prefix length"));
+    }
+    if present && prefix.addr.is_ipv4() != source.is_ipv4() {
+        return Err(invalid("route destination and source address family mismatch"));
+    }
+    let mut socket = Socket::open(libc::NETLINK_ROUTE)?;
+    let msg = route_message(index, prefix, source, present);
     let result = socket.request(
         msg,
         if present { libc::RTM_NEWROUTE } else { libc::RTM_DELROUTE },
@@ -431,6 +463,21 @@ pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool
         Err(e) if !present && e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         other => other.map(drop),
     }
+}
+
+pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
+    Ok(routes(index)?
+        .into_iter()
+        .filter_map(|(prefix, src)| match prefix {
+            AllowedIp { addr: IpAddr::V4(ip), cidr: 32 } => Some((ip, src)),
+            _ => None,
+        })
+        .collect())
+}
+
+pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
+    let cidr = if destination.is_ipv4() { 32 } else { 128 };
+    set_route(index, AllowedIp { addr: destination, cidr }, source, present)
 }
 
 fn genl_header(cmd: u8) -> [u8; 4] {
@@ -764,5 +811,50 @@ mod tests {
         assert_eq!(conf[0].0, IFLA_INET_CONF);
         let devconf: Vec<_> = Attrs(conf[0].1).collect();
         assert_eq!(devconf, vec![(IPV4_DEVCONF_FORWARDING, &0i32.to_ne_bytes()[..])]);
+    }
+
+    #[test]
+    fn route_message_masks_host_bits_and_parses_static_ipv4_and_ipv6_replies() {
+        let src = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2));
+        let subnet: AllowedIp = "192.168.10.99/24".parse().unwrap();
+        let add = route_message(9, subnet, src, true).finish(libc::RTM_NEWROUTE, 0, 1).unwrap();
+        let payload = &add[NLMSG_HDR_LEN..];
+        assert_eq!(payload[0], u8::try_from(AF_INET).unwrap());
+        assert_eq!(payload[1], 24);
+        assert_eq!(payload[6], libc::RT_SCOPE_LINK);
+        assert_eq!(
+            parse_route_reply(payload, 9),
+            Some(("192.168.10.0/24".parse().unwrap(), Some(Ipv4Addr::new(10, 77, 0, 2))))
+        );
+        assert_eq!(parse_route_reply(payload, 10), None);
+
+        let mut wrong_v4_scope = payload.to_vec();
+        wrong_v4_scope[6] = RT_SCOPE_UNIVERSE;
+        assert_eq!(parse_route_reply(&wrong_v4_scope, 9), None);
+
+        // Deleting omits RTA_PREFSRC.
+        let del = route_message(9, subnet, src, false).finish(libc::RTM_DELROUTE, 0, 2).unwrap();
+        assert_eq!(parse_route_reply(&del[NLMSG_HDR_LEN..], 9), Some(("192.168.10.0/24".parse().unwrap(), None)));
+
+        // Kernel-generated connected routes (RTPROT_KERNEL) and default routes (dst_len == 0) are excluded.
+        let mut kernel = payload.to_vec();
+        kernel[5] = libc::RTPROT_KERNEL;
+        assert_eq!(parse_route_reply(&kernel, 9), None);
+
+        let mut default_route = payload.to_vec();
+        default_route[1] = 0;
+        assert_eq!(parse_route_reply(&default_route, 9), None);
+
+        // IPv6 subnet route round-trip uses RT_SCOPE_UNIVERSE (matching rt6_fill_node).
+        let v6_prefix: AllowedIp = "fd00:1234::99/48".parse().unwrap();
+        let v6_src: IpAddr = "fd00::2".parse().unwrap();
+        let v6 = route_message(9, v6_prefix, v6_src, true).finish(libc::RTM_NEWROUTE, 0, 3).unwrap();
+        let v6_payload = &v6[NLMSG_HDR_LEN..];
+        assert_eq!(v6_payload[6], RT_SCOPE_UNIVERSE);
+        assert_eq!(parse_route_reply(v6_payload, 9), Some(("fd00:1234::/48".parse().unwrap(), None)));
+
+        let mut wrong_v6_scope = v6_payload.to_vec();
+        wrong_v6_scope[6] = libc::RT_SCOPE_LINK;
+        assert_eq!(parse_route_reply(&wrong_v6_scope, 9), None);
     }
 }

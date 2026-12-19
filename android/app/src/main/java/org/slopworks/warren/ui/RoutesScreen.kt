@@ -18,11 +18,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,6 +34,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -44,6 +47,8 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -55,8 +60,15 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 @Composable
-internal fun RoutesScreen(routes: WarrenRoutes, onBack: () -> Unit) {
-    val peers = (routes as? WarrenRoutes.Ready)?.peers.orEmpty()
+internal fun RoutesScreen(
+    routes: WarrenRoutes,
+    acceptExternalRoutes: Boolean,
+    onAction: (WarrenAction) -> Unit,
+    onBack: () -> Unit,
+) {
+    val ready = routes as? WarrenRoutes.Ready
+    val peers = ready?.peers.orEmpty()
+    val externalRoutes = ready?.externalRoutes.orEmpty()
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(routes) {
         if (routes != WarrenRoutes.Loading && peers.none { it.id == expandedId && it.path != WarrenPath.UNAVAILABLE }) {
@@ -72,11 +84,29 @@ internal fun RoutesScreen(routes: WarrenRoutes, onBack: () -> Unit) {
             item {
                 Text(
                     stringResource(R.string.warren_ui_routes),
-                    Modifier.padding(start = 5.dp, top = 16.dp, bottom = 20.dp).semantics { heading() },
+                    Modifier.padding(start = 5.dp, top = 16.dp, bottom = 14.dp).semantics { heading() },
                     style = MaterialTheme.typography.headlineLarge,
                 )
             }
-            if (peers.isEmpty()) {
+            item {
+                ExternalRoutesToggleCard(
+                    checked = acceptExternalRoutes,
+                    onCheckedChange = { enabled ->
+                        onAction(if (enabled) WarrenAction.ENABLE_EXTERNAL_ROUTES else WarrenAction.DISABLE_EXTERNAL_ROUTES)
+                    },
+                )
+            }
+            if (externalRoutes.isNotEmpty()) {
+                item {
+                    SectionHeading(stringResource(R.string.warren_ui_external_routes))
+                }
+                itemsIndexed(externalRoutes, key = { _, route -> "ext:${route.id}" }) { index, route ->
+                    val top = if (index == 0) 26.dp else 7.dp
+                    val bottom = if (index == externalRoutes.lastIndex) 26.dp else 7.dp
+                    ExternalRouteCard(route, RoundedCornerShape(top, top, bottom, bottom))
+                }
+            }
+            if (peers.isEmpty() && externalRoutes.isEmpty()) {
                 item {
                     val message = when (routes) {
                         WarrenRoutes.Loading -> R.string.warren_ui_routes_loading
@@ -85,9 +115,13 @@ internal fun RoutesScreen(routes: WarrenRoutes, onBack: () -> Unit) {
                     }
                     Text(
                         stringResource(message),
-                        Modifier.padding(horizontal = 5.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        Modifier.padding(start = 5.dp, end = 5.dp, top = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            } else if (peers.isNotEmpty() && externalRoutes.isNotEmpty()) {
+                item {
+                    SectionHeading(stringResource(R.string.warren_ui_devices))
                 }
             }
             itemsIndexed(peers, key = { _, peer -> peer.id }) { index, peer ->
@@ -97,6 +131,117 @@ internal fun RoutesScreen(routes: WarrenRoutes, onBack: () -> Unit) {
                 PeerCard(peer, expanded, RoundedCornerShape(top, top, bottom, bottom)) {
                     expandedId = if (expanded) null else peer.id
                 }
+            }
+            item {
+                Box(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeading(title: String) {
+    Text(
+        title,
+        Modifier.padding(start = 5.dp, top = 14.dp, bottom = 4.dp).semantics { heading() },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.titleSmall,
+    )
+}
+
+@Composable
+private fun ExternalRoutesToggleCard(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(24.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .clip(shape)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
+        shape = shape,
+        color = colors.surfaceContainer,
+        contentColor = colors.onSurface,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(stringResource(R.string.warren_ui_accept_external_routes), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(R.string.warren_ui_accept_external_routes_detail),
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.clearAndSetSemantics {},
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExternalRouteCard(route: WarrenExternalRoute, shape: Shape) {
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val (tileColor, iconTint) = when (route.status) {
+        WarrenExternalRouteStatus.ACTIVE ->
+            colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) to colors.primary
+        WarrenExternalRouteStatus.OPTED_OUT ->
+            colors.surfaceContainerHigh to colors.onSurfaceVariant
+        WarrenExternalRouteStatus.LOCAL_CONFLICT ->
+            colors.errorContainer to colors.onErrorContainer
+    }
+    val gatewayDisplay = if (route.gatewayName != null) {
+        stringResource(R.string.warren_ui_external_route_gateway_named, route.gatewayName, route.gatewayAddress)
+    } else {
+        route.gatewayAddress
+    }
+    val viaGateway = stringResource(R.string.warren_ui_external_route_via, gatewayDisplay)
+    val subtitle = if (route.label != null) {
+        stringResource(R.string.warren_ui_route_detail, route.cidr, viaGateway)
+    } else {
+        viaGateway
+    }
+    val pathRes = when (route.path) {
+        WarrenPath.DIRECT -> R.string.warren_ui_direct
+        WarrenPath.DIRECT_WIFI -> R.string.warren_ui_direct_wifi
+        WarrenPath.RELAY -> R.string.warren_ui_blind_relay
+        WarrenPath.UNAVAILABLE -> R.string.warren_ui_path_unavailable
+    }
+    val statusText = when (route.status) {
+        WarrenExternalRouteStatus.ACTIVE -> {
+            val e2eePath = stringResource(R.string.warren_ui_e2ee_path, stringResource(pathRes))
+            stringResource(R.string.warren_ui_route_detail, stringResource(R.string.warren_ui_external_route_active), e2eePath)
+        }
+        WarrenExternalRouteStatus.OPTED_OUT -> stringResource(R.string.warren_ui_external_route_opted_out)
+        WarrenExternalRouteStatus.LOCAL_CONFLICT -> stringResource(R.string.warren_ui_external_route_conflict)
+    }
+    val statusColor = when (route.status) {
+        WarrenExternalRouteStatus.ACTIVE -> colors.primary
+        WarrenExternalRouteStatus.OPTED_OUT -> colors.onSurfaceVariant
+        WarrenExternalRouteStatus.LOCAL_CONFLICT -> colors.error
+    }
+
+    Surface(shape = shape, color = colors.surfaceContainer, contentColor = colors.onSurface) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(13.dp), color = tileColor, contentColor = iconTint) {
+                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
+                    WarrenIcon(R.drawable.warren_ui_lan, Modifier.size(21.dp))
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(route.label ?: route.cidr, style = MaterialTheme.typography.titleMedium)
+                Text(subtitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

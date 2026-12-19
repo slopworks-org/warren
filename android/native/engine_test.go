@@ -493,3 +493,224 @@ func TestDeniedForwardingLeavesOnlyHubControlAndDiscardsOldLANLease(t *testing.T
 	lab.rejectLAN(t, 0)
 	lab.send(t, 0, 3, true)
 }
+
+func TestSubnetRoutesMultiGatewayIsolationAndFailClosed(t *testing.T) {
+	var elapsed atomic.Int64
+	elapsed.Store(int64(time.Second))
+	now := func() time.Duration { return time.Duration(elapsed.Load()) }
+
+	const (
+		clientIP   = 0x0a4d0002 // 10.77.0.2
+		gw1IP      = 0x0a4d0003 // 10.77.0.3
+		gw2IP      = 0x0a4d0004 // 10.77.0.4
+		controlIP  = 0x0a4d0001 // 10.77.0.1
+		hubPeerIP  = 0x0a4d0063 // 10.77.0.99
+		gw1HostIP  = 0xc0a80a32 // 192.168.10.50 (in 192.168.10.0/24)
+		gw2NetHost = 0xac140509 // 172.20.5.9    (in 172.20.0.0/16)
+		gw2Host32  = 0xc0a81405 // 192.168.20.5  (192.168.20.5/32)
+	)
+
+	// Hub device so we can verify non-subnet traffic routes to hub and subnet traffic never leaks.
+	hubTun := memory()
+	hubPort := newPort(hubTun)
+	hubPort.fromPeer = func([]byte) bool { return true }
+	hub := device.NewDevice(hubPort, conn.NewStdNetBind(), device.NewLogger(device.LogLevelSilent, ""))
+	t.Cleanup(hub.Close)
+	requireOK(t, hub.Up())
+	hubSecret, hubPublic := keys(t)
+
+	// Client engine under test.
+	clientTun := memory()
+	client, err := newEngine(clientTun, clientIP, controlIP, 7180, now)
+	requireOK(t, err)
+	client.setForwarding(true)
+	t.Cleanup(client.close)
+
+	clientSecret, clientPublic := keys(t)
+	requireOK(t, client.hub.IpcSet(uapi(clientSecret, hubPublic, listen(t, hub), "10.77.0.0/16")))
+	requireOK(t, hub.IpcSet(fmt.Sprintf("private_key=%s\npublic_key=%s\nendpoint=%s\nallowed_ip=10.77.0.2/32\n",
+		hubSecret, clientPublic, listen(t, client.hub))))
+
+	// Two gateway engines sharing the same blind relay.
+	gw1Secret, gw1Public := keys(t)
+	gw2Secret, gw2Public := keys(t)
+	relayKeys := map[uint32][]byte{
+		clientIP: make([]byte, 32),
+		gw1IP:    make([]byte, 32),
+		gw2IP:    make([]byte, 32),
+	}
+	for i := range 32 {
+		relayKeys[clientIP][i] = 1
+		relayKeys[gw1IP][i] = 2
+		relayKeys[gw2IP][i] = 3
+	}
+	relayAddr, bound, _ := testBlindRelay(t, relayKeys)
+
+	makeGateway := func(gwIP uint32, gwSecret string) (*memoryTun, *device.Device, *relayBind) {
+		gtun := memory()
+		var dummy engine
+		dummy.forwarding = true
+		dummy.lease = time.Hour
+		dummy.elapsed = now
+		rb := &relayBind{Bind: conn.NewStdNetBind(), mu: &dummy.mu, ip: gwIP, elapsed: now, authorized: dummy.authorized}
+		dev := device.NewDevice(gtun, rb, device.NewLogger(device.LogLevelSilent, ""))
+		t.Cleanup(dev.Close)
+		requireOK(t, dev.Up())
+		gwUAPI := fmt.Sprintf("private_key=%s\nreplace_peers=true\npublic_key=%s\nendpoint=e2ee/10.77.0.2\nallowed_ip=10.77.0.2/32\n",
+			gwSecret, clientPublic)
+		gwSpec := fmt.Sprintf("%s %x\n10.77.0.2 - %s", relayAddr, relayKeys[gwIP], clientPublic)
+		_, err := rb.configure(gwSpec, gwUAPI)
+		requireOK(t, err)
+		requireOK(t, dev.IpcSet(gwUAPI))
+		return gtun, dev, rb
+	}
+
+	gw1Tun, _, gw1Bind := makeGateway(gw1IP, gw1Secret)
+	gw2Tun, _, gw2Bind := makeGateway(gw2IP, gw2Secret)
+
+	clientUAPI := func(includeGW1Subnet bool) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "private_key=%s\nreplace_peers=true\n", clientSecret)
+		fmt.Fprintf(&b, "public_key=%s\nendpoint=e2ee/10.77.0.3\nallowed_ip=10.77.0.3/32\n", gw1Public)
+		if includeGW1Subnet {
+			b.WriteString("allowed_ip=192.168.10.0/24\n")
+		}
+		fmt.Fprintf(&b, "public_key=%s\nendpoint=e2ee/10.77.0.4\nallowed_ip=10.77.0.4/32\nallowed_ip=172.20.0.0/16\nallowed_ip=192.168.20.5/32\n",
+			gw2Public)
+		return b.String()
+	}
+	clientSpec := fmt.Sprintf("%s %x\n10.77.0.3 - %s\n10.77.0.4 - %s", relayAddr, relayKeys[clientIP], gw1Public, gw2Public)
+
+	deadline := now() + testAuthorizationTTL
+	requireOK(t, client.configurePeers(clientUAPI(true), "10.77.0.3\n10.77.0.4", clientSpec, deadline))
+
+	// Register all three peers on the blind relay.
+	await(t, 5*time.Second, func() bool {
+		client.sendProbes()
+		gw1Bind.mu.Lock()
+		gw1Bind.tick(now())
+		gw1Bind.mu.Unlock()
+		gw2Bind.mu.Lock()
+		gw2Bind.tick(now())
+		gw2Bind.mu.Unlock()
+		return bound.Load() == 3
+	})
+
+	// Outbound to GW1 subnet reaches GW1.
+	clientTun.read <- ipPacket(clientIP, gw1HostIP, 11)
+	expectPacket(t, gw1Tun.written, 11)
+
+	// Outbound to GW2 /16 and /32 subnets reaches GW2.
+	clientTun.read <- ipPacket(clientIP, gw2NetHost, 12)
+	expectPacket(t, gw2Tun.written, 12)
+	clientTun.read <- ipPacket(clientIP, gw2Host32, 13)
+	expectPacket(t, gw2Tun.written, 13)
+
+	// Return packets from external hosts behind both gateways reach client TUN.
+	gw1Tun.read <- ipPacket(gw1HostIP, clientIP, 21)
+	expectPacket(t, clientTun.written, 21)
+	gw2Tun.read <- ipPacket(gw2NetHost, clientIP, 22)
+	expectPacket(t, clientTun.written, 22)
+	gw2Tun.read <- ipPacket(gw2Host32, clientIP, 23)
+	expectPacket(t, clientTun.written, 23)
+
+	// Unpinned overlay IP still goes through hub.
+	clientTun.read <- ipPacket(clientIP, hubPeerIP, 30)
+	expectPacket(t, hubTun.written, 30)
+
+	// Anti-spoofing / hub isolation: hub cannot inject packets from pinned subnets
+	// and client cannot transmit pinned subnet traffic over hub.
+	if client.receiveHub(ipPacket(gw1HostIP, clientIP, 40)) ||
+		client.receiveHub(ipPacket(gw2NetHost, clientIP, 41)) ||
+		client.receiveHub(ipPacket(gw2Host32, clientIP, 42)) {
+		t.Fatal("hub was allowed to spoof a source IP in a pinned subnet")
+	}
+	if client.transmitHub(ipPacket(clientIP, gw1HostIP, 43)) ||
+		client.transmitHub(ipPacket(clientIP, gw2NetHost, 44)) ||
+		client.transmitHub(ipPacket(clientIP, gw2Host32, 45)) {
+		t.Fatal("pinned subnet traffic was allowed onto the hub path")
+	}
+	hubPort.enqueue(ipPacket(gw1HostIP, clientIP, 46))
+	select {
+	case <-clientTun.written:
+		t.Fatal("spoofed subnet packet from hub reached client TUN")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Lease expiry fails closed: neither LAN nor hub may carry pinned subnet traffic.
+	elapsed.Store(int64(deadline))
+	if client.transmitLAN(ipPacket(clientIP, gw1HostIP, 50)) ||
+		client.receiveLAN(ipPacket(gw1HostIP, clientIP, 51)) ||
+		client.transmitHub(ipPacket(clientIP, gw1HostIP, 52)) ||
+		client.receiveHub(ipPacket(gw1HostIP, clientIP, 53)) {
+		t.Fatal("expired lease allowed pinned subnet traffic")
+	}
+	clientTun.read <- ipPacket(clientIP, gw1HostIP, 54)
+	select {
+	case <-hubTun.written:
+		t.Fatal("expired subnet packet leaked to hub")
+	case <-gw1Tun.written:
+		t.Fatal("expired subnet packet reached gateway")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Clearing LAN during reload/loss holds pinned subnets closed so traffic cannot leak to hub.
+	requireOK(t, client.configurePeers("replace_peers=true\n", "", "", 0))
+	clientTun.read <- ipPacket(clientIP, gw2NetHost, 55)
+	select {
+	case <-hubTun.written:
+		t.Fatal("subnet packet leaked to hub while LAN was cleared")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Live config renewal removes GW1's subnet while retaining GW2's subnets.
+	renewed := now() + testAuthorizationTTL
+	requireOK(t, client.configurePeers(clientUAPI(false), "10.77.0.3\n10.77.0.4", clientSpec, renewed))
+	if client.receiveLAN(ipPacket(gw1HostIP, clientIP, 60)) {
+		t.Fatal("removed subnet route still accepted inbound packets")
+	}
+	clientTun.read <- ipPacket(clientIP, gw2NetHost, 61)
+	expectPacket(t, gw2Tun.written, 61)
+	gw2Tun.read <- ipPacket(gw2NetHost, clientIP, 62)
+	expectPacket(t, clientTun.written, 62)
+}
+
+func TestParseAndLookupSubnetsLongestPrefixAndValidation(t *testing.T) {
+	const (
+		gw1 = 0x0a4d0003
+		gw2 = 0x0a4d0004
+	)
+	pins := map[uint32]bool{gw1: true, gw2: true}
+	cfg := strings.Join([]string{
+		"private_key=" + strings.Repeat("11", 32),
+		"replace_peers=true",
+		"public_key=" + strings.Repeat("22", 32),
+		"endpoint=e2ee/10.77.0.3",
+		"allowed_ip=10.77.0.3/32",
+		"allowed_ip=10.50.0.0/16",
+		"public_key=" + strings.Repeat("33", 32),
+		"endpoint=e2ee/10.77.0.4",
+		"allowed_ip=10.77.0.4/32",
+		"allowed_ip=10.50.10.0/24",
+	}, "\n")
+	routes, err := parseSubnetRoutes(cfg, pins)
+	requireOK(t, err)
+	e := &engine{pinned: pins, subnets: routes}
+	if gw, ok := e.lookupSubnet(0x0a320a05); !ok || gw != gw2 {
+		t.Fatalf("expected /24 LPM match gw2, got %x (%v)", gw, ok)
+	}
+	if gw, ok := e.lookupSubnet(0x0a320b05); !ok || gw != gw1 {
+		t.Fatalf("expected /16 match gw1, got %x (%v)", gw, ok)
+	}
+	if _, ok := e.lookupSubnet(0x0a330001); ok {
+		t.Fatal("unexpected subnet match outside configured prefixes")
+	}
+
+	// Reject /7 and non-canonical CIDRs defensively.
+	for _, bad := range []string{"0.0.0.0/0", "10.0.0.0/7", "192.168.1.5/24"} {
+		badCfg := "public_key=" + strings.Repeat("22", 32) + "\nendpoint=e2ee/10.77.0.3\nallowed_ip=10.77.0.3/32\nallowed_ip=" + bad + "\n"
+		if _, err := parseSubnetRoutes(badCfg, pins); err == nil {
+			t.Fatalf("expected error for invalid subnet %s", bad)
+		}
+	}
+}

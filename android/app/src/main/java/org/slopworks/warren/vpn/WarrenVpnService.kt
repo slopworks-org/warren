@@ -259,7 +259,12 @@ internal class WarrenVpnService : VpnService() {
 
     private suspend fun runTunnel(current: Int, open: PendingIntent) {
         try {
-            val session = TunnelSession(this@WarrenVpnService, store, open) { value ->
+            val session = TunnelSession(
+                this@WarrenVpnService,
+                store,
+                open,
+                RoutePrefs.acceptExternalRoutes(this@WarrenVpnService),
+            ) { value ->
                 control.publishIfCurrent(current, value) { WarrenTile.requestUpdate(this@WarrenVpnService) }
             }
             var attempted = false

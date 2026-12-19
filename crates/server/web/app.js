@@ -403,8 +403,25 @@ function ownerSelect(users) {
   return select(users.map((u) => [u.id, u.username + (u.id === me.user.id ? ' (you)' : '')]), me.user.id);
 }
 
+function isGatewayEligible(d) {
+  if (d.kind !== 'agent') return false;
+  const os = (d.os || '').trim().toLowerCase();
+  if (!os) return true;
+  return os === 'linux' || os.startsWith('linux-') || os.startsWith('linux/')
+    || os === 'openwrt' || os.startsWith('openwrt-') || os.startsWith('openwrt/');
+}
+
+function routeStatus(device, r) {
+  if (!r.enabled) return { cls: 'badge plain', text: 'Disabled' };
+  if (r.active) return { cls: 'badge ok', text: 'Active' };
+  if (!isGatewayEligible(device)) return { cls: 'badge warn', text: 'Unsupported OS' };
+  if (!device.enabled) return { cls: 'badge warn', text: 'Device disabled' };
+  return { cls: 'badge warn', text: 'Pending opt-in' };
+}
+
 async function devicesPage(el) {
   const list = h('div', { class: 'panel' });
+  const routesSection = h('div');
   const groupsPanel = h('div', { class: 'panel' });
   let devices = [];
   let groups = [];
@@ -413,6 +430,7 @@ async function devicesPage(el) {
       h('div', {}, h('h1', { text: 'Devices' }), h('p', { class: 'lead', text: 'Machines connected to your Warren network.' })),
       h('button', { class: 'primary', text: 'Add device', onclick: () => addDeviceDialog(load) })),
     list,
+    routesSection,
     h('div', { class: 'head' },
       h('div', {}, h('h2', { text: 'Device groups' }),
         h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. A device can belong to multiple groups.' })),
@@ -480,10 +498,29 @@ async function devicesPage(el) {
           const subtitle = isAgent
             ? ['agent', d.os].filter(Boolean).join(' · ')
             : 'Manual WireGuard configs are no longer supported; re-enroll with an agent or the Warren Android app.';
+          const routes = d.routes || [];
+          const eligible = isGatewayEligible(d);
+          const hasPendingRoutes = eligible && !d.gateway_enabled && routes.some((r) => r.enabled);
+          const badges = [badge];
+          if (eligible && d.gateway_enabled) {
+            badges.push(h('span', { class: 'badge ok', text: 'Gateway',
+              title: 'Local gateway mode is enabled on this device.' }));
+          } else if (hasPendingRoutes) {
+            badges.push(h('span', { class: 'badge warn', text: 'Gateway pending',
+              title: 'Local opt-in required: run "warren routes --gateway on" on this device.' }));
+          }
+          const routeSummary = routes.length
+            ? h('div', { class: 'chips route-chips' }, routes.map((r) => {
+                const st = routeStatus(d, r);
+                const label = r.label ? `${r.cidr} · ${r.label}` : r.cidr;
+                return h('span', { class: st.cls + ' mono-chip', text: label, title: st.text });
+              }))
+            : null;
           return h('tr', {},
             h('td', {}, h('div', { text: d.name }),
-              badge,
-              h('div', { class: 'sub', text: subtitle })),
+              h('div', { class: 'chips' }, badges),
+              h('div', { class: 'sub', text: subtitle }),
+              routeSummary),
             h('td', {}, names.length
               ? h('div', { class: 'chips' }, names.map((g) => h('span', { class: 'badge plain', text: g.name })))
               : h('span', { class: 'sub', text: 'None (isolated)' })),
@@ -495,6 +532,7 @@ async function devicesPage(el) {
             h('td', { class: 'hide-sm', text: d.last_handshake ? '↓ ' + bytes(d.rx_bytes) + '  ↑ ' + bytes(d.tx_bytes) : '—' }),
             showOwner ? h('td', { class: 'hide-sm', text: d.owner }) : null,
             h('td', {}, h('div', { class: 'actions' },
+              (eligible || routes.length > 0) ? h('button', { class: 'small', text: 'Subnets', onclick: () => subnetsDialog(d, load) }) : null,
               h('button', { class: 'small', text: 'Groups', onclick: () => editDeviceGroups(d, groups, load) }),
               h('button', { class: 'small', text: 'Rename', onclick: () => renameDevice(d, load) }),
               isAgent ? h('button', { class: 'small', text: d.enabled ? 'Disable' : 'Enable', onclick: async () => {
@@ -508,6 +546,35 @@ async function devicesPage(el) {
                   load();
                 }) }))));
         })))));
+    }
+    const allRoutes = [];
+    for (const d of devices) {
+      for (const r of (d.routes || [])) allRoutes.push({ device: d, route: r });
+    }
+    if (allRoutes.length) {
+      routesSection.replaceChildren(
+        h('div', { class: 'head' },
+          h('div', {}, h('h2', { text: 'Active subnet routes' }),
+            h('p', { class: 'hint', text: 'External IPv4 subnets routed through gateway devices. Authorized peers receive a gateway’s active subnets.' }))),
+        h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {},
+            h('th', { text: 'CIDR' }),
+            h('th', { text: 'Label' }),
+            h('th', { text: 'Gateway' }),
+            h('th', { text: 'Status' }),
+            h('th'))),
+          h('tbody', {}, allRoutes.map(({ device: d, route: r }) => {
+            const st = routeStatus(d, r);
+            return h('tr', {},
+              h('td', { class: 'mono', text: r.cidr }),
+              h('td', { text: r.label || '—' }),
+              h('td', {}, d.name, ' ', h('span', { class: 'sub mono', text: d.address })),
+              h('td', {}, h('span', { class: st.cls, text: st.text })),
+              h('td', {}, h('div', { class: 'actions' },
+                (isGatewayEligible(d) || (d.routes || []).length > 0) ? h('button', { class: 'small', text: 'Subnets', onclick: () => subnetsDialog(d, load) }) : null)));
+          }))))));
+    } else {
+      routesSection.replaceChildren();
     }
     groupsPanel.replaceChildren(groups.length ? h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', { text: 'Group' }), h('th', { text: 'Devices' }),
@@ -533,6 +600,161 @@ async function devicesPage(el) {
   }
   await load();
   refreshTimer = setInterval(load, 10000);
+}
+
+function subnetsDialog(initialDevice, reload) {
+  let device = initialDevice;
+  let editingId = null;
+  const statusHost = h('div');
+  const listHost = h('div');
+  const errorEl = h('div', { class: 'error' });
+  const cidrInput = h('input', { required: true, class: 'mono', placeholder: '192.168.10.0/24' });
+  const labelInput = h('input', { maxlength: 64, placeholder: 'Office LAN (optional)' });
+  const enabledInput = h('input', { type: 'checkbox', checked: true });
+  const addBtn = h('button', { class: 'primary', type: 'submit', text: 'Add route' });
+  const addForm = h('form', { class: 'route-form' },
+    h('div', { class: 'row' },
+      field('Subnet CIDR', cidrInput, 'IPv4 CIDR (/8–/32), canonical network address.'),
+      field('Label', labelInput, 'Optional, up to 64 characters.')),
+    h('div', { class: 'route-form-foot' },
+      h('label', { class: 'check' }, enabledInput, 'Enabled'),
+      addBtn));
+
+  const close = () => { dlg.close(); dlg.remove(); };
+
+  async function refresh() {
+    const fresh = await attempt(() => api('GET', '/devices/' + device.id), errorEl);
+    if (fresh) device = fresh;
+    render();
+    reload();
+  }
+
+  function render() {
+    const eligible = isGatewayEligible(device);
+    addForm.hidden = !eligible;
+    statusHost.replaceChildren(!eligible
+      ? h('div', { class: 'notice warn', text: 'Only Linux and OpenWrt devices can act as subnet gateways. Existing routes are inactive and cannot be enabled on this device.' })
+      : device.gateway_enabled
+        ? h('div', { class: 'notice', text: 'Gateway mode is enabled locally on this device.' })
+        : h('div', { class: 'notice warn', text: 'Local opt-in required on this device before subnets become active: run "warren routes --gateway on" on the gateway.' }));
+    const routes = device.routes || [];
+    if (!routes.length) {
+      listHost.replaceChildren(h('div', { class: 'empty', text: 'No subnet routes configured on this device yet.' }));
+      return;
+    }
+    listHost.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {},
+        h('th', { text: 'CIDR' }),
+        h('th', { text: 'Label' }),
+        h('th', { text: 'Status' }),
+        h('th'))),
+      h('tbody', {}, routes.map((r) => {
+        const st = routeStatus(device, r);
+        let labelCell;
+        if (editingId === r.id) {
+          const input = h('input', { value: r.label, maxlength: 64, placeholder: 'Office LAN (optional)' });
+          const saveBtn = h('button', { class: 'small primary', type: 'button', text: 'Save', onclick: async () => {
+            errorEl.textContent = '';
+            saveBtn.disabled = true;
+            try {
+              await api('PATCH', `/devices/${device.id}/routes/${r.id}`, { label: input.value });
+              editingId = null;
+              await refresh();
+            } catch (e) {
+              errorEl.textContent = e.message;
+              saveBtn.disabled = false;
+            }
+          } });
+          const cancelBtn = h('button', { class: 'small', type: 'button', text: 'Cancel', onclick: () => {
+            editingId = null;
+            errorEl.textContent = '';
+            render();
+          } });
+          labelCell = h('td', {}, h('div', { class: 'route-edit' }, input, saveBtn, cancelBtn));
+        } else {
+          labelCell = h('td', { text: r.label || '—' });
+        }
+        return h('tr', {},
+          h('td', { class: 'mono', text: r.cidr }),
+          labelCell,
+          h('td', {}, h('span', { class: st.cls, text: st.text })),
+          h('td', {}, h('div', { class: 'actions' },
+            editingId !== r.id ? h('button', { class: 'small', type: 'button', text: 'Edit', onclick: () => {
+              editingId = r.id;
+              errorEl.textContent = '';
+              render();
+            } }) : null,
+            h('button', {
+              class: 'small',
+              type: 'button',
+              text: r.enabled ? 'Disable' : 'Enable',
+              disabled: !eligible && !r.enabled,
+              title: !eligible && !r.enabled ? 'Only Linux and OpenWrt devices can act as subnet gateways.' : null,
+              onclick: async (ev) => {
+                if (!eligible && !r.enabled) return;
+                const btn = ev.currentTarget;
+                errorEl.textContent = '';
+                btn.disabled = true;
+                try {
+                  await api('PATCH', `/devices/${device.id}/routes/${r.id}`, { enabled: !r.enabled });
+                  await refresh();
+                } catch (e) {
+                  errorEl.textContent = e.message;
+                  btn.disabled = false;
+                }
+              },
+            }),
+            h('button', { class: 'small danger', type: 'button', text: 'Delete', onclick: async (ev) => {
+              const btn = ev.currentTarget;
+              errorEl.textContent = '';
+              btn.disabled = true;
+              try {
+                await api('DELETE', `/devices/${device.id}/routes/${r.id}`);
+                if (editingId === r.id) editingId = null;
+                toast('Route deleted');
+                await refresh();
+              } catch (e) {
+                errorEl.textContent = e.message;
+                btn.disabled = false;
+              }
+            } }))));
+      })))));
+  }
+
+  addForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    errorEl.textContent = '';
+    addBtn.disabled = true;
+    try {
+      await api('POST', '/devices/' + device.id + '/routes', {
+        cidr: cidrInput.value.trim(),
+        label: labelInput.value,
+        enabled: enabledInput.checked,
+      });
+      cidrInput.value = '';
+      labelInput.value = '';
+      enabledInput.checked = true;
+      toast('Route added');
+      await refresh();
+    } catch (e) {
+      errorEl.textContent = e.message;
+    } finally {
+      addBtn.disabled = false;
+    }
+  });
+
+  const body = h('div', { class: 'body' },
+    h('h3', { text: 'Subnets for ' + device.name }),
+    statusHost,
+    listHost,
+    errorEl,
+    addForm,
+    h('div', { class: 'buttons' }, h('button', { type: 'button', text: 'Close', onclick: close })));
+  const dlg = h('dialog', { class: 'wide' }, body);
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  render();
+  dlg.showModal();
 }
 
 function editDeviceGroups(d, allGroups, reload) {

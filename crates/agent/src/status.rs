@@ -2,10 +2,13 @@
 
 use crate::cli::Args;
 use crate::error::{Error, Result};
+use crate::routing::{ExternalRouteState, RoutingPolicy};
 use crate::state::Saved;
 use crate::{log, tunnel};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::Duration;
-use warren_proto::Kv;
+use warren_proto::{Ipv4Cidr, Kv};
 use warren_wgctl as wg;
 
 /// "12s", "5m", "3h", "2d".
@@ -50,11 +53,12 @@ pub fn status(args: &Args) -> Result<()> {
         "Automatic and dashboard updates: {}",
         if crate::selfupdate::remote_enabled(&args.paths) { "on" } else { "off" }
     );
+    let policy = RoutingPolicy::load(&args.paths);
     match saved {
         Some(saved) => tunnel_status(&saved),
         None => println!("Device:     not registered"),
     }
-    control_status(&args.paths.status());
+    control_status(&args.paths.status(), policy);
     Ok(())
 }
 
@@ -81,30 +85,144 @@ fn tunnel_status(saved: &Saved) {
     }
 }
 
-fn control_status(path: &std::path::Path) {
+fn parse_gateway_route(line: &str) -> Option<(Ipv4Cidr, &str)> {
+    let (cidr_str, label) = line.split_once(' ').map_or((line, ""), |(c, l)| (c, l.trim()));
+    Some((Ipv4Cidr::parse_cidr(cidr_str).ok()?, label))
+}
+
+fn parse_ext_route(line: &str) -> Option<(ExternalRouteState, Ipv4Addr, Ipv4Cidr, &str)> {
+    let (state_str, rest) = line.split_once(' ')?;
+    let (gw_str, rest) = rest.split_once(' ')?;
+    let (cidr_str, label) = rest.split_once(' ').map_or((rest, ""), |(c, l)| (c, l.trim()));
+    Some((ExternalRouteState::parse(state_str)?, gw_str.parse().ok()?, Ipv4Cidr::parse_cidr(cidr_str).ok()?, label))
+}
+
+fn format_gateway_route(cidr: Ipv4Cidr, label: &str) -> String {
+    if label.is_empty() { cidr.to_string() } else { format!("{cidr} ({label})") }
+}
+
+fn format_external_route_lines(kv: &Kv) -> Vec<String> {
+    let peer_paths: BTreeMap<Ipv4Addr, &str> = crate::relay::status_paths(kv)
+        .filter_map(|entry| {
+            let (ip, path) = entry.split_once(' ')?;
+            Some((ip.parse().ok()?, path))
+        })
+        .collect();
+    let mut lines = Vec::new();
+    for raw in kv.get_all("ext_route") {
+        let Some((state, gw_ip, cidr, label)) = parse_ext_route(raw) else { continue };
+        let line = match state {
+            ExternalRouteState::Active => {
+                let path = peer_paths.get(&gw_ip).copied();
+                let detail = match (label.is_empty(), path) {
+                    (false, Some(p)) => format!(" ({label}, {p})"),
+                    (false, None) => format!(" ({label})"),
+                    (true, Some(p)) => format!(" ({p})"),
+                    (true, None) => String::new(),
+                };
+                format!("Route:      {cidr} via {gw_ip}{detail}")
+            }
+            ExternalRouteState::OptedOut => {
+                let lbl = if label.is_empty() { String::new() } else { format!(" ({label})") };
+                format!("Route:      {cidr} via {gw_ip}{lbl} [opted out locally]")
+            }
+            ExternalRouteState::LocalConflict => {
+                let lbl = if label.is_empty() { String::new() } else { format!(" ({label})") };
+                format!("Route:      {cidr} via {gw_ip}{lbl} [skipped: local conflict]")
+            }
+        };
+        lines.push(line);
+    }
+    lines
+}
+
+fn format_routing_lines(kv: Option<&Kv>, policy: RoutingPolicy, gateway_supported: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if gateway_supported {
+        let active_gw: Vec<String> = kv
+            .into_iter()
+            .flat_map(|k| k.get_all("gateway_route"))
+            .filter_map(parse_gateway_route)
+            .map(|(cidr, label)| format_gateway_route(cidr, label))
+            .collect();
+        if !policy.gateway {
+            lines.push("Gateway:    disabled".into());
+        } else if active_gw.is_empty() {
+            lines.push("Gateway:    enabled (no active subnets)".into());
+        } else {
+            lines.push(format!("Gateway:    enabled — serving {}", active_gw.join(", ")));
+        }
+    }
+    lines.push(format!("External routes: {}", if policy.accept_routes { "accepting" } else { "opted out locally" }));
+    if let Some(kv) = kv {
+        lines.extend(format_external_route_lines(kv));
+    }
+    lines
+}
+
+fn load_live_status(path: &std::path::Path) -> std::result::Result<Option<Kv>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("status unavailable ({e})")),
+    };
+    let Ok(kv) = Kv::parse(&text) else {
+        return Err("status unavailable".into());
+    };
+    if (cfg!(target_os = "macos") || kv.get("boot_id").is_some()) && !status_is_current(&kv) {
+        return Ok(None);
+    }
+    Ok(Some(kv))
+}
+
+/// Prints active gateway and external routes from the runtime status file for `warren routes`.
+pub fn print_live_routes(path: &std::path::Path, policy: RoutingPolicy) {
+    match load_live_status(path) {
+        Ok(Some(kv)) => {
+            if cfg!(target_os = "linux") && policy.gateway {
+                let serving: Vec<String> = kv
+                    .get_all("gateway_route")
+                    .filter_map(parse_gateway_route)
+                    .map(|(cidr, label)| format_gateway_route(cidr, label))
+                    .collect();
+                if !serving.is_empty() {
+                    println!("Serving:    {}", serving.join(", "));
+                }
+            }
+            for line in format_external_route_lines(&kv) {
+                println!("{line}");
+            }
+        }
+        Ok(None) => println!("Control:    agent is not running"),
+        Err(msg) => println!("Control:    {msg}"),
+    }
+}
+
+fn control_status(path: &std::path::Path, policy: RoutingPolicy) {
+    let kv = match load_live_status(path) {
+        Ok(Some(kv)) => kv,
+        Ok(None) => {
+            for line in format_routing_lines(None, policy, cfg!(target_os = "linux")) {
+                println!("{line}");
+            }
             println!("Control:    agent is not running");
             return;
         }
-        Err(e) => {
-            println!("Control:    status unavailable ({e})");
+        Err(msg) => {
+            for line in format_routing_lines(None, policy, cfg!(target_os = "linux")) {
+                println!("{line}");
+            }
+            println!("Control:    {msg}");
             return;
         }
     };
-    let Ok(kv) = Kv::parse(&text) else {
-        println!("Control:    status unavailable");
-        return;
-    };
-    if (cfg!(target_os = "macos") || kv.get("boot_id").is_some()) && !status_is_current(&kv) {
-        println!("Control:    agent is not running");
-        return;
-    }
     for path in crate::relay::status_paths(&kv) {
         if let Some((ip, path)) = path.split_once(' ') {
             println!("E2EE peer:  {ip} via {path}");
         }
+    }
+    for line in format_routing_lines(Some(&kv), policy, cfg!(target_os = "linux")) {
+        println!("{line}");
     }
     let state = kv.get("state").unwrap_or("unknown");
     let contact = kv.get("last_contact").and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0).map_or_else(
@@ -118,7 +236,7 @@ fn control_status(path: &std::path::Path) {
     }
 }
 
-fn status_is_current(kv: &Kv) -> bool {
+pub fn status_is_current(kv: &Kv) -> bool {
     crate::state::boot_id().is_ok_and(|boot_id| kv.get("boot_id") == Some(boot_id.as_str()))
 }
 
@@ -141,6 +259,7 @@ pub fn down(args: &Args) -> Result<()> {
             crate::state::load_key(&args.paths.key()).map(|key| crate::state::public_key(&key))
         }
     })?;
+    crate::gateway::cleanup_residual();
     if let Some(registration) = registration {
         registration.revoke()?;
     }
@@ -182,6 +301,42 @@ mod tests {
     }
 
     #[test]
+    fn renders_gateway_and_external_routes_for_all_states() {
+        let mut kv = Kv::new();
+        let future = crate::relay::Lease::from_poll_start();
+        // Record live paths using a large boot-time deadline via Kv.
+        kv.push("e2ee_until_ms", (u64::MAX / 2).to_string());
+        kv.push("e2ee_path", "10.77.0.10 direct");
+        kv.push("e2ee_path", "10.77.0.11 relay");
+        kv.push("gateway_route", "192.168.50.0/24 Home LAN");
+        kv.push("gateway_route", "10.99.0.0/16");
+        kv.push("ext_route", "active 10.77.0.10 192.168.10.0/24 Office LAN");
+        kv.push("ext_route", "active 10.77.0.11 172.16.0.0/20");
+        kv.push("ext_route", "opted_out 10.77.0.10 192.168.20.0/24 Lab");
+        kv.push("ext_route", "conflict 10.77.0.11 192.168.1.0/24 Local LAN");
+        let _ = future;
+
+        let linux_lines = format_routing_lines(Some(&kv), RoutingPolicy { gateway: true, accept_routes: true }, true);
+        assert_eq!(
+            linux_lines,
+            vec![
+                "Gateway:    enabled — serving 192.168.50.0/24 (Home LAN), 10.99.0.0/16",
+                "External routes: accepting",
+                "Route:      192.168.10.0/24 via 10.77.0.10 (Office LAN, direct)",
+                "Route:      172.16.0.0/20 via 10.77.0.11 (relay)",
+                "Route:      192.168.20.0/24 via 10.77.0.10 (Lab) [opted out locally]",
+                "Route:      192.168.1.0/24 via 10.77.0.11 (Local LAN) [skipped: local conflict]",
+            ]
+        );
+
+        let no_subnets = format_routing_lines(None, RoutingPolicy { gateway: true, accept_routes: false }, true);
+        assert_eq!(no_subnets, vec!["Gateway:    enabled (no active subnets)", "External routes: opted out locally"]);
+
+        let macos_lines = format_routing_lines(None, RoutingPolicy { gateway: false, accept_routes: true }, false);
+        assert_eq!(macos_lines, vec!["External routes: accepting"]);
+    }
+
+    #[test]
     fn human_units() {
         assert_eq!(ago(Duration::from_secs(5)), "5s");
         assert_eq!(ago(Duration::from_secs(125)), "2m");
@@ -195,6 +350,7 @@ mod tests {
     #[test]
     #[ignore = "requires the privileged runtime lock directory"]
     fn forget_removes_credentials_from_a_custom_config_directory() {
+        let _guard = crate::daemon::kernel_tests::NETWORK.lock().unwrap();
         let suffix = warren_proto::codec::hex_encode(&crate::state::random_bytes::<4>().unwrap());
         let dir = std::env::temp_dir().join(format!("warren-forget-{suffix}"));
         let args = Args::parse(
@@ -228,6 +384,7 @@ mod tests {
     fn forget_uses_the_policy_lock_and_unlinks_entries_through_a_directory_alias() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
+        let _guard = crate::daemon::kernel_tests::NETWORK.lock().unwrap();
         let fixture = crate::update_service::tests::Fixture::new();
         let alias = fixture.dir.join("alias");
         symlink(&fixture.dir, &alias).unwrap();

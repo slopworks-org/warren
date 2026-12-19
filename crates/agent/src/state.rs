@@ -239,9 +239,17 @@ pub fn open_at(dir: &fs::File, name: &CStr, flags: libc::c_int, mode: libc::c_ui
 }
 
 fn create_public_dirs(path: &Path) -> io::Result<fs::File> {
+    resolve_public_dir(path, true)
+}
+
+pub fn open_public_dir(path: &Path) -> io::Result<fs::File> {
+    resolve_public_dir(path, false)
+}
+
+fn resolve_public_dir(path: &Path, create: bool) -> io::Result<fs::File> {
     let root = crate::update_files::open_dir(Path::new("/"))?;
     let mut dirs = vec![root];
-    resolve_public_dirs(&mut dirs, &std::path::absolute(path)?, 40, true)?;
+    resolve_public_dirs(&mut dirs, &std::path::absolute(path)?, 40, create)?;
     let dir = dirs.pop().ok_or_else(untrusted_status_path)?;
     if dir.metadata()?.mode() & 0o022 != 0 {
         return Err(untrusted_status_path());
@@ -493,6 +501,7 @@ mod tests {
                     keepalive: 25,
                 }],
                 relay: None,
+                gateway_routes: Vec::new(),
                 update: String::new(),
                 update_generation: None,
             },
@@ -507,8 +516,12 @@ mod tests {
             allowed_ips: vec![ip.into()],
             keepalive: 0,
         };
-        saved.tunnel.relay =
-            Some(warren_proto::RelayConfig { secret: [9; 32], port: 51821, peers: vec![peer(3, "10.77.0.5/32")] });
+        saved.tunnel.relay = Some(warren_proto::RelayConfig {
+            secret: [9; 32],
+            port: 51821,
+            peers: vec![peer(3, "10.77.0.5/32")],
+            routes: Vec::new(),
+        });
         saved.tunnel.update = "9.0.0".into();
         // Earlier agents wrote `e2ee_required`, `hub_ip`, and `lan_peer_v2` lines.
         // Reading them must silently ignore the legacy fields and strip them on rewrite.

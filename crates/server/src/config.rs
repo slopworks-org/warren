@@ -285,6 +285,19 @@ impl Net4 {
     pub fn server_ip(&self) -> Ipv4Addr {
         Ipv4Addr::from(u32::from(self.addr) + 1)
     }
+
+    /// Converts this overlay network to a canonical [`warren_proto::Ipv4Cidr`].
+    #[must_use]
+    pub fn cidr(&self) -> warren_proto::Ipv4Cidr {
+        const FALLBACK: warren_proto::Ipv4Cidr = match warren_proto::Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0) {
+            Ok(c) => c,
+            Err(_) => unreachable!(),
+        };
+        let prefix = self.prefix.min(32);
+        let mask = Self::mask_of(prefix);
+        let addr = Ipv4Addr::from_bits(self.addr.to_bits() & mask);
+        warren_proto::Ipv4Cidr::new(addr, prefix).unwrap_or(FALLBACK)
+    }
 }
 
 impl std::fmt::Display for Net4 {

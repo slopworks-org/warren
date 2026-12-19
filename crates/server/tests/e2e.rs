@@ -13,6 +13,8 @@
 mod impairment;
 #[path = "e2e/relay.rs"]
 mod relay;
+#[path = "e2e/subnet.rs"]
+mod subnet;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -1413,4 +1415,21 @@ fn network_conditions() {
         },
         "192.168.80",
     );
+}
+
+#[test]
+#[ignore = "needs Linux and root; run scripts/e2e.sh"]
+fn subnet_routing() {
+    subnet::run_suite(&Scenario {
+        tag: "s",
+        backend: "kernel",
+        subnet: "192.168.81",
+        acl_subnet: "192.168.84",
+        gw_subnet: "192.168.82",
+        lan_subnet: "192.168.83",
+        network: "10.77.0.0/16",
+        http_port: 48080,
+        https_port: 48443,
+        wg_port: 51833,
+    });
 }

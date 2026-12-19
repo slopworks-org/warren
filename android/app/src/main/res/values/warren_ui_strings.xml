@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="warren_ui_route_detail" translatable="false">%1$s · %2$s</string>
+    <string name="warren_ui_external_route_gateway_named" translatable="false">%1$s (%2$s)</string>
     <string name="warren_ui_brand" translatable="false">Warren</string>
     <string name="warren_ui_back">Back</string>
     <string name="warren_ui_close">Close</string>
@@ -30,8 +31,17 @@
     <string name="warren_ui_server">Server</string>
     <string name="warren_ui_resources">Warren resources</string>
     <string name="warren_ui_through_vpn">Through the VPN from all apps</string>
+    <string name="warren_ui_through_vpn_with_external">Through the VPN, including active external networks</string>
     <string name="warren_ui_other_internet">Other internet traffic</string>
     <string name="warren_ui_bypasses_vpn">Direct</string>
+    <string name="warren_ui_accept_external_routes">Accept external routes</string>
+    <string name="warren_ui_accept_external_routes_detail">Route remote networks advertised by gateway devices through the VPN</string>
+    <string name="warren_ui_external_routes">External networks</string>
+    <string name="warren_ui_devices">Devices</string>
+    <string name="warren_ui_external_route_via">Via %1$s</string>
+    <string name="warren_ui_external_route_active">Active</string>
+    <string name="warren_ui_external_route_opted_out">Disabled locally</string>
+    <string name="warren_ui_external_route_conflict">Conflicts with local network</string>
     <string name="warren_ui_auto_connect">Automatic reconnection</string>
     <string name="warren_ui_auto_connect_detail">After a network change or restart</string>
     <string name="warren_ui_add_tile">Add Quick Settings tile</string>

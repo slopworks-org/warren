@@ -24,6 +24,7 @@ sealed interface WarrenUiState {
         val status: WarrenVpnStatus,
         val routes: WarrenRoutes = WarrenRoutes.Unavailable,
         val details: WarrenConnectionDetails? = null,
+        val acceptExternalRoutes: Boolean = true,
         val canAddTile: Boolean = false,
         val error: WarrenError? = null,
     ) : WarrenUiState
@@ -41,6 +42,8 @@ enum class WarrenAction {
     REPLACE_PROFILE,
     RETRY_ENROLLMENT,
     CANCEL_ENROLLMENT,
+    ENABLE_EXTERNAL_ROUTES,
+    DISABLE_EXTERNAL_ROUTES,
 }
 
 enum class WarrenVpnStatus {
@@ -57,18 +60,41 @@ sealed interface WarrenRoutes {
     data object Loading : WarrenRoutes
     data object Unavailable : WarrenRoutes
 
-    class Ready(peers: Collection<WarrenPeer>) : WarrenRoutes {
+    class Ready(
+        peers: Collection<WarrenPeer>,
+        externalRoutes: Collection<WarrenExternalRoute> = emptyList(),
+    ) : WarrenRoutes {
         val peers: List<WarrenPeer> = Collections.unmodifiableList(peers.toList())
+        val externalRoutes: List<WarrenExternalRoute> = Collections.unmodifiableList(externalRoutes.toList())
 
-        override fun equals(other: Any?): Boolean = other is Ready && peers == other.peers
+        override fun equals(other: Any?): Boolean =
+            other is Ready && peers == other.peers && externalRoutes == other.externalRoutes
 
-        override fun hashCode(): Int = peers.hashCode()
+        override fun hashCode(): Int = 31 * peers.hashCode() + externalRoutes.hashCode()
     }
 }
 
 /** [id] is a unique, stable key within a route snapshot. */
 @Immutable
 data class WarrenPeer(val id: String, val name: String?, val address: String, val path: WarrenPath, val encrypted: Boolean = false)
+
+/** [id] is a unique, stable key within a route snapshot. */
+@Immutable
+data class WarrenExternalRoute(
+    val id: String,
+    val cidr: String,
+    val label: String?,
+    val gatewayName: String?,
+    val gatewayAddress: String,
+    val path: WarrenPath,
+    val status: WarrenExternalRouteStatus,
+)
+
+enum class WarrenExternalRouteStatus {
+    ACTIVE,
+    OPTED_OUT,
+    LOCAL_CONFLICT,
+}
 
 enum class WarrenPath {
     DIRECT,
@@ -83,6 +109,8 @@ data class WarrenConnectionDetails(
     val server: String,
     val splitTunnel: Boolean = false,
     val reconnects: Boolean = false,
+    val acceptExternalRoutes: Boolean = true,
+    val hasActiveExternalRoutes: Boolean = false,
 )
 
 enum class WarrenError {

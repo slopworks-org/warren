@@ -4,18 +4,20 @@
 //! line-based `key=value` text format instead of JSON, hand-written base64/hex,
 //! and HMAC-SHA256 for authenticating registration over plain HTTP.
 
+pub mod cidr;
 pub mod codec;
 mod error;
 pub mod kv;
 pub mod register;
 pub mod relay;
 
+pub use cidr::{Ipv4Cidr, sanitize_route_label};
 pub use error::Error;
 pub use kv::Kv;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[expect(clippy::expect_used, reason = "HMAC accepts keys of every length")]
 fn mac(secret: &[u8], label: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
@@ -301,6 +303,24 @@ impl PeerConfig {
         route.strip_suffix("/32")?.parse().ok()
     }
 
+    /// The peer's primary overlay IPv4 host address (the first `/32` entry in `allowed_ips`).
+    #[must_use]
+    pub fn overlay_ip(&self) -> Option<Ipv4Addr> {
+        self.allowed_ips.first()?.strip_suffix("/32")?.parse().ok()
+    }
+
+    /// Extra IPv4 subnets routed through this peer (entries after the primary `/32`).
+    ///
+    /// # Errors
+    /// Returns a static error description when `allowed_ips` does not start with
+    /// an IPv4 `/32` host address or any remaining entry is not a valid subnet CIDR.
+    pub fn subnet_routes(&self) -> Result<Vec<Ipv4Cidr>, &'static str> {
+        if self.overlay_ip().is_none() {
+            return Err("peer must start with an IPv4 /32 overlay address");
+        }
+        self.allowed_ips[1..].iter().map(|entry| Ipv4Cidr::parse_subnet(entry)).collect()
+    }
+
     /// `key endpoint ips keepalive`, with `-` for an empty endpoint.
     fn encode(&self) -> String {
         let endpoint = if self.endpoint.is_empty() { "-" } else { &self.endpoint };
@@ -323,6 +343,60 @@ impl PeerConfig {
     }
 }
 
+/// A subnet routed through this device as a gateway.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubnetRoute {
+    /// Canonical IPv4 subnet prefix.
+    pub cidr: Ipv4Cidr,
+    /// Optional human-readable label for the route.
+    pub label: String,
+}
+
+impl SubnetRoute {
+    fn encode(&self) -> String {
+        let label = self.label.trim();
+        if label.is_empty() { self.cidr.to_string() } else { format!("{} {label}", self.cidr) }
+    }
+
+    fn parse(line: &str) -> Result<Self, Error> {
+        let (cidr_str, raw_label) = line.split_once(' ').map_or((line, ""), |(c, l)| (c, l));
+        let cidr = Ipv4Cidr::parse_subnet(cidr_str).map_err(|_| Error::BadField("gateway_route"))?;
+        let label = sanitize_route_label(raw_label).map_err(|_| Error::BadField("gateway_route"))?;
+        Ok(Self { cidr, label })
+    }
+}
+
+/// Metadata for an external subnet reachable through a relay gateway peer.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PeerRoute {
+    /// Overlay IPv4 address of the gateway peer.
+    pub gateway: Ipv4Addr,
+    /// Canonical IPv4 subnet prefix routed through `gateway`.
+    pub cidr: Ipv4Cidr,
+    /// Optional human-readable label for the route.
+    pub label: String,
+}
+
+impl PeerRoute {
+    pub(crate) fn encode(&self) -> String {
+        let label = self.label.trim();
+        if label.is_empty() {
+            format!("{} {}", self.gateway, self.cidr)
+        } else {
+            format!("{} {} {label}", self.gateway, self.cidr)
+        }
+    }
+
+    pub(crate) fn parse(line: &str) -> Result<Self, Error> {
+        let (gw_str, rest) = line.split_once(' ').ok_or(Error::BadField("e2ee_route"))?;
+        let gateway: Ipv4Addr = gw_str.parse().map_err(|_| Error::BadField("e2ee_route"))?;
+        let (cidr_str, raw_label) = rest.split_once(' ').map_or((rest, ""), |(c, l)| (c, l));
+        let cidr = Ipv4Cidr::parse_subnet(cidr_str).map_err(|_| Error::BadField("e2ee_route"))?;
+        let label = sanitize_route_label(raw_label).map_err(|_| Error::BadField("e2ee_route"))?;
+        Ok(Self { gateway, cidr, label })
+    }
+}
+
 /// A short-lived relay credential issued only on the WireGuard control channel.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayConfig {
@@ -330,13 +404,33 @@ pub struct RelayConfig {
     pub port: u16,
     /// Per-device, per-client-session envelope authentication key.
     pub secret: [u8; 32],
-    /// Peer keys and pinned host routes, with an optional direct LAN endpoint.
+    /// Peer keys and pinned host/subnet routes, with an optional direct LAN endpoint.
     pub peers: Vec<PeerConfig>,
+    /// Optional label metadata for external subnets routed through gateway peers.
+    pub routes: Vec<PeerRoute>,
+}
+
+impl RelayConfig {
+    /// Appends this relay configuration's pairs to `kv`.
+    pub fn push_kv(&self, kv: &mut Kv) {
+        kv.push("relay_port", self.port.to_string());
+        kv.push("relay_secret", codec::hex_encode(&self.secret));
+        for p in &self.peers {
+            kv.push("e2ee_peer", p.encode());
+        }
+        for r in &self.routes {
+            kv.push("e2ee_route", r.encode());
+        }
+    }
 }
 
 impl std::fmt::Debug for RelayConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RelayConfig").field("port", &self.port).field("peers", &self.peers).finish_non_exhaustive()
+        f.debug_struct("RelayConfig")
+            .field("port", &self.port)
+            .field("peers", &self.peers)
+            .field("routes", &self.routes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -358,6 +452,8 @@ pub struct AgentConfig {
     pub peers: Vec<PeerConfig>,
     /// Blind relay configuration for negotiated end-to-end sessions.
     pub relay: Option<RelayConfig>,
+    /// External IPv4 subnets this device forwards as a subnet gateway.
+    pub gateway_routes: Vec<SubnetRoute>,
     /// Requested agent version, empty when there is no dashboard request.
     /// This is a hint. The agent's local policy and official release decide what runs.
     pub update: String,
@@ -385,11 +481,10 @@ impl AgentConfig {
             kv.push("peer", p.encode());
         }
         if let Some(relay) = &self.relay {
-            kv.push("relay_port", relay.port.to_string());
-            kv.push("relay_secret", codec::hex_encode(&relay.secret));
-            for p in &relay.peers {
-                kv.push("e2ee_peer", p.encode());
-            }
+            relay.push_kv(kv);
+        }
+        for r in &self.gateway_routes {
+            kv.push("gateway_route", r.encode());
         }
         if !self.update.is_empty() {
             kv.push("update", &self.update);
@@ -412,12 +507,34 @@ impl AgentConfig {
             address: kv.req("address")?.to_string(),
             control: kv.req("control")?.to_string(),
             peers: kv.get_all("peer").map(|l| PeerConfig::parse(l, "peer")).collect::<Result<Vec<_>, _>>()?,
+            gateway_routes: parse_gateway_routes(kv, kv.req("address")?, kv.req("control")?)?,
             update: kv.get("update").unwrap_or_default().to_string(),
             update_generation: kv.get("update_generation").map(str::to_string),
         };
         cfg.relay = relay::parse_config(kv, &cfg)?;
         Ok(cfg)
     }
+}
+
+fn parse_gateway_routes(kv: &Kv, address: &str, control: &str) -> Result<Vec<SubnetRoute>, Error> {
+    let raw: Vec<&str> = kv.get_all("gateway_route").collect();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let overlay = Ipv4Cidr::parse_overlay_network(address).ok_or(Error::BadField("address"))?;
+    let control_ip = control.parse::<SocketAddrV4>().ok().map(|a| *a.ip());
+    let mut routes: Vec<SubnetRoute> = Vec::with_capacity(raw.len());
+    for line in raw {
+        let route = SubnetRoute::parse(line)?;
+        if route.cidr.overlaps(overlay)
+            || control_ip.is_some_and(|ip| route.cidr.contains_ip(ip))
+            || routes.iter().any(|existing| existing.cidr.overlaps(route.cidr))
+        {
+            return Err(Error::BadField("gateway_route"));
+        }
+        routes.push(route);
+    }
+    Ok(routes)
 }
 
 #[cfg(test)]
@@ -446,11 +563,14 @@ mod tests {
                 keepalive: 25,
             }],
             relay: None,
+            gateway_routes: Vec::new(),
             update: String::new(),
             update_generation: None,
         };
         let text = cfg.to_kv().encode();
         assert!(!text.contains("update"));
+        assert!(!text.contains("gateway_route"));
+        assert!(!text.contains("e2ee_route"));
         let back = AgentConfig::from_kv(&Kv::parse(&text).unwrap()).unwrap();
         assert_eq!(cfg, back);
         let host = "10.77.0.7";
@@ -461,7 +581,12 @@ mod tests {
             keepalive: LAN_KEEPALIVE,
         };
         let encrypted = AgentConfig {
-            relay: Some(RelayConfig { port: 51821, secret: [9; 32], peers: vec![peer_line.clone()] }),
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [9; 32],
+                peers: vec![peer_line.clone()],
+                routes: Vec::new(),
+            }),
             ..cfg.clone()
         };
         assert_eq!(AgentConfig::from_kv(&encrypted.to_kv()).unwrap(), encrypted);
@@ -486,6 +611,199 @@ mod tests {
         kv.push("peer", "notakey - x 1");
         assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("peer")));
         assert_eq!(AgentConfig::from_kv(&Kv::new()), Err(Error::MissingField("version")));
+    }
+
+    fn test_base_config() -> AgentConfig {
+        AgentConfig {
+            version: 11,
+            device_id: 5,
+            name: "laptop".into(),
+            address: "10.77.0.5/16".into(),
+            control: "10.77.0.1:7180".into(),
+            peers: vec![PeerConfig {
+                public_key: codec::encode_key(&[1; 32]),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: vec!["10.77.0.0/16".into()],
+                keepalive: 25,
+            }],
+            relay: None,
+            gateway_routes: Vec::new(),
+            update: String::new(),
+            update_generation: None,
+        }
+    }
+
+    #[test]
+    fn subnet_routes_and_multi_cidr_relay_peers_roundtrip() {
+        let base = test_base_config();
+        let gw_peer = PeerConfig {
+            public_key: codec::encode_key(&[2; 32]),
+            endpoint: String::new(),
+            allowed_ips: vec!["10.77.0.10/32".into(), "192.168.10.0/24".into(), "172.16.0.0/20".into()],
+            keepalive: 0,
+        };
+        assert_eq!(gw_peer.host_ip(), None);
+        assert_eq!(gw_peer.overlay_ip(), Some(Ipv4Addr::new(10, 77, 0, 10)));
+        assert_eq!(
+            gw_peer.subnet_routes().unwrap(),
+            vec!["192.168.10.0/24".parse().unwrap(), "172.16.0.0/20".parse().unwrap()]
+        );
+
+        let full = AgentConfig {
+            gateway_routes: vec![
+                SubnetRoute { cidr: "192.168.50.0/24".parse().unwrap(), label: "Home LAN".into() },
+                SubnetRoute { cidr: "10.99.0.0/16".parse().unwrap(), label: String::new() },
+            ],
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [4; 32],
+                peers: vec![gw_peer],
+                routes: vec![
+                    PeerRoute {
+                        gateway: Ipv4Addr::new(10, 77, 0, 10),
+                        cidr: "192.168.10.0/24".parse().unwrap(),
+                        label: "Office LAN".into(),
+                    },
+                    PeerRoute {
+                        gateway: Ipv4Addr::new(10, 77, 0, 10),
+                        cidr: "172.16.0.0/20".parse().unwrap(),
+                        label: String::new(),
+                    },
+                ],
+            }),
+            ..base
+        };
+        let encoded = full.to_kv().encode();
+        assert!(encoded.contains("gateway_route=192.168.50.0/24 Home LAN\n"));
+        assert!(encoded.contains("gateway_route=10.99.0.0/16\n"));
+        assert!(encoded.contains("e2ee_route=10.77.0.10 192.168.10.0/24 Office LAN\n"));
+        assert!(encoded.contains("e2ee_route=10.77.0.10 172.16.0.0/20\n"));
+        let decoded = AgentConfig::from_kv(&Kv::parse(&encoded).unwrap()).unwrap();
+        assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn subnet_routes_and_multi_cidr_relay_peers_reject_invalid_configs() {
+        let base = test_base_config();
+        let gw_peer = PeerConfig {
+            public_key: codec::encode_key(&[2; 32]),
+            endpoint: String::new(),
+            allowed_ips: vec!["10.77.0.10/32".into(), "192.168.10.0/24".into()],
+            keepalive: 0,
+        };
+
+        // Invalid gateway_route values: /0, supernet, reserved, non-canonical, overlay overlap, duplicate/overlap.
+        for bad in ["0.0.0.0/0", "10.0.0.0/7", "127.0.0.0/8", "169.254.0.0/16", "192.168.1.1/24", "10.77.1.0/24"] {
+            let mut kv = base.to_kv();
+            kv.push("gateway_route", bad);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("gateway_route")), "{bad}");
+        }
+        let mut dup_gw = base.to_kv();
+        dup_gw.push("gateway_route", "192.168.10.0/24");
+        dup_gw.push("gateway_route", "192.168.10.128/25");
+        assert_eq!(AgentConfig::from_kv(&dup_gw), Err(Error::BadField("gateway_route")));
+
+        // Invalid e2ee_peer extra CIDRs: /0, reserved, non-canonical, overlay overlap, intra-peer overlap.
+        let make_relay = |peers: Vec<PeerConfig>| {
+            let mut kv = base.to_kv();
+            RelayConfig { port: 51821, secret: [4; 32], peers, routes: Vec::new() }.push_kv(&mut kv);
+            kv
+        };
+        for bad_cidr in [
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "127.0.0.0/8",
+            "224.0.0.0/8",
+            "240.0.0.0/8",
+            "192.168.20.1/24",
+            "10.77.2.0/24",
+            "10.0.0.0/8",
+        ] {
+            let kv = make_relay(vec![PeerConfig {
+                public_key: codec::encode_key(&[2; 32]),
+                endpoint: String::new(),
+                allowed_ips: vec!["10.77.0.10/32".into(), bad_cidr.into()],
+                keepalive: 0,
+            }]);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("e2ee_peer")), "{bad_cidr}");
+        }
+
+        // Cross-peer overlapping extra CIDRs must be rejected.
+        let cross_overlap = make_relay(vec![
+            PeerConfig {
+                public_key: codec::encode_key(&[2; 32]),
+                endpoint: String::new(),
+                allowed_ips: vec!["10.77.0.10/32".into(), "192.168.0.0/16".into()],
+                keepalive: 0,
+            },
+            PeerConfig {
+                public_key: codec::encode_key(&[3; 32]),
+                endpoint: String::new(),
+                allowed_ips: vec!["10.77.0.11/32".into(), "192.168.10.0/24".into()],
+                keepalive: 0,
+            },
+        ]);
+        assert_eq!(AgentConfig::from_kv(&cross_overlap), Err(Error::BadField("e2ee_peer")));
+
+        // Peer claiming a subnet already advertised by this device as gateway_route must be rejected.
+        let mut self_loop = make_relay(vec![gw_peer.clone()]);
+        self_loop.push("gateway_route", "192.168.10.0/24");
+        assert_eq!(AgentConfig::from_kv(&self_loop), Err(Error::BadField("e2ee_peer")));
+
+        // Unmatched or duplicate e2ee_route must be rejected.
+        let mut unmatched = make_relay(vec![gw_peer.clone()]);
+        unmatched.push("e2ee_route", "10.77.0.10 192.168.99.0/24 Nope");
+        assert_eq!(AgentConfig::from_kv(&unmatched), Err(Error::BadField("e2ee_route")));
+
+        let mut dup_meta = make_relay(vec![gw_peer]);
+        dup_meta.push("e2ee_route", "10.77.0.10 192.168.10.0/24 First");
+        dup_meta.push("e2ee_route", "10.77.0.10 192.168.10.0/24 Second");
+        assert_eq!(AgentConfig::from_kv(&dup_meta), Err(Error::BadField("e2ee_route")));
+
+        // Dangling e2ee_route without relay_port/relay_secret must fail.
+        let mut dangling = base.to_kv();
+        dangling.push("e2ee_route", "10.77.0.10 192.168.10.0/24 Office");
+        assert_eq!(AgentConfig::from_kv(&dangling), Err(Error::MissingField("relay_port")));
+    }
+
+    #[test]
+    fn empty_subnet_fields_preserve_legacy_wire_format_and_hash() {
+        let cfg = AgentConfig {
+            version: 0,
+            device_id: 2,
+            name: "node".into(),
+            address: "10.77.0.2/16".into(),
+            control: "10.77.0.1:7180".into(),
+            peers: vec![PeerConfig {
+                public_key: codec::encode_key(&[1; 32]),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: vec!["10.77.0.0/16".into()],
+                keepalive: 25,
+            }],
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [9; 32],
+                peers: vec![PeerConfig {
+                    public_key: codec::encode_key(&[2; 32]),
+                    endpoint: String::new(),
+                    allowed_ips: vec!["10.77.0.3/32".into()],
+                    keepalive: 0,
+                }],
+                routes: Vec::new(),
+            }),
+            gateway_routes: Vec::new(),
+            update: String::new(),
+            update_generation: None,
+        };
+        let expected = format!(
+            "version=0\ndevice_id=2\nname=node\naddress=10.77.0.2/16\ncontrol=10.77.0.1:7180\npeer={} vpn.example.com:51820 10.77.0.0/16 25\nrelay_port=51821\nrelay_secret={}\ne2ee_peer={} - 10.77.0.3/32 0\n",
+            codec::encode_key(&[1; 32]),
+            codec::hex_encode(&[9; 32]),
+            codec::encode_key(&[2; 32]),
+        );
+        let actual = cfg.to_kv().encode();
+        assert_eq!(actual, expected);
+        assert_eq!(fnv64(actual.as_bytes()), fnv64(expected.as_bytes()));
     }
 
     #[test]

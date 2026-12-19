@@ -8,12 +8,14 @@
 mod cli;
 mod daemon;
 mod error;
+mod gateway;
 mod http;
 mod lan;
 mod log;
 mod mesh_probe;
 mod privilege;
 mod relay;
+mod routing;
 mod selfupdate;
 mod service;
 mod state;
@@ -28,10 +30,21 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static RELOAD: AtomicBool = AtomicBool::new(false);
 
 /// True once SIGTERM or SIGINT arrived.
 pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
+}
+
+/// True when SIGHUP requested an immediate routing policy reload.
+pub fn reloading() -> bool {
+    RELOAD.load(Ordering::Relaxed)
+}
+
+/// Clears and returns whether SIGHUP requested a routing policy reload.
+pub fn take_reload() -> bool {
+    RELOAD.swap(false, Ordering::Relaxed)
 }
 
 fn request_stop() {
@@ -42,17 +55,25 @@ extern "C" fn on_signal(_: libc::c_int) {
     request_stop();
 }
 
-/// Installs SIGTERM/SIGINT handlers without `SA_RESTART`. Blocking reads
-/// also wake up every second (see `http`), so a stop is noticed promptly.
+extern "C" fn on_reload(_: libc::c_int) {
+    RELOAD.store(true, Ordering::Relaxed);
+}
+
+/// Installs SIGTERM/SIGINT/SIGHUP handlers without `SA_RESTART`. Blocking reads
+/// also wake up every second (see `http`), so a stop or reload is noticed promptly.
 fn install_signal_handlers() -> std::io::Result<()> {
-    for sig in [libc::SIGTERM, libc::SIGINT] {
+    for (sig, handler) in [
+        (libc::SIGTERM, on_signal as extern "C" fn(libc::c_int)),
+        (libc::SIGINT, on_signal as extern "C" fn(libc::c_int)),
+        (libc::SIGHUP, on_reload as extern "C" fn(libc::c_int)),
+    ] {
         // SAFETY: sigaction is plain old data, so all-zero (no flags) is a
-        // valid value; sigemptyset then initializes the mask properly. The
+        // valid value; sigemptyset then initializes the mask properly. Each
         // handler only stores to an atomic, which is async-signal-safe.
         let r = unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             libc::sigemptyset(&raw mut sa.sa_mask);
-            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            sa.sa_sigaction = handler as libc::sighandler_t;
             libc::sigaction(sig, &raw const sa, std::ptr::null_mut())
         };
         if r != 0 {
@@ -87,11 +108,12 @@ fn main() -> ExitCode {
             print!("{}", cli::SERVICE_HELP);
             Ok(())
         }
-        Command::Up => up::run(&args),
+        Command::Up { gateway, no_accept_routes } => up::run(&args, gateway, no_accept_routes),
         Command::Run => install_signal_handlers()
             .map_err(error::Error::io("installing signal handlers"))
             .and_then(|()| update_service::run(&args)),
         Command::Status => status::status(&args),
+        Command::Routes { gateway, accept } => routing::run(&args.paths, gateway, accept),
         Command::Update { check, remote, channel } => selfupdate::run(&args.paths, check, remote, channel),
         Command::Down => status::down(&args),
         Command::Version => {

@@ -6,13 +6,15 @@
 use crate::cli::Args;
 use crate::error::{Error, Result};
 use crate::relay::{CONTROL_LEASE, Lease, Proxy};
+use crate::routing::{self, EffectiveRoutes, ExternalRouteState, RoutingPolicy};
 use crate::state::{self, Paths, Saved, StatusFile};
 use crate::up::{hostname, os_tag};
 use crate::update_service::{self, Installation};
-use crate::{http, lan, log, selfupdate, stopping, tunnel};
+use crate::{http, lan, log, reloading, selfupdate, stopping, take_reload, tunnel};
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
-use warren_proto::{AgentConfig, CONFIG_PATH, Kv, LONG_POLL_SECS, UpdateChannel};
+use warren_proto::{AgentConfig, CONFIG_PATH, Ipv4Cidr, Kv, LONG_POLL_SECS, UpdateChannel};
 
 /// After this long without a handshake the server's address is re-resolved.
 const STALE_HANDSHAKE: Duration = Duration::from_secs(180);
@@ -24,10 +26,10 @@ const AUTO_CHECK_INTERVAL: Duration = Duration::from_hours(24);
 const MAIN_AUTO_CHECK_INTERVAL: Duration = Duration::from_hours(1);
 const UPDATE_RETRY: Duration = Duration::from_hours(1);
 
-/// Sleeps in one-second steps so a stop signal is noticed promptly.
+/// Sleeps in one-second steps so a stop or reload signal is noticed promptly.
 fn sleep(secs: u64) {
     for _ in 0..secs {
-        if stopping() {
+        if stopping() || reloading() {
             return;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -60,11 +62,12 @@ fn poll(
     wait: u64,
     channel: UpdateChannel,
     generation: Option<&str>,
+    gateway: bool,
     proxy: &Proxy,
 ) -> Result<(Lease, Option<AgentConfig>)> {
     let consent = generation.map_or_else(String::new, |g| format!("&update_generation={}", percent_encode(g)));
     let path = format!(
-        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}{}",
+        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&subnets=1&gateway={}{}",
         saved.tunnel.version,
         warren_proto::VERSION,
         percent_encode(&os_tag()),
@@ -72,6 +75,7 @@ fn poll(
         u8::from(generation.is_some()),
         proxy.session,
         proxy.port,
+        u8::from(gateway),
         lan_query(saved),
     );
     fetch_config(saved, &path, wait)
@@ -80,7 +84,7 @@ fn poll(
 fn fetch_config(saved: &Saved, path: &str, wait: u64) -> Result<(Lease, Option<AgentConfig>)> {
     let control = &saved.tunnel.control;
     let lease = Lease::from_poll_start();
-    let resp = http::request(control, control, "GET", path, None, Duration::from_secs(wait + 15))
+    let resp = http::request_poll(control, control, "GET", path, Duration::from_secs(wait + 15))
         .map_err(Error::io(format!("polling {control}")))?;
     match resp.status {
         200 => {
@@ -103,7 +107,14 @@ struct Status {
     last_error: String,
 }
 
-fn write_status(status: Option<&mut StatusFile>, saved: &Saved, st: &Status, proxy: &Proxy) {
+fn write_status(
+    status: Option<&mut StatusFile>,
+    saved: &Saved,
+    st: &Status,
+    routing_policy: RoutingPolicy,
+    effective: &EffectiveRoutes,
+    proxy: &Proxy,
+) {
     let Some(status) = status else { return };
     let mut kv = Kv::new();
     kv.push("updated", log::now().to_string());
@@ -113,7 +124,23 @@ fn write_status(status: Option<&mut StatusFile>, saved: &Saved, st: &Status, pro
     kv.push("pid", std::process::id().to_string());
     kv.push("agent_version", warren_proto::VERSION);
     kv.push("boot_id", status.boot_id());
+    kv.push("reload_sighup", "1");
+    kv.push("gateway", if routing_policy.gateway { "on" } else { "off" });
+    kv.push("accept_routes", if routing_policy.accept_routes { "on" } else { "off" });
     kv.push("last_error", &st.last_error);
+    for route in &effective.gateway_routes {
+        let value =
+            if route.label.is_empty() { route.cidr.to_string() } else { format!("{} {}", route.cidr, route.label) };
+        kv.push("gateway_route", value);
+    }
+    for route in &effective.external_routes {
+        let value = if route.label.is_empty() {
+            format!("{} {} {}", route.state.as_str(), route.gateway, route.cidr)
+        } else {
+            format!("{} {} {} {}", route.state.as_str(), route.gateway, route.cidr, route.label)
+        };
+        kv.push("ext_route", value);
+    }
     proxy.record_paths(&mut kv);
     if let Err(e) = status.write_public(kv.encode().as_bytes()) {
         log!(Debug, "cannot write status file", error = e);
@@ -125,6 +152,9 @@ struct TunnelPolicy {
     bootstrap: Saved,
     interfaces: tunnel::Interfaces,
     lease: Lease,
+    routing: RoutingPolicy,
+    effective: EffectiveRoutes,
+    server_ip: Option<Ipv4Addr>,
     applied: bool,
     pending_store: bool,
 }
@@ -138,32 +168,94 @@ impl TunnelPolicy {
             bootstrap,
             interfaces: tunnel::Interfaces::default(),
             lease: Lease::default(),
+            routing: RoutingPolicy::default(),
+            effective: EffectiveRoutes::default(),
+            server_ip: None,
             applied: false,
         })
     }
 
+    fn set_routing(&mut self, routing: RoutingPolicy) -> bool {
+        let changed = self.routing != routing;
+        self.routing = routing;
+        changed
+    }
+
+    fn compute_effective(&self, server_ip: Option<Ipv4Addr>) -> Result<EffectiveRoutes> {
+        let local_subnets = lan::local_ipv4_subnets(&self.desired.interface);
+        routing::effective_routes(&self.desired.tunnel, self.routing, &local_subnets, server_ip)
+    }
+
     fn intact(&self, proxy: &Proxy) -> bool {
-        self.applied && self.interfaces.intact(&self.desired, proxy)
+        if !self.applied {
+            return false;
+        }
+        let Ok(current) = self.compute_effective(self.server_ip) else { return false };
+        current == self.effective && self.interfaces.intact(&self.desired, &self.effective, proxy)
     }
 
     fn apply(&mut self, key: &[u8; 32], proxy: &Proxy) -> Result<()> {
         self.applied = false;
-        let retained = if let Some(relay) = &self.desired.tunnel.relay {
-            proxy.retain(relay)?
-        } else {
-            proxy.clear()?;
-            std::collections::BTreeSet::new()
-        };
-        if let Some(mesh) = self.interfaces.apply(&self.desired, key, &retained)? {
-            proxy.commit(mesh, self.lease)?;
+        let initial_server_ip = self.interfaces.hub_ipv4(&self.desired).or(self.server_ip);
+        let desired = &self.desired;
+        let routing = self.routing;
+        let interfaces = &mut self.interfaces;
+        let (effective, mesh, server_ip) = apply_with_server_ip_recheck(
+            initial_server_ip,
+            |ip| {
+                let local_subnets = lan::local_ipv4_subnets(&desired.interface);
+                routing::effective_routes(&desired.tunnel, routing, &local_subnets, ip)
+            },
+            |effective| {
+                let retained = if let Some(relay) = &desired.tunnel.relay {
+                    proxy.retain(relay, effective)?
+                } else {
+                    proxy.clear()?;
+                    std::collections::BTreeSet::new()
+                };
+                let mesh = interfaces.apply(desired, effective, key, &retained)?;
+                Ok(mesh.map(|m| {
+                    let ip = match m.server.ip() {
+                        IpAddr::V4(v4) => Some(v4),
+                        IpAddr::V6(_) => None,
+                    };
+                    (m, ip)
+                }))
+            },
+        )?;
+        for route in &effective.external_routes {
+            if route.state == ExternalRouteState::LocalConflict {
+                log!(
+                    Warn,
+                    "skipping external subnet route that conflicts with local network or server endpoint",
+                    cidr = route.cidr,
+                    gateway = route.gateway,
+                );
+            }
         }
+        if let Some(mesh) = mesh {
+            self.server_ip = server_ip;
+            if let Err(error) = proxy.commit(mesh, self.lease) {
+                self.interfaces.clear_gateway(Some(&self.desired.interface));
+                return Err(error);
+            }
+        } else {
+            self.server_ip = self.interfaces.hub_ipv4(&self.desired).or(self.server_ip);
+        }
+        let gateway_cidrs = effective.gateway_cidrs();
+        let overlay = Ipv4Cidr::parse_overlay_network(&self.desired.tunnel.address)
+            .ok_or(Error::InvalidConfig("invalid tunnel address"))?;
+        self.interfaces.apply_gateway(&self.desired.interface, overlay, &gateway_cidrs)?;
+        self.effective = effective;
         self.applied = true;
         Ok(())
     }
 
     fn verify_trial(&mut self, paths: &Paths, key: &[u8; 32], proxy: &Proxy, generation: Option<&str>) -> Result<()> {
+        self.set_routing(RoutingPolicy::load(paths));
         self.apply(key, proxy)?;
-        let (lease, config) = poll(&self.desired, 0, selfupdate::update_channel(paths), generation, proxy)?;
+        let (lease, config) =
+            poll(&self.desired, 0, selfupdate::update_channel(paths), generation, self.routing.gateway, proxy)?;
         let config = config.ok_or(Error::BadReply("trial did not receive a live peer policy"))?;
         self.accept(Some(config), lease, key, proxy)
     }
@@ -203,8 +295,10 @@ impl TunnelPolicy {
 
     fn restrict(&mut self, key: &[u8; 32], proxy: &Proxy) {
         self.desired = self.bootstrap.clone();
+        self.effective = EffectiveRoutes::default();
         self.lease = Lease::default();
         self.applied = false;
+        self.interfaces.clear_gateway(Some(&self.desired.interface));
         let result = proxy.clear().and_then(|()| {
             self.interfaces.check_ownership(&self.desired.interface)?;
             self.apply(key, proxy)
@@ -216,6 +310,28 @@ impl TunnelPolicy {
             }
         }
     }
+}
+
+fn apply_with_server_ip_recheck<M>(
+    initial_server_ip: Option<Ipv4Addr>,
+    mut compute: impl FnMut(Option<Ipv4Addr>) -> Result<EffectiveRoutes>,
+    mut apply_once: impl FnMut(&EffectiveRoutes) -> Result<Option<(M, Option<Ipv4Addr>)>>,
+) -> Result<(EffectiveRoutes, Option<M>, Option<Ipv4Addr>)> {
+    let mut effective = compute(initial_server_ip)?;
+    let Some((mut mesh, mut applied_server_ip)) = apply_once(&effective)? else {
+        return Ok((effective, None, initial_server_ip));
+    };
+    if applied_server_ip != initial_server_ip {
+        let recomputed = compute(applied_server_ip)?;
+        if recomputed != effective {
+            effective = recomputed;
+            let (reapplied, next_ip) =
+                apply_once(&effective)?.ok_or(Error::InvalidConfig("relay config vanished during re-apply"))?;
+            mesh = reapplied;
+            applied_server_ip = next_ip;
+        }
+    }
+    Ok((effective, Some(mesh), applied_server_ip))
 }
 
 struct UpdateSchedule {
@@ -280,7 +396,7 @@ fn poll_wait(config: &AgentConfig, immediate: bool) -> u64 {
     }
 }
 
-fn refresh_hub(policy: &TunnelPolicy, last_refresh: &mut Option<Instant>, proxy: &Proxy) {
+fn refresh_hub(policy: &mut TunnelPolicy, last_refresh: &mut Option<Instant>, proxy: &Proxy) {
     if let Some(hub) = policy.interfaces.hub()
         && hub.attached()
         && let Ok(Some(dev)) = hub.device()
@@ -289,24 +405,45 @@ fn refresh_hub(policy: &TunnelPolicy, last_refresh: &mut Option<Instant>, proxy:
         let due = last_refresh.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
         if stale && due {
             *last_refresh = Some(Instant::now());
-            if let Err(e) = tunnel::refresh_endpoints(&policy.desired, hub, &dev, proxy) {
-                log!(Warn, "cannot refresh endpoints", error = e);
+            match tunnel::refresh_endpoints(&policy.desired, hub, &dev, proxy) {
+                Ok(n) if n > 0 => {
+                    policy.server_ip = policy
+                        .desired
+                        .tunnel
+                        .peers
+                        .first()
+                        .and_then(|p| tunnel::resolve(&p.endpoint))
+                        .and_then(|addr| match addr.ip() {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        })
+                        .or(policy.server_ip);
+                }
+                Ok(_) => {}
+                Err(e) => log!(Warn, "cannot refresh endpoints", error = e),
             }
         }
     }
 }
 
-fn initial_status(paths: &Paths, saved: &Saved, proxy: &Proxy) -> (Option<StatusFile>, Status) {
+fn initial_status(
+    paths: &Paths,
+    saved: &Saved,
+    routing_policy: RoutingPolicy,
+    effective: &EffectiveRoutes,
+    proxy: &Proxy,
+) -> (Option<StatusFile>, Status) {
     let mut status = StatusFile::open(&paths.run_dir)
         .inspect_err(|e| log!(Debug, "cannot open the status directory", error = e))
         .ok();
     let st = Status { state: "starting", last_contact: 0, last_error: String::new() };
-    write_status(status.as_mut(), saved, &st, proxy);
+    write_status(status.as_mut(), saved, &st, routing_policy, effective, proxy);
     (status, st)
 }
 
 pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: Option<String>) -> Result<()> {
     let mut policy = TunnelPolicy::new(&Saved::load(&args.paths.config())?)?;
+    policy.set_routing(RoutingPolicy::load(&args.paths));
     let proxy = Proxy::start()?;
     let key = state::load_key(&args.paths.key())?;
     let saved = &policy.desired;
@@ -323,6 +460,7 @@ pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: O
         Ok(())
     };
     log!(Info, "stopping; removing interface", iface = policy.desired.interface);
+    policy.interfaces.clear_gateway(Some(&policy.desired.interface));
     let cleared = proxy.clear();
     policy.interfaces.remove().and(cleared).and(result)
 }
@@ -335,7 +473,7 @@ fn run_loop(
     key: &[u8; 32],
     proxy: &Proxy,
 ) {
-    let (mut status, mut st) = initial_status(&args.paths, &policy.desired, proxy);
+    let (mut status, mut st) = initial_status(&args.paths, &policy.desired, policy.routing, &policy.effective, proxy);
     let mut backoff = 0;
     let mut last_refresh: Option<Instant> = None;
     let mut updates = UpdateSchedule::new(cooldown);
@@ -343,17 +481,30 @@ fn run_loop(
     // connection right after start instead of after the first long-poll.
     let mut first = true;
     while !stopping() {
+        let reloaded = take_reload();
+        let policy_changed = policy.set_routing(RoutingPolicy::load(&args.paths));
+        if reloaded || policy_changed {
+            log!(
+                Info,
+                "reloaded local routing policy",
+                gateway = policy.routing.gateway,
+                accept_routes = policy.routing.accept_routes,
+            );
+        }
         policy.persist(&args.paths);
-        if !policy.intact(proxy) {
+        if policy_changed || !policy.intact(proxy) {
             match policy.apply(key, proxy) {
                 Ok(()) => {
                     log!(Info, "tunnel configured", address = policy.desired.tunnel.address);
+                    if policy_changed {
+                        write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, proxy);
+                    }
                 }
                 Err(e) => {
                     log!(Error, "cannot configure tunnel", error = e);
                     st.state = "error";
                     st.last_error = e.to_string();
-                    write_status(status.as_mut(), &policy.desired, &st, proxy);
+                    write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, proxy);
                     sleep(30);
                     continue;
                 }
@@ -361,12 +512,12 @@ fn run_loop(
         }
 
         let saved = &policy.desired;
-        let wait = poll_wait(&saved.tunnel, first || backoff != 0);
+        let wait = poll_wait(&saved.tunnel, first || backoff != 0 || reloaded || policy_changed);
         first = false;
         let started = Instant::now();
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
         let channel = selfupdate::update_channel(&args.paths);
-        match poll(saved, wait, channel, generation.as_deref(), proxy) {
+        match poll(saved, wait, channel, generation.as_deref(), policy.routing.gateway, proxy) {
             Ok((lease, result)) => {
                 let unchanged = result.is_none();
                 backoff = 0;
@@ -385,6 +536,10 @@ fn run_loop(
                 policy.persist(&args.paths);
             }
             Err(_) if stopping() => break,
+            Err(_) if reloading() => {
+                backoff = 0;
+                continue;
+            }
             Err(e) => {
                 if matches!(e, Error::Server { status: 403, .. }) {
                     policy.restrict(key, proxy);
@@ -406,7 +561,7 @@ fn run_loop(
         }
 
         refresh_hub(policy, &mut last_refresh, proxy);
-        write_status(status.as_mut(), &policy.desired, &st, proxy);
+        write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, proxy);
         sleep(backoff);
     }
 }
@@ -428,7 +583,9 @@ mod tests {
             for (status, body) in [("200 OK", body.as_str()), ("304 Not Modified", "")] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&socket).lines().map(std::result::Result::unwrap);
-                assert!(lines.next().unwrap().contains("&e2ee=1&session="));
+                let first_line = lines.next().unwrap();
+                assert!(first_line.contains("&e2ee=1&session="));
+                assert!(first_line.contains("&subnets=1&gateway=0"));
                 for line in lines {
                     if line.is_empty() {
                         break;
@@ -439,7 +596,7 @@ mod tests {
         });
         let proxy = Proxy::start().unwrap();
         for _ in 0..2 {
-            assert!(matches!(poll(&saved, 0, Release, None, &proxy), Err(Error::BadReply(_))));
+            assert!(matches!(poll(&saved, 0, Release, None, false, &proxy), Err(Error::BadReply(_))));
         }
         server.join().unwrap();
     }
@@ -485,7 +642,79 @@ mod tests {
             assert!(schedule.due(Release, target, last + UPDATE_RETRY));
         }
     }
+
+    #[test]
+    fn server_ip_recheck_reapplies_when_applied_endpoint_conflicts_and_skips_when_unchanged() {
+        use super::{AgentConfig, ExternalRouteState, Ipv4Addr, RoutingPolicy, apply_with_server_ip_recheck, routing};
+        use warren_proto::{PeerConfig, RelayConfig, codec};
+
+        let gw = Ipv4Addr::new(10, 77, 0, 10);
+        let cfg = AgentConfig {
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [1; 32],
+                peers: vec![PeerConfig {
+                    public_key: codec::encode_key(&[2; 32]),
+                    endpoint: String::new(),
+                    allowed_ips: vec!["10.77.0.10/32".into(), "203.0.113.0/24".into(), "192.168.10.0/24".into()],
+                    keepalive: 0,
+                }],
+                routes: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let policy = RoutingPolicy { gateway: false, accept_routes: true };
+        let compute = |ip| routing::effective_routes(&cfg, policy, &[], ip);
+
+        // Unknown initial server IP, then real applied hub IP lies inside 203.0.113.0/24 -> re-applies.
+        let mut applied_cidrs = Vec::new();
+        let (effective, mesh, server_ip) = apply_with_server_ip_recheck(None, compute, |eff| {
+            applied_cidrs.push(eff.active_external_cidrs().collect::<Vec<_>>());
+            Ok(Some((applied_cidrs.len(), Some(Ipv4Addr::new(203, 0, 113, 5)))))
+        })
+        .unwrap();
+        assert_eq!(applied_cidrs.len(), 2);
+        assert_eq!(applied_cidrs[0], vec!["192.168.10.0/24".parse().unwrap(), "203.0.113.0/24".parse().unwrap()]);
+        assert_eq!(applied_cidrs[1], vec!["192.168.10.0/24".parse().unwrap()]);
+        assert_eq!(mesh, Some(2));
+        assert_eq!(server_ip, Some(Ipv4Addr::new(203, 0, 113, 5)));
+        assert_eq!(effective.peer_subnets[&gw], vec!["192.168.10.0/24".parse().unwrap()]);
+        assert!(
+            effective.external_routes.iter().any(|r| {
+                r.cidr == "203.0.113.0/24".parse().unwrap() && r.state == ExternalRouteState::LocalConflict
+            })
+        );
+
+        // Applied IP changes to another non-conflicting IP -> no second apply needed.
+        let mut calls = 0;
+        let (effective, mesh, server_ip) =
+            apply_with_server_ip_recheck(Some(Ipv4Addr::new(198, 51, 100, 1)), compute, |_| {
+                calls += 1;
+                Ok(Some((calls, Some(Ipv4Addr::new(198, 51, 100, 2)))))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(mesh, Some(1));
+        assert_eq!(server_ip, Some(Ipv4Addr::new(198, 51, 100, 2)));
+        assert_eq!(
+            effective.peer_subnets[&gw],
+            vec!["192.168.10.0/24".parse().unwrap(), "203.0.113.0/24".parse().unwrap()]
+        );
+
+        // Fallback initial server IP already flags conflict -> single apply suffices.
+        let mut calls = 0;
+        let (effective, mesh, server_ip) =
+            apply_with_server_ip_recheck(Some(Ipv4Addr::new(203, 0, 113, 5)), compute, |_| {
+                calls += 1;
+                Ok(Some((calls, Some(Ipv4Addr::new(203, 0, 113, 5)))))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(mesh, Some(1));
+        assert_eq!(server_ip, Some(Ipv4Addr::new(203, 0, 113, 5)));
+        assert_eq!(effective.peer_subnets[&gw], vec!["192.168.10.0/24".parse().unwrap()]);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod kernel_tests;
+pub(crate) mod kernel_tests;
