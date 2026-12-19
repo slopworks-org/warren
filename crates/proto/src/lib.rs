@@ -6,12 +6,14 @@
 
 pub mod cidr;
 pub mod codec;
+pub mod dns;
 mod error;
 pub mod kv;
 pub mod register;
 pub mod relay;
 
 pub use cidr::{Ipv4Cidr, sanitize_route_label};
+pub use dns::{DnsConfig, DnsHost, DnsRule};
 pub use error::Error;
 pub use kv::Kv;
 
@@ -454,6 +456,8 @@ pub struct AgentConfig {
     pub relay: Option<RelayConfig>,
     /// External IPv4 subnets this device forwards as a subnet gateway.
     pub gateway_routes: Vec<SubnetRoute>,
+    /// Split DNS rules and internal device naming records.
+    pub dns: DnsConfig,
     /// Requested agent version, empty when there is no dashboard request.
     /// This is a hint. The agent's local policy and official release decide what runs.
     pub update: String,
@@ -486,6 +490,9 @@ impl AgentConfig {
         for r in &self.gateway_routes {
             kv.push("gateway_route", r.encode());
         }
+        if !self.dns.is_empty() {
+            self.dns.push_kv(kv);
+        }
         if !self.update.is_empty() {
             kv.push("update", &self.update);
             if let Some(generation) = &self.update_generation {
@@ -508,6 +515,7 @@ impl AgentConfig {
             control: kv.req("control")?.to_string(),
             peers: kv.get_all("peer").map(|l| PeerConfig::parse(l, "peer")).collect::<Result<Vec<_>, _>>()?,
             gateway_routes: parse_gateway_routes(kv, kv.req("address")?, kv.req("control")?)?,
+            dns: dns::parse_config(kv, kv.req("address")?, kv.req("control")?)?,
             update: kv.get("update").unwrap_or_default().to_string(),
             update_generation: kv.get("update_generation").map(str::to_string),
         };
@@ -564,6 +572,7 @@ mod tests {
             }],
             relay: None,
             gateway_routes: Vec::new(),
+            dns: DnsConfig::default(),
             update: String::new(),
             update_generation: None,
         };
@@ -571,6 +580,7 @@ mod tests {
         assert!(!text.contains("update"));
         assert!(!text.contains("gateway_route"));
         assert!(!text.contains("e2ee_route"));
+        assert!(!text.contains("dns_"));
         let back = AgentConfig::from_kv(&Kv::parse(&text).unwrap()).unwrap();
         assert_eq!(cfg, back);
         let host = "10.77.0.7";
@@ -628,6 +638,7 @@ mod tests {
             }],
             relay: None,
             gateway_routes: Vec::new(),
+            dns: DnsConfig::default(),
             update: String::new(),
             update_generation: None,
         }
@@ -792,6 +803,7 @@ mod tests {
                 routes: Vec::new(),
             }),
             gateway_routes: Vec::new(),
+            dns: DnsConfig::default(),
             update: String::new(),
             update_generation: None,
         };
@@ -804,6 +816,101 @@ mod tests {
         let actual = cfg.to_kv().encode();
         assert_eq!(actual, expected);
         assert_eq!(fnv64(actual.as_bytes()), fnv64(expected.as_bytes()));
+    }
+
+    #[test]
+    fn dns_config_roundtrip_and_validation() {
+        let base = test_base_config();
+        let full = AgentConfig {
+            dns: DnsConfig {
+                domain: Some("warren.internal".into()),
+                rules: vec![
+                    DnsRule {
+                        domain: "corp.example.com".into(),
+                        nameservers: vec![
+                            SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 53), 53),
+                            SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 54), 5353),
+                        ],
+                        label: "Office DNS".into(),
+                    },
+                    DnsRule {
+                        domain: "lab".into(),
+                        nameservers: vec![SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 9), 53)],
+                        label: String::new(),
+                    },
+                ],
+                hosts: vec![
+                    DnsHost { name: "laptop".into(), address: Ipv4Addr::new(10, 77, 0, 5) },
+                    DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 9) },
+                ],
+            },
+            ..base.clone()
+        };
+        assert!(!full.dns.is_empty());
+        let encoded = full.to_kv().encode();
+        assert!(encoded.contains("dns_domain=warren.internal\n"));
+        assert!(encoded.contains("dns_rule=corp.example.com 192.168.10.53,192.168.10.54:5353 Office DNS\n"));
+        assert!(encoded.contains("dns_rule=lab 10.77.0.9\n"));
+        assert!(encoded.contains("dns_host=laptop 10.77.0.5\n"));
+        assert!(encoded.contains("dns_host=nas 10.77.0.9\n"));
+        let decoded = AgentConfig::from_kv(&Kv::parse(&encoded).unwrap()).unwrap();
+        assert_eq!(decoded, full);
+
+        // Single-label or duplicate dns_domain rejected.
+        for bad_domain in ["single", ".warren.internal", "bad_label.internal"] {
+            let mut kv = base.to_kv();
+            kv.push("dns_domain", bad_domain);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("dns_domain")), "{bad_domain}");
+        }
+        let mut dup_domain = base.to_kv();
+        dup_domain.push("dns_domain", "warren.internal");
+        dup_domain.push("dns_domain", "mesh.internal");
+        assert_eq!(AgentConfig::from_kv(&dup_domain), Err(Error::BadField("dns_domain")));
+
+        // Invalid dns_rule cases: loopback, duplicate ns, >4 ns, control IP, duplicate rule, matches dns_domain.
+        for bad_rule in [
+            "corp.example.com",
+            "corp.example.com 127.0.0.1",
+            "corp.example.com 0.0.0.0",
+            "corp.example.com 169.254.1.1",
+            "corp.example.com 224.0.0.251",
+            "corp.example.com 10.77.0.1",
+            "corp.example.com 1.1.1.1,1.1.1.1",
+            "corp.example.com 1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9",
+            "corp.example.com 1.1.1.1:0",
+            ".corp.example.com 1.1.1.1",
+            &format!("corp.example.com 1.1.1.1 {}", "x".repeat(65)),
+        ] {
+            let mut kv = base.to_kv();
+            kv.push("dns_rule", bad_rule);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("dns_rule")), "{bad_rule}");
+        }
+        let mut dup_rule = base.to_kv();
+        dup_rule.push("dns_rule", "corp.example.com 192.168.10.53");
+        dup_rule.push("dns_rule", "CORP.EXAMPLE.COM 192.168.10.54");
+        assert_eq!(AgentConfig::from_kv(&dup_rule), Err(Error::BadField("dns_rule")));
+
+        let mut collision_rule = base.to_kv();
+        collision_rule.push("dns_domain", "warren.internal");
+        collision_rule.push("dns_rule", "warren.internal 192.168.10.53");
+        assert_eq!(AgentConfig::from_kv(&collision_rule), Err(Error::BadField("dns_rule")));
+
+        // dns_host without dns_domain, duplicate label, control IP, outside overlay, or invalid label rejected.
+        let mut orphan_host = base.to_kv();
+        orphan_host.push("dns_host", "laptop 10.77.0.5");
+        assert_eq!(AgentConfig::from_kv(&orphan_host), Err(Error::BadField("dns_host")));
+
+        for bad_host in ["bad.label 10.77.0.5", "-bad 10.77.0.5", "ctrl 10.77.0.1", "ext 192.168.1.5", "onlyname"] {
+            let mut kv = base.to_kv();
+            kv.push("dns_domain", "warren.internal");
+            kv.push("dns_host", bad_host);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("dns_host")), "{bad_host}");
+        }
+        let mut dup_host = base.to_kv();
+        dup_host.push("dns_domain", "warren.internal");
+        dup_host.push("dns_host", "laptop 10.77.0.5");
+        dup_host.push("dns_host", "LAPTOP 10.77.0.6");
+        assert_eq!(AgentConfig::from_kv(&dup_host), Err(Error::BadField("dns_host")));
     }
 
     #[test]

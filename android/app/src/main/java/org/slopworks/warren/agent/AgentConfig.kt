@@ -145,6 +145,120 @@ internal class RelayConfig(
     val routes: List<ExternalRoute> = emptyList(),
 )
 
+private const val MAX_DNS_LABEL_LEN = 63
+private const val MAX_DNS_DOMAIN_LEN = 253
+
+private fun isAsciiAlphaNum(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
+
+private fun isValidDnsLabel(label: String): Boolean {
+    if (label.isEmpty() || label.length > MAX_DNS_LABEL_LEN) return false
+    if (!isAsciiAlphaNum(label.first()) || !isAsciiAlphaNum(label.last())) return false
+    return label.all { isAsciiAlphaNum(it) || it == '-' }
+}
+
+internal fun normalizeDnsLabel(raw: String): String {
+    val trimmed = raw.trim()
+    require(isValidDnsLabel(trimmed))
+    return trimmed.lowercase()
+}
+
+internal fun normalizeDnsDomain(raw: String): String {
+    val trimmed = raw.trim()
+    val stripped = trimmed.removeSuffix(".")
+    require(stripped.isNotEmpty() && stripped.length <= MAX_DNS_DOMAIN_LEN)
+    require(stripped.split('.').all(::isValidDnsLabel))
+    return stripped.lowercase()
+}
+
+internal fun normalizeInternalDomain(raw: String): String {
+    val domain = normalizeDnsDomain(raw)
+    require('.' in domain)
+    return domain
+}
+
+internal data class DnsNameserver(val ip: Ipv4, val port: Int = 53) {
+    init { require(port in 1..65535) }
+
+    override fun toString(): String = if (port == 53) ip.toString() else "$ip:$port"
+
+    companion object {
+        fun isValidNameserverIp(ip: Ipv4): Boolean {
+            val a = (ip.bits ushr 24) and 0xff
+            val b = (ip.bits ushr 16) and 0xff
+            return !(a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224)
+        }
+
+        fun parse(raw: String): DnsNameserver {
+            val trimmed = raw.trim()
+            val colon = trimmed.indexOf(':')
+            val (ip, port) = if (colon >= 0) {
+                require(colon == trimmed.lastIndexOf(':'))
+                val ipStr = trimmed.substring(0, colon)
+                val portStr = trimmed.substring(colon + 1)
+                require(portStr.isNotEmpty() && !(portStr.length > 1 && portStr.startsWith('0')) && portStr.all { it in '0'..'9' })
+                val parsedPort = portStr.toInt()
+                require(parsedPort in 1..65535)
+                Ipv4.parse(ipStr) to parsedPort
+            } else {
+                Ipv4.parse(trimmed) to 53
+            }
+            require(isValidNameserverIp(ip))
+            return DnsNameserver(ip, port)
+        }
+    }
+}
+
+internal data class DnsRule(
+    val domain: String,
+    val nameservers: List<DnsNameserver>,
+    val label: String? = null,
+) {
+    companion object {
+        const val MAX_NAMESERVERS = 4
+
+        fun parse(row: String): DnsRule {
+            val space = row.indexOf(' ')
+            require(space > 0)
+            val domain = normalizeDnsDomain(row.substring(0, space))
+            val rest = row.substring(space + 1)
+            val labelSplit = rest.indexOf(' ')
+            val nsPart = if (labelSplit >= 0) rest.substring(0, labelSplit) else rest
+            val rawLabel = if (labelSplit >= 0) rest.substring(labelSplit + 1) else ""
+            val nameservers = mutableListOf<DnsNameserver>()
+            val seen = mutableSetOf<DnsNameserver>()
+            for (part in nsPart.split(',')) {
+                val ns = DnsNameserver.parse(part)
+                require(seen.add(ns) && nameservers.size < MAX_NAMESERVERS)
+                nameservers.add(ns)
+            }
+            require(nameservers.isNotEmpty())
+            require(rawLabel.none(Char::isISOControl))
+            val label = rawLabel.trim().takeIf { it.isNotEmpty() }
+            require(label == null || label.codePointCount(0, label.length) <= 64)
+            return DnsRule(domain, nameservers, label)
+        }
+    }
+}
+
+internal data class DnsHost(val name: String, val address: Ipv4) {
+    companion object {
+        fun parse(row: String): DnsHost {
+            val parts = row.split(' ')
+            require(parts.size == 2)
+            return DnsHost(normalizeDnsLabel(parts[0]), Ipv4.parse(parts[1]))
+        }
+    }
+}
+
+internal data class DnsConfig(
+    val domain: String? = null,
+    val rules: List<DnsRule> = emptyList(),
+    val hosts: List<DnsHost> = emptyList(),
+) {
+    val isEmpty: Boolean get() = domain == null && rules.isEmpty() && hosts.isEmpty()
+    val hasContent: Boolean get() = domain != null || rules.isNotEmpty()
+}
+
 private fun Pairs.requiresEncryption() =
     all("e2ee") == listOf("1") || all("e2ee_required") == listOf("1") || all("relay_secret").isNotEmpty()
 
@@ -174,6 +288,7 @@ internal class AgentConfig(
     val routePeers: List<RoutePeer>?,
     val routePage: RoutePage?,
     val relay: RelayConfig? = null,
+    val dns: DnsConfig = DnsConfig(),
 ) {
     val requiresEncryption = relay != null || Pairs.parse(wire).requiresEncryption()
     val isBootstrap get() = version == BOOTSTRAP_VERSION
@@ -251,8 +366,43 @@ internal class AgentConfig(
             val routePeers = if (marker == listOf("1")) targets.parse(fields) else null
             val routePage = if (marker == listOf("2")) RoutePage.parse(fields, targets) else null
             require(marker.isNotEmpty() || fields.all("route_peer").isEmpty())
+            val dns = parseDns(fields, address, controlIp)
             return AgentConfig(fields.encode("mac"), fields.one("version").toULong(),
-                fields.one("device_id").toULong(), fields.one("name"), address, control, hub, lan, routePeers, routePage, relay)
+                fields.one("device_id").toULong(), fields.one("name"), address, control, hub, lan, routePeers, routePage, relay, dns)
+        }
+
+        private fun parseDns(fields: Pairs, address: Prefix, controlIp: Ipv4): DnsConfig {
+            val domainValues = fields.all("dns_domain")
+            val ruleValues = fields.all("dns_rule")
+            val hostValues = fields.all("dns_host")
+            if (domainValues.isEmpty() && ruleValues.isEmpty() && hostValues.isEmpty()) {
+                return DnsConfig()
+            }
+            require(domainValues.size <= 1)
+            val domain = domainValues.singleOrNull()?.let(::normalizeInternalDomain)
+            val overlay = Prefix(address.network(), address.bits)
+
+            val rules = mutableListOf<DnsRule>()
+            val seenDomains = mutableSetOf<String>()
+            for (line in ruleValues) {
+                val rule = DnsRule.parse(line)
+                require(domain == null || (rule.domain != domain && !rule.domain.endsWith(".$domain")))
+                require(seenDomains.add(rule.domain))
+                require(rule.nameservers.none { it.ip == controlIp })
+                rules.add(rule)
+            }
+
+            val hosts = mutableListOf<DnsHost>()
+            val seenHosts = mutableSetOf<String>()
+            for (line in hostValues) {
+                require(domain != null)
+                val host = DnsHost.parse(line)
+                require(overlay.contains(host.address) && host.address != controlIp)
+                require(seenHosts.add(host.name))
+                hosts.add(host)
+            }
+
+            return DnsConfig(domain, rules, hosts)
         }
     }
 }

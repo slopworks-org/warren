@@ -76,7 +76,7 @@ fn enrollment_config(token: &RegToken, nonce: &str, reply: &Kv) -> Result<AgentC
     AgentConfig::from_kv(reply).map_err(|source| Error::Format { what: "registration reply", source })
 }
 
-pub fn run(args: &Args, gateway: bool, no_accept_routes: bool) -> Result<()> {
+pub fn run(args: &Args, gateway: bool, no_accept_routes: bool, no_accept_dns: bool) -> Result<()> {
     let (Some(server), Some(token)) = (&args.server, &args.token) else {
         return Err(Error::Usage("`warren up` needs --server and --token".into()));
     };
@@ -126,6 +126,9 @@ pub fn run(args: &Args, gateway: bool, no_accept_routes: bool) -> Result<()> {
     saved.store(&paths.config())?;
     if gateway || no_accept_routes {
         crate::routing::store(paths, gateway.then_some(true), no_accept_routes.then_some(false))?;
+    }
+    if no_accept_dns {
+        crate::dns::store(paths, false)?;
     }
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 

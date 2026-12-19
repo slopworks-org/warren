@@ -7,6 +7,7 @@
 
 mod admin;
 mod devices;
+mod dns;
 mod groups;
 mod profile;
 mod routes;
@@ -100,6 +101,13 @@ impl From<DbError> for ApiError {
             DbError::Conflict => ApiError::Conflict("that name is already taken".into()),
             DbError::RouteOverlap { .. } => ApiError::Conflict("Subnet overlaps an active route.".into()),
             DbError::OverlayConflict => ApiError::Conflict("Subnet overlaps the Warren overlay network.".into()),
+            DbError::DnsNameConflict => ApiError::Conflict("dns name is already in use".into()),
+            DbError::DnsDomainConflict => {
+                ApiError::Conflict("Internal DNS domain conflicts with an existing split DNS rule.".into())
+            }
+            DbError::DnsRuleMatchesInternalDomain => ApiError::Conflict(
+                "Split DNS rule domain cannot match or be a subdomain of the internal DNS domain.".into(),
+            ),
             DbError::Invalid(msg) => ApiError::BadRequest(msg.into()),
             other => ApiError::internal(other),
         }
@@ -350,7 +358,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/roles", get(admin::roles))
         .route("/invites", get(admin::invites).post(admin::create_invite))
         .route("/invites/{id}", delete(admin::delete_invite))
-        .route("/settings", get(admin::settings).put(admin::update_settings))
+        .route("/settings", get(admin::settings).put(admin::update_settings).patch(admin::patch_settings))
+        .route("/dns/rules", get(dns::list).post(dns::create))
+        .route("/dns/rules/{id}", axum::routing::patch(dns::update).delete(dns::remove))
         .route("/acl", get(admin::acl).post(admin::create_acl))
         .route("/acl/{id}", delete(admin::delete_acl))
         .route("/audit", get(admin::audit))

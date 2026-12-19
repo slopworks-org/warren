@@ -14,6 +14,7 @@ use axum::response::IntoResponse;
 use http::header::CACHE_CONTROL;
 use serde::Deserialize;
 use serde_json::json;
+use warren_proto::dns::normalize_dns_label;
 use warren_proto::register::{RegToken, TOKEN_ID_LEN, TOKEN_SECRET_LEN};
 
 /// A device the caller may see: their own, or any with `devices.all`.
@@ -127,27 +128,42 @@ pub async fn create_token(caller: Caller, Json(req): Json<TokenReq>) -> ApiResul
 #[derive(Deserialize)]
 pub struct UpdateReq {
     name: Option<String>,
+    dns_name: Option<String>,
     enabled: Option<bool>,
     group_ids: Option<Vec<i64>>,
 }
 
-/// `PATCH /api/v1/devices/{id}`: rename, disable/enable, or update group memberships.
+/// `PATCH /api/v1/devices/{id}`: rename, update DNS name, disable/enable, or update group memberships.
 pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateReq>) -> JsonResult {
     let d = visible(&caller.state, &caller.auth, id)?;
     if d.kind != DeviceKind::Agent && req.enabled == Some(true) {
         return Err(ApiError::Conflict("legacy manual devices cannot be enabled; enroll with the Warren agent".into()));
     }
     let name = req.name.as_deref().map(|name| required_name(name, "device")).transpose()?;
+    let dns_name = req
+        .dns_name
+        .as_deref()
+        .map(|raw| {
+            normalize_dns_label(raw).ok_or_else(|| {
+                ApiError::bad(
+                    "DNS name must be 1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
+                )
+            })
+        })
+        .transpose()?;
     let groups = req.group_ids.as_deref().map(|ids| (d.user_id, ids));
     caller
         .state
         .db
-        .edit_device(id, name.as_deref(), req.enabled, groups, Some(caller.state.network.cidr()))
+        .edit_device(id, name.as_deref(), dns_name.as_deref(), req.enabled, groups, Some(caller.state.network.cidr()))
         .map_err(|e| map_route_db_err(&caller.auth, e))?;
     rebuild(&caller.state)?;
     let mut what = Vec::new();
     if let Some(n) = &name {
         what.push(format!("renamed {:?} to {n:?}", d.name));
+    }
+    if let Some(dns) = &dns_name {
+        what.push(format!("dns_name {:?} → {dns:?}", d.dns_name));
     }
     if let Some(e) = req.enabled {
         what.push(if e { "enabled".into() } else { "disabled".into() });

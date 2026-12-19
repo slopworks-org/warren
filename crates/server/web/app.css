@@ -139,6 +139,8 @@ input, select, textarea {
 input[type=checkbox] { width: auto; }
 select.inline { width: auto; max-width: 100%; padding: 4px 8px; }
 textarea { min-height: 120px; }
+textarea.dns-ns-input { min-height: 76px; }
+.dns-gw-chips { margin-top: 4px; }
 
 .row { display: flex; gap: 12px; }
 .row > * { flex: 1; min-width: 0; }

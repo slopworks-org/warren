@@ -7,6 +7,7 @@
 
 mod cli;
 mod daemon;
+mod dns;
 mod error;
 mod gateway;
 mod http;
@@ -108,12 +109,15 @@ fn main() -> ExitCode {
             print!("{}", cli::SERVICE_HELP);
             Ok(())
         }
-        Command::Up { gateway, no_accept_routes } => up::run(&args, gateway, no_accept_routes),
+        Command::Up { gateway, no_accept_routes, no_accept_dns } => {
+            up::run(&args, gateway, no_accept_routes, no_accept_dns)
+        }
         Command::Run => install_signal_handlers()
             .map_err(error::Error::io("installing signal handlers"))
             .and_then(|()| update_service::run(&args)),
         Command::Status => status::status(&args),
         Command::Routes { gateway, accept } => routing::run(&args.paths, gateway, accept),
+        Command::Dns { accept } => dns::run(&args.paths, accept),
         Command::Update { check, remote, channel } => selfupdate::run(&args.paths, check, remote, channel),
         Command::Down => status::down(&args),
         Command::Version => {

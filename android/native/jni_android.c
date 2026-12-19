@@ -9,6 +9,8 @@ extern int warrenSocket(int mesh, int ipv6);
 extern int warrenLanPort(void);
 extern int warrenSetHub(char *config);
 extern int warrenSetLAN(char *config, char *ips, char *relay, int64_t deadline);
+extern int warrenSetDNS(char *config);
+extern int warrenDNSSocket(int ipv6);
 extern char *warrenDirectPaths(void);
 extern void warrenClose(void);
 
@@ -64,6 +66,24 @@ JNIEXPORT jboolean JNICALL BRIDGE(setLan)(JNIEnv *env, jobject self, jstring con
         (*env)->ReleaseStringUTFChars(env, ips, addresses);
     (*env)->ReleaseStringUTFChars(env, config, text);
     return ok;
+}
+
+JNIEXPORT jboolean JNICALL BRIDGE(setDns)(JNIEnv *env, jobject self, jstring config) {
+    const char *text = (*env)->GetStringUTFChars(env, config, NULL);
+    if (!text)
+        return JNI_FALSE;
+    int ok = warrenSetDNS((char *)text);
+    (*env)->ReleaseStringUTFChars(env, config, text);
+    return ok;
+}
+
+JNIEXPORT jintArray JNICALL BRIDGE(dnsSockets)(JNIEnv *env, jobject self) {
+    jint fds[2] = { warrenDNSSocket(0), warrenDNSSocket(1) };
+    jintArray out = (*env)->NewIntArray(env, 2);
+    if (!out)
+        return NULL;
+    (*env)->SetIntArrayRegion(env, out, 0, 2, fds);
+    return out;
 }
 
 JNIEXPORT jstring JNICALL BRIDGE(directPaths)(JNIEnv *env, jobject self) {

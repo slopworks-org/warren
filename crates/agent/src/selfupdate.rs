@@ -345,6 +345,7 @@ impl<'a> Forget<'a> {
             (CHANNEL_NAME, self.paths.config_dir.join("update-channel")),
             (crate::routing::GATEWAY_NAME, self.paths.config_dir.join("gateway")),
             (crate::routing::ACCEPT_ROUTES_NAME, self.paths.config_dir.join("accept-routes")),
+            (crate::dns::ACCEPT_DNS_NAME, self.paths.config_dir.join("accept-dns")),
         ] {
             if unlink_entry(&self.dir, name).map_err(Error::io(format!("deleting {}", path.display())))? {
                 println!("Deleted {}.", path.display());

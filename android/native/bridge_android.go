@@ -119,6 +119,26 @@ func warrenSetLAN(config, ips, relay *C.char, deadline C.int64_t) C.int {
 	return 1
 }
 
+//export warrenSetDNS
+func warrenSetDNS(config *C.char) C.int {
+	if tunnel == nil || tunnel.setDNS(C.GoString(config)) != nil {
+		return 0
+	}
+	return 1
+}
+
+//export warrenDNSSocket
+func warrenDNSSocket(ipv6 C.int) C.int {
+	if tunnel == nil {
+		return -1
+	}
+	v4, v6 := tunnel.dnsSockets()
+	if ipv6 != 0 {
+		return C.int(v6)
+	}
+	return C.int(v4)
+}
+
 //export warrenDirectPaths
 func warrenDirectPaths() *C.char {
 	if tunnel == nil {

@@ -1,6 +1,8 @@
 package org.slopworks.warren.vpn
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.Prefix
@@ -166,6 +168,66 @@ class UnderlayTest {
             UnderlaySnapshot(2, Transport.WIFI, changedLink),
             null,
         ), changes)
+    }
+
+    @Test
+    fun underlayDnsOnlyChangesUpdateInPlaceWithoutTransportRebuild() {
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val dns2 = InetAddress.getByName("8.8.8.8")
+        val dnsV6 = InetAddress.getByName("2001:4860:4860::8888")
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val any = InetAddress.getByName("0.0.0.0")
+
+        assertEquals(listOf(dns1, dnsV6), sanitizeUnderlayDns(listOf(loopback, dns1, any, dns1, dnsV6)))
+
+        val s1 = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns1))
+        val s2 = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns2, dns1))
+        val s3 = UnderlaySnapshot(105, Transport.WIFI, dualStack, listOf(dns2, dnsV6))
+        val s4 = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns2))
+
+        assertTrue(s1.sameTransportAs(s2))
+        assertFalse(s2.sameTransportAs(s3))
+
+        val observedDns = mutableListOf<List<InetAddress>>()
+        val transportEmissions = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int>(onDnsServers = { observedDns.add(it) }) {
+            transportEmissions.add(it)
+        }
+        tracker.available(105)
+        tracker.capabilities(105, Transport.WIFI)
+        tracker.properties(105, wifi, listOf(dns1))
+        tracker.properties(105, wifi, listOf(dns2, dns1))
+        tracker.properties(105, dualStack, listOf(dns2, dnsV6))
+        tracker.properties(105, wifi, listOf(dns2))
+        tracker.lost(105)
+
+        // s2 (DNS-only) and s3 (Wi-Fi IPv6 addition + IPv6 DNS) must NOT trigger a transport rebuild,
+        // while s4 (IPv6 removal) and null (network lost) MUST trigger a transport rebuild.
+        assertEquals(listOf(s1, s4, null), transportEmissions)
+        assertEquals(
+            listOf(listOf(dns1), listOf(dns2, dns1), listOf(dns2, dnsV6), listOf(dns2), emptyList()),
+            observedDns,
+        )
+    }
+
+    @Test
+    fun wifiIpv6RemovalWithUnchangedDnsStillRebinds() {
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val observedDns = mutableListOf<List<InetAddress>>()
+        val transportEmissions = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int>(onDnsServers = { observedDns.add(it) }) {
+            transportEmissions.add(it)
+        }
+
+        tracker.available(105)
+        tracker.capabilities(105, Transport.WIFI)
+        tracker.properties(105, wifi, listOf(dns1))
+        tracker.properties(105, dualStack, listOf(dns1))
+        tracker.properties(105, wifi, listOf(dns1))
+
+        val expectedWifi = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns1))
+        assertEquals(listOf(expectedWifi, expectedWifi), transportEmissions)
+        assertEquals(listOf(listOf(dns1), listOf(dns1), listOf(dns1)), observedDns)
     }
 
     private data class Route(

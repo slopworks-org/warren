@@ -8,7 +8,13 @@ import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.RoutePeer
 
 internal data class PeerPath(
-    val id: String, val address: String, val name: String?, val direct: Boolean, val wifi: Boolean, val encrypted: Boolean,
+    val id: String,
+    val address: String,
+    val name: String?,
+    val direct: Boolean,
+    val wifi: Boolean,
+    val encrypted: Boolean,
+    val hostname: String? = null,
 )
 
 internal enum class ExternalRouteStatus {
@@ -60,6 +66,7 @@ internal class PeerRoutes(
     eligibleLan: List<Peer>,
     directory: List<RoutePeer>? = config.routePeers,
     private val resolvedExternalRoutes: List<ResolvedExternalRoute> = emptyList(),
+    val dns: DnsSnapshot? = null,
 ) {
     private val eligible = eligibleLan.mapTo(mutableSetOf()) { it.allowed.single().ip }
     private val encrypted = config.relay?.peers.orEmpty().mapTo(mutableSetOf()) { it.address }
@@ -72,7 +79,15 @@ internal class PeerRoutes(
     fun paths(proven: Set<String>, wifi: Boolean): List<PeerPath> = peers.map { peer ->
         val address = peer.address.toString()
         val direct = (peer.address in eligible || peer.address in encrypted) && address in proven
-        PeerPath(peer.id, address, peer.name, direct, direct && wifi, peer.address in encrypted)
+        PeerPath(
+            id = peer.id,
+            address = address,
+            name = peer.name,
+            direct = direct,
+            wifi = direct && wifi,
+            encrypted = peer.address in encrypted,
+            hostname = dns?.hostnamesByIp?.get(address),
+        )
     }
 
     fun externalPaths(proven: Set<String>, wifi: Boolean): List<ExternalRoutePath> = resolvedExternalRoutes.map { resolved ->
@@ -107,12 +122,13 @@ internal class RoutePublication(
         peers: List<Peer>,
         directory: List<RoutePeer>?,
         externalRoutes: List<ResolvedExternalRoute> = emptyList(),
+        dns: DnsSnapshot? = null,
     ) {
         if (config.legacyRoutesMayBeTruncated || (config.routePage != null && directory == null)) {
             clear()
-            publish(VpnStatus(Phase.CONNECTED, routesLoading = config.routePage != null))
+            publish(VpnStatus(Phase.CONNECTED, dns = dns, routesLoading = config.routePage != null))
         } else {
-            snapshot = PeerRoutes(config, peers, directory ?: config.routePeers, externalRoutes)
+            snapshot = PeerRoutes(config, peers, directory ?: config.routePeers, externalRoutes, dns)
             tick()
         }
     }
@@ -120,7 +136,7 @@ internal class RoutePublication(
     fun tick() {
         snapshot?.let {
             val currentProven = proven()
-            publish(VpnStatus(Phase.CONNECTED, it.paths(currentProven, wifi), it.externalPaths(currentProven, wifi)))
+            publish(VpnStatus(Phase.CONNECTED, it.paths(currentProven, wifi), it.externalPaths(currentProven, wifi), it.dns))
         }
     }
 }

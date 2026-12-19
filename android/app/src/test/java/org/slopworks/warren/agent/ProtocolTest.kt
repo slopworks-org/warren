@@ -190,6 +190,115 @@ class ProtocolTest {
         }
     }
 
+    @Test
+    fun parsesSplitDnsConfigAndStripsDnsFromBootstrap() {
+        val wire = config +
+            "dns_domain=Warren.Internal.\n" +
+            "dns_rule=Corp1.Local. 10.50.0.53,10.50.0.54:5353 Office DNS\n" +
+            "dns_rule=lab 192.168.10.53\n" +
+            "dns_host=NAS 10.77.0.4\n" +
+            "dns_host=phone-1 10.77.0.3\n"
+        val parsed = AgentConfig.parse(Pairs.parse(wire))
+        assertEquals("warren.internal", parsed.dns.domain)
+        assertEquals(
+            listOf(
+                DnsRule(
+                    domain = "corp1.local",
+                    nameservers = listOf(
+                        DnsNameserver(Ipv4.parse("10.50.0.53"), 53),
+                        DnsNameserver(Ipv4.parse("10.50.0.54"), 5353),
+                    ),
+                    label = "Office DNS",
+                ),
+                DnsRule(
+                    domain = "lab",
+                    nameservers = listOf(DnsNameserver(Ipv4.parse("192.168.10.53"), 53)),
+                    label = null,
+                ),
+            ),
+            parsed.dns.rules,
+        )
+        assertEquals(
+            listOf(
+                DnsHost("nas", Ipv4.parse("10.77.0.4")),
+                DnsHost("phone-1", Ipv4.parse("10.77.0.3")),
+            ),
+            parsed.dns.hosts,
+        )
+        assertTrue(parsed.dns.hasContent)
+        assertFalse(parsed.dns.isEmpty)
+
+        val bootstrap = AgentConfig.bootstrapWire(wire)
+        assertFalse(bootstrap.contains("dns_domain"))
+        assertFalse(bootstrap.contains("dns_rule"))
+        assertFalse(bootstrap.contains("dns_host"))
+        assertTrue(AgentConfig.parse(Pairs.parse(bootstrap)).dns.isEmpty)
+    }
+
+    @Test
+    fun rejectsInvalidDnsFields() {
+        val invalidConfigs = listOf(
+            // Duplicate dns_domain
+            config + "dns_domain=a.internal\ndns_domain=b.internal\n",
+            // Single-label internal domain
+            config + "dns_domain=internal\n",
+            // Bad domain syntax
+            config + "dns_domain=-bad.internal\n",
+            config + "dns_domain=bad_label.internal\n",
+            // dns_host without dns_domain
+            config + "dns_host=nas 10.77.0.4\n",
+            // dns_host outside overlay
+            config + "dns_domain=warren.internal\ndns_host=nas 192.168.1.5\n",
+            // dns_host equal to control IP
+            config + "dns_domain=warren.internal\ndns_host=hub 10.77.0.1\n",
+            // Duplicate dns_host label
+            config + "dns_domain=warren.internal\ndns_host=nas 10.77.0.4\ndns_host=NAS 10.77.0.5\n",
+            // Invalid dns_host label
+            config + "dns_domain=warren.internal\ndns_host=a.b 10.77.0.4\n",
+            config + "dns_domain=warren.internal\ndns_host=-nas 10.77.0.4\n",
+            // Rule domain collides with or is a subdomain of internal domain
+            config + "dns_domain=warren.internal\ndns_rule=warren.internal 10.50.0.53\n",
+            config + "dns_domain=warren.internal\ndns_rule=sub.warren.internal 10.50.0.53\n",
+            config + "dns_domain=warren.internal\ndns_rule=a.b.warren.internal 10.50.0.53\n",
+            // Duplicate rule domains
+            config + "dns_rule=corp.local 10.50.0.53\ndns_rule=CORP.LOCAL. 10.60.0.53\n",
+            // Nameserver equals control IP
+            config + "dns_rule=corp.local 10.77.0.1\n",
+            // >4 nameservers
+            config + "dns_rule=corp.local 10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5\n",
+            // Duplicate nameserver
+            config + "dns_rule=corp.local 10.0.0.1,10.0.0.1:53\n",
+            // Special-use IPv4 nameservers
+            config + "dns_rule=corp.local 0.0.0.1\n",
+            config + "dns_rule=corp.local 127.0.0.53\n",
+            config + "dns_rule=corp.local 169.254.1.1\n",
+            config + "dns_rule=corp.local 224.0.0.251\n",
+            config + "dns_rule=corp.local 240.0.0.1\n",
+            // Bad nameserver ports
+            config + "dns_rule=corp.local 10.50.0.53:0\n",
+            config + "dns_rule=corp.local 10.50.0.53:053\n",
+            config + "dns_rule=corp.local 10.50.0.53:65536\n",
+            // Overlong / control-char label (including leading control chars)
+            config + "dns_rule=corp.local 10.50.0.53 ${"x".repeat(65)}\n",
+            config + "dns_rule=corp.local 10.50.0.53 bad\tlabel\n",
+            config + "dns_rule=corp.local 10.50.0.53 \tOffice\n",
+        )
+        for (bad in invalidConfigs) {
+            assertThrows("Expected rejection for DNS config:\n$bad", IllegalArgumentException::class.java) {
+                AgentConfig.parse(Pairs.parse(bad))
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DnsRule.parse("corp.local 10.50.0.53 Office\t")
+        }
+
+        // Unrelated suffix sharing trailing characters (not a subdomain) remains allowed.
+        val unrelated = AgentConfig.parse(
+            Pairs.parse(config + "dns_domain=warren.internal\ndns_rule=notwarren.internal 10.50.0.53\n"),
+        )
+        assertEquals("notwarren.internal", unrelated.dns.rules.single().domain)
+    }
+
     private companion object {
         const val token = "wrt_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"
         const val config =

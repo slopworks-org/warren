@@ -67,10 +67,14 @@ internal data class UnderlayLinks(
 
 internal typealias Underlay = UnderlaySnapshot<Network>
 
+internal fun sanitizeUnderlayDns(servers: List<InetAddress>): List<InetAddress> =
+    servers.filterNot { it.isLoopbackAddress || it.isAnyLocalAddress }.distinct()
+
 internal data class UnderlaySnapshot<N : Any>(
     val network: N,
     val transport: Transport,
     val links: UnderlayLinks,
+    val dnsServers: List<InetAddress> = emptyList(),
 ) {
     val wifi get() = transport == Transport.WIFI
     val lan = if (transport != Transport.OTHER) links.addresses.mapNotNull { (address, bits) ->
@@ -78,12 +82,19 @@ internal data class UnderlaySnapshot<N : Any>(
         val ip = Ipv4.parse(address.hostAddress ?: return@mapNotNull null)
         if (ip.isPrivate) Prefix(ip, bits) else null
     }.sortedWith(compareBy({ it.ip.bits }, { it.bits })).take(8) else emptyList()
+
+    fun sameTransportAs(other: UnderlaySnapshot<N>): Boolean =
+        network == other.network && transport == other.transport && links == other.links
 }
 
-internal class UnderlayTracker<N : Any>(private val publish: (UnderlaySnapshot<N>?) -> Unit) {
+internal class UnderlayTracker<N : Any>(
+    private val onDnsServers: (List<InetAddress>) -> Unit = {},
+    private val publish: (UnderlaySnapshot<N>?) -> Unit,
+) {
     private var network: N? = null
     private var transport: Transport? = null
     private var links: UnderlayLinks? = null
+    private var dnsServers: List<InetAddress> = emptyList()
     private var observed: UnderlaySnapshot<N>? = null
 
     fun available(network: N) {
@@ -91,6 +102,7 @@ internal class UnderlayTracker<N : Any>(private val publish: (UnderlaySnapshot<N
         this.network = network
         transport = null
         links = null
+        dnsServers = emptyList()
         emit(null)
     }
 
@@ -99,6 +111,7 @@ internal class UnderlayTracker<N : Any>(private val publish: (UnderlaySnapshot<N
         this.network = null
         transport = null
         links = null
+        dnsServers = emptyList()
         emit(null)
     }
 
@@ -108,14 +121,15 @@ internal class UnderlayTracker<N : Any>(private val publish: (UnderlaySnapshot<N
         emitReady(network)
     }
 
-    fun properties(network: N, links: UnderlayLinks) {
+    fun properties(network: N, links: UnderlayLinks, dnsServers: List<InetAddress> = emptyList()) {
         if (this.network != network) return
         this.links = links
+        this.dnsServers = sanitizeUnderlayDns(dnsServers)
         emitReady(network)
     }
 
     private fun emitReady(network: N) {
-        emit(UnderlaySnapshot(network, transport ?: return, links ?: return))
+        emit(UnderlaySnapshot(network, transport ?: return, links ?: return, dnsServers))
     }
 
     private fun emit(next: UnderlaySnapshot<N>?) {
@@ -124,19 +138,25 @@ internal class UnderlayTracker<N : Any>(private val publish: (UnderlaySnapshot<N
         // Remember additions even when the sockets stay bound to the same Network.
         // Later retries can use those paths, so their removal must trigger a rebind.
         observed = next
-        if (next != null && previous != null && next.wifi && previous.wifi &&
-            next.network == previous.network && next.links.onlyAddsIpv6To(previous.links)
+        onDnsServers(next?.dnsServers.orEmpty())
+        if (next != null && previous != null && (
+                previous.sameTransportAs(next) ||
+                    (next.wifi && previous.wifi && next.network == previous.network &&
+                        next.links.onlyAddsIpv6To(previous.links))
+                )
         ) return
         publish(next)
     }
 }
 
-internal fun ConnectivityManager.underlays() = callbackFlow {
+internal fun ConnectivityManager.underlays(
+    onDnsServers: (List<InetAddress>) -> Unit = {},
+) = callbackFlow {
     val request = NetworkRequest.Builder()
         .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         .build()
-    val tracker = UnderlayTracker<Network> { trySend(it) }
+    val tracker = UnderlayTracker<Network>(onDnsServers = onDnsServers) { trySend(it) }
     val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = tracker.available(network)
 
@@ -152,12 +172,16 @@ internal fun ConnectivityManager.underlays() = callbackFlow {
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            tracker.properties(network, UnderlayLinks(
-                linkProperties.interfaceName,
-                linkProperties.linkAddresses.map { it.address to it.prefixLength }.toSet(),
-                linkProperties.routes.map(::AndroidUnderlayRoute).toSet(),
-                linkProperties.mtu,
-            ))
+            tracker.properties(
+                network,
+                UnderlayLinks(
+                    linkProperties.interfaceName,
+                    linkProperties.linkAddresses.map { it.address to it.prefixLength }.toSet(),
+                    linkProperties.routes.map(::AndroidUnderlayRoute).toSet(),
+                    linkProperties.mtu,
+                ),
+                linkProperties.dnsServers,
+            )
         }
     }
     registerBestMatchingNetworkCallback(request, callback, android.os.Handler(android.os.Looper.getMainLooper()))

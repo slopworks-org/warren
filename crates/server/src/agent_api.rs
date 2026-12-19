@@ -22,7 +22,7 @@ use std::time::Duration;
 use warren_proto::{Kv, LONG_POLL_SECS, codec, register};
 
 // Keep the opt-in response within the Android client's read limit.
-const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_ROUTE_PEERS: usize = 256;
 
 fn text(status: StatusCode, body: String) -> Response<Body> {
@@ -202,6 +202,7 @@ struct PollQuery {
     route_pages: bool,
     gateway: Option<u8>,
     subnets: Option<u8>,
+    dns: Option<u8>,
 }
 
 impl PollQuery {
@@ -255,7 +256,7 @@ fn config_body(
     q: &PollQuery,
     secret: [u8; 32],
 ) -> (u64, String, Option<HeaderValue>) {
-    let mut cfg = state.encrypted_config(snap, device, secret, q.subnets == Some(1));
+    let mut cfg = state.encrypted_config(snap, device, secret, q.subnets == Some(1), q.dns == Some(1));
     if let Some((true, generation)) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
@@ -264,6 +265,7 @@ fn config_body(
                 cfg.update = target;
                 cfg.update_generation = generation.map(str::to_string);
                 cfg.version = 0;
+                crate::state::trim_dns_hosts_to_budget(&mut cfg, MAX_CONFIG_BYTES);
                 cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
             }
             Err(e) => tracing::warn!(error = %e, "reading agent update request"),

@@ -502,6 +502,7 @@ mod tests {
                 }],
                 relay: None,
                 gateway_routes: Vec::new(),
+                dns: warren_proto::DnsConfig::default(),
                 update: String::new(),
                 update_generation: None,
             },
@@ -523,6 +524,15 @@ mod tests {
             routes: Vec::new(),
         });
         saved.tunnel.update = "9.0.0".into();
+        saved.tunnel.dns = warren_proto::DnsConfig {
+            domain: Some("warren.internal".into()),
+            rules: vec![warren_proto::DnsRule {
+                domain: "corp.local".into(),
+                nameservers: vec![std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(10, 50, 0, 2), 53)],
+                label: "Office".into(),
+            }],
+            hosts: vec![warren_proto::DnsHost { name: "r".into(), address: std::net::Ipv4Addr::new(10, 77, 0, 2) }],
+        };
         // Earlier agents wrote `e2ee_required`, `hub_ip`, and `lan_peer_v2` lines.
         // Reading them must silently ignore the legacy fields and strip them on rewrite.
         let raw = format!(
@@ -535,7 +545,18 @@ mod tests {
         let legacy = Saved::load(&paths.config()).unwrap();
         legacy.store(&paths.config()).unwrap();
         let text = fs::read_to_string(paths.config()).unwrap();
-        for field in ["e2ee_required", "relay_secret", "relay_port", "e2ee_peer", "hub_ip", "lan_peer_v2", "update="] {
+        for field in [
+            "e2ee_required",
+            "relay_secret",
+            "relay_port",
+            "e2ee_peer",
+            "hub_ip",
+            "lan_peer_v2",
+            "update=",
+            "dns_domain",
+            "dns_rule",
+            "dns_host",
+        ] {
             assert!(!text.contains(field), "persisted {field}");
         }
         let back = Saved::load(&paths.config()).unwrap();

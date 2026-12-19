@@ -9,6 +9,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
+#[path = "e2e/dns.rs"]
+mod dns;
 #[path = "e2e/impairment.rs"]
 mod impairment;
 #[path = "e2e/relay.rs"]
@@ -1431,5 +1433,22 @@ fn subnet_routing() {
         http_port: 48080,
         https_port: 48443,
         wg_port: 51833,
+    });
+}
+
+#[test]
+#[ignore = "needs Linux and root; run scripts/e2e.sh"]
+fn split_dns() {
+    dns::run_suite(&Scenario {
+        tag: "d",
+        backend: "kernel",
+        subnet: "192.168.85",
+        acl_subnet: "192.168.88",
+        gw_subnet: "192.168.86",
+        lan_subnet: "192.168.87",
+        network: "10.78.0.0/16",
+        http_port: 58080,
+        https_port: 58443,
+        wg_port: 51834,
     });
 }
