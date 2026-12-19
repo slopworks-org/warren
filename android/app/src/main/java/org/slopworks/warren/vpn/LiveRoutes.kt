@@ -46,10 +46,17 @@ internal class LiveRoutes(
     private val publish: (VpnStatus) -> Unit,
     private val disableForwarding: () -> Unit,
 ) {
+    private data class Snapshot(
+        val config: AgentConfig,
+        val peers: List<Peer>,
+        val externalRoutes: List<ResolvedExternalRoute>,
+        val dns: DnsSnapshot?,
+    )
+
     private var routesJob: Job? = null
     private var routeSource: Pair<String, Endpoint>? = null
     private var routePeers: List<RoutePeer>? = null
-    private var latest: Triple<AgentConfig, List<Peer>, List<ResolvedExternalRoute>>? = null
+    private var latest: Snapshot? = null
     val ready get() = publication.ready
 
     fun clear() {
@@ -73,7 +80,12 @@ internal class LiveRoutes(
         publication.clear()
     }
 
-    fun update(config: AgentConfig, peers: List<Peer>, externalRoutes: List<ResolvedExternalRoute> = emptyList()) {
+    fun update(
+        config: AgentConfig,
+        peers: List<Peer>,
+        externalRoutes: List<ResolvedExternalRoute> = emptyList(),
+        dns: DnsSnapshot? = null,
+    ) {
         val page = config.routePage
         val source = page?.let { it.revision to config.control }
         val changed = source != routeSource
@@ -82,8 +94,8 @@ internal class LiveRoutes(
             routeSource = source
             if (page?.next == null) routePeers = page?.peers
         }
-        latest = Triple(config, peers, externalRoutes)
-        publication.update(config, peers, routePeers, externalRoutes)
+        latest = Snapshot(config, peers, externalRoutes, dns)
+        publication.update(config, peers, routePeers, externalRoutes, dns)
         if (!changed || page?.next == null) return
 
         routesJob = scope.launch {
@@ -102,8 +114,8 @@ internal class LiveRoutes(
                 if (routeSource != source) return@launch
                 if (result != null) {
                     routePeers = result
-                    val (current, eligible, external) = checkNotNull(latest)
-                    publication.update(current, eligible, result, external)
+                    val current = checkNotNull(latest)
+                    publication.update(current.config, current.peers, result, current.externalRoutes, current.dns)
                     return@launch
                 }
                 delay(1000)

@@ -28,6 +28,7 @@ import org.slopworks.warren.R
 import org.slopworks.warren.agent.PendingEnrollment
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
+import java.net.InetAddress
 
 internal class TunnelControlState(
     private val mutableStatus: MutableStateFlow<VpnStatus> = MutableStateFlow(VpnStatus(Phase.OFF)),
@@ -259,16 +260,21 @@ internal class WarrenVpnService : VpnService() {
 
     private suspend fun runTunnel(current: Int, open: PendingIntent) {
         try {
+            val underlayDns = MutableStateFlow<List<InetAddress>>(emptyList())
             val session = TunnelSession(
                 this@WarrenVpnService,
                 store,
                 open,
                 RoutePrefs.acceptExternalRoutes(this@WarrenVpnService),
+                DnsPrefs.acceptDns(this@WarrenVpnService),
+                underlayDns,
             ) { value ->
                 control.publishIfCurrent(current, value) { WarrenTile.requestUpdate(this@WarrenVpnService) }
             }
             var attempted = false
-            getSystemService(ConnectivityManager::class.java).underlays().collectLatest { network ->
+            getSystemService(ConnectivityManager::class.java)
+                .underlays { underlayDns.value = it }
+                .collectLatest { network ->
                 if (network == null) {
                     if (attempted) {
                         control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING)) {

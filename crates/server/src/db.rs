@@ -9,14 +9,22 @@ use crate::acl::Subject;
 use crate::util::now;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::collections::{BTreeSet, HashSet};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
+use warren_proto::dns::{
+    MAX_DNS_NAMESERVERS, domain_matches_or_is_subdomain, format_nameserver, is_valid_nameserver_ip,
+    normalize_dns_domain, normalize_dns_label, normalize_internal_domain, parse_nameserver, slugify_dns_label,
+};
 use warren_proto::{Ipv4Cidr, UpdateChannel, sanitize_route_label};
 
 /// Default name for the automatic group created for each user.
 pub const DEFAULT_GROUP_NAME: &str = "Default";
+
+/// Default internal DNS domain for device hostnames.
+pub const DEFAULT_DNS_DOMAIN: &str = "warren.internal";
 
 /// A storage failure.
 #[derive(Debug, Error)]
@@ -42,6 +50,15 @@ pub enum DbError {
     /// A pre-existing subnet route overlaps the Warren overlay network.
     #[error("subnet overlaps the Warren overlay network")]
     OverlayConflict,
+    /// A device DNS hostname is already assigned to another device.
+    #[error("dns name is already in use")]
+    DnsNameConflict,
+    /// The internal DNS domain conflicts with an existing split DNS rule.
+    #[error("internal DNS domain conflicts with an existing split DNS rule")]
+    DnsDomainConflict,
+    /// A split DNS rule domain matches or is a subdomain of the configured internal DNS domain.
+    #[error("split DNS rule domain cannot match or be a subdomain of the internal DNS domain")]
+    DnsRuleMatchesInternalDomain,
     /// A referenced object does not exist or belongs to another user.
     #[error("{0}")]
     Invalid(&'static str),
@@ -118,7 +135,16 @@ CREATE TABLE IF NOT EXISTS devices (
     os TEXT NOT NULL DEFAULT '',
     agent_version TEXT NOT NULL DEFAULT '',
     last_seen_at INTEGER,
-    gateway_enabled INTEGER NOT NULL DEFAULT 0
+    gateway_enabled INTEGER NOT NULL DEFAULT 0,
+    dns_name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS dns_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain TEXT NOT NULL UNIQUE,
+    nameservers TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS device_routes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -333,6 +359,8 @@ pub struct Device {
     pub last_seen_at: Option<i64>,
     /// Whether this device has opted in locally to forward configured subnets.
     pub gateway_enabled: bool,
+    /// Unique RFC-1123 DNS hostname label for internal device naming.
+    pub dns_name: String,
 }
 
 /// Whether a device reporting `os` is eligible to act as a subnet gateway.
@@ -373,6 +401,32 @@ pub struct DeviceRoute {
     /// Optional human-readable label.
     pub label: String,
     /// Whether the route is administratively enabled.
+    pub enabled: bool,
+    /// Creation time.
+    pub created_at: i64,
+}
+
+fn serialize_nameservers<S>(addrs: &[SocketAddrV4], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let formatted: Vec<String> = addrs.iter().map(|&addr| format_nameserver(addr)).collect();
+    formatted.serialize(serializer)
+}
+
+/// A split DNS forwarding rule stored in the database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DnsRuleRecord {
+    /// Row id.
+    pub id: i64,
+    /// Normalized domain suffix (lowercase ASCII, no leading or trailing dot).
+    pub domain: String,
+    /// 1..=4 upstream IPv4 resolvers.
+    #[serde(serialize_with = "serialize_nameservers")]
+    pub nameservers: Vec<SocketAddrV4>,
+    /// Optional human-readable label.
+    pub label: String,
+    /// Whether the rule is administratively enabled.
     pub enabled: bool,
     /// Creation time.
     pub created_at: i64,
@@ -497,6 +551,8 @@ pub struct Settings {
     pub session_ttl_hours: u32,
     /// Default lifetime of device registration tokens.
     pub token_ttl_minutes: u32,
+    /// Internal DNS domain for device hostnames; empty disables internal naming.
+    pub dns_domain: String,
 }
 
 impl Default for Settings {
@@ -506,6 +562,7 @@ impl Default for Settings {
             require_2fa: false,
             session_ttl_hours: 168,
             token_ttl_minutes: 60,
+            dns_domain: DEFAULT_DNS_DOMAIN.to_string(),
         }
     }
 }
@@ -530,7 +587,7 @@ const SESSION_COLS: &str = "id, user_id, csrf, mfa_passed, created_at, expires_a
 
 const DEVICE_COLS: &str =
     "id, user_id, name, public_key, address, kind, enabled, created_at, hostname, os, agent_version, last_seen_at,
-     gateway_enabled,
+     gateway_enabled, dns_name,
      (SELECT allowed FROM device_updates WHERE device_id = devices.id),
      (SELECT target FROM device_updates WHERE device_id = devices.id),
      (SELECT generation FROM device_updates WHERE device_id = devices.id),
@@ -553,10 +610,11 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
         agent_version: r.get(10)?,
         last_seen_at: r.get(11)?,
         gateway_enabled: r.get(12)?,
-        remote_updates: r.get(13)?,
-        update_target: r.get(14)?,
-        update_generation: r.get(15)?,
-        update_channel: r.get::<_, Option<String>>(16)?.as_deref().and_then(UpdateChannel::parse).unwrap_or_default(),
+        dns_name: r.get(13)?,
+        remote_updates: r.get(14)?,
+        update_target: r.get(15)?,
+        update_generation: r.get(16)?,
+        update_channel: r.get::<_, Option<String>>(17)?.as_deref().and_then(UpdateChannel::parse).unwrap_or_default(),
     })
 }
 
@@ -657,6 +715,33 @@ fn insert_user(tx: &Connection, username: &str, password_hash: &str, role: &str,
     Ok(id)
 }
 
+fn allocate_unique_dns_name_from_set(name: &str, used: &mut HashSet<String>) -> String {
+    let base = slugify_dns_label(name);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix_num: u64 = 2;
+    loop {
+        let suffix = format!("-{suffix_num}");
+        let max_base = 63usize.saturating_sub(suffix.len());
+        let prefix = base[..base.len().min(max_base)].trim_end_matches('-');
+        let prefix = if prefix.is_empty() { "device" } else { prefix };
+        let candidate = format!("{prefix}{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix_num += 1;
+    }
+}
+
+fn allocate_unique_dns_name(tx: &Connection, name: &str) -> DbResult<String> {
+    let existing = collect(tx, "SELECT dns_name FROM devices WHERE dns_name != ''", [], |r| {
+        r.get::<_, String>(0).map_err(DbError::from)
+    })?;
+    let mut used: HashSet<String> = existing.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+    Ok(allocate_unique_dns_name_from_set(name, &mut used))
+}
+
 fn insert_device(
     tx: &Connection,
     user: i64,
@@ -665,9 +750,10 @@ fn insert_device(
     address: Ipv4Addr,
     at: i64,
 ) -> DbResult<i64> {
+    let dns_name = allocate_unique_dns_name(tx, name)?;
     tx.execute(
-        "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6)",
-        params![user, name, public_key, address.to_string(), at, next_identity(tx, "device")?],
+        "INSERT INTO devices (user_id, name, public_key, address, kind, created_at, id, dns_name) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6, ?7)",
+        params![user, name, public_key, address.to_string(), at, next_identity(tx, "device")?, dns_name],
     )
     .map_err(conflict)?;
     Ok(tx.last_insert_rowid())
@@ -806,6 +892,8 @@ snapshot_queries! {
     device_group_members: Vec<(i64, i64)> = read_device_group_members;
     /// All administrative ACL rules.
     acl_rules: Vec<AclRuleRow> = read_acl_rules;
+    /// All configured split DNS rules ordered by domain.
+    dns_rules: Vec<DnsRuleRecord> = read_dns_rules;
     /// Current settings, including defaults for unset values.
     settings: Settings = read_settings;
     /// Server update channel override, when configured.
@@ -849,6 +937,7 @@ impl Db {
             ("device_updates", "channel", "TEXT NOT NULL DEFAULT 'release'"),
             ("reg_tokens", "group_ids", "TEXT"),
             ("devices", "gateway_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("devices", "dns_name", "TEXT NOT NULL DEFAULT ''"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -859,6 +948,23 @@ impl Db {
                 tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
             }
         }
+        let device_names = collect(&tx, "SELECT id, name, dns_name FROM devices ORDER BY id ASC", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut used_dns_names: HashSet<String> = device_names
+            .iter()
+            .filter(|(_, _, dns)| !dns.is_empty())
+            .map(|(_, _, dns)| dns.to_ascii_lowercase())
+            .collect();
+        for (id, name, dns_name) in device_names {
+            if dns_name.is_empty() {
+                let allocated = allocate_unique_dns_name_from_set(&name, &mut used_dns_names);
+                tx.execute("UPDATE devices SET dns_name = ?1 WHERE id = ?2", params![allocated, id])?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_dns_name ON devices(dns_name) WHERE dns_name != '';",
+        )?;
         if !had_device_groups {
             let t = now();
             tx.execute(
@@ -1199,7 +1305,7 @@ impl Db {
         address: Ipv4Addr,
         group_ids: Option<&[i64]>,
     ) -> DbResult<i64> {
-        self.transaction(|tx| {
+        self.immediate_transaction(|tx| {
             if let Some(ids) = group_ids {
                 check_user_groups(tx, user, ids)?;
             }
@@ -1215,7 +1321,16 @@ impl Db {
     /// [`DbError::RouteOverlap`] if enabling would conflict with an active route,
     /// [`DbError::Invalid`] if attempting to enable a legacy manual device, or on database failure.
     pub fn update_device(&self, id: i64, name: Option<&str>, enabled: Option<bool>) -> DbResult<()> {
-        self.edit_device(id, name, enabled, None, None)
+        self.edit_device(id, name, None, enabled, None, None)
+    }
+
+    /// Updates a device's internal DNS hostname label.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] if the label is not a valid RFC-1123 DNS label,
+    /// [`DbError::DnsNameConflict`] if another device already uses that name, or on database failure.
+    pub fn set_device_dns_name(&self, id: i64, dns_name: &str) -> DbResult<()> {
+        self.edit_device(id, None, Some(dns_name), None, None, None)
     }
 
     /// Enables or disables a device, checking enabled routes against `overlay` and active routes.
@@ -1224,17 +1339,25 @@ impl Db {
     /// [`DbError::RouteOverlap`] or [`DbError::OverlayConflict`] if enabling would conflict
     /// with an active route or the overlay network, or on database failure.
     pub fn set_device_enabled(&self, id: i64, enabled: bool, overlay: Ipv4Cidr) -> DbResult<()> {
-        self.edit_device(id, None, Some(enabled), None, Some(overlay))
+        self.edit_device(id, None, None, Some(enabled), None, Some(overlay))
     }
 
     pub(crate) fn edit_device(
         &self,
         id: i64,
         name: Option<&str>,
+        dns_name: Option<&str>,
         enabled: Option<bool>,
         groups: Option<(i64, &[i64])>,
         overlay: Option<Ipv4Cidr>,
     ) -> DbResult<()> {
+        let normalized_dns_name = dns_name
+            .map(|raw| {
+                normalize_dns_label(raw).ok_or(DbError::Invalid(
+                    "DNS name must be 1-63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
+                ))
+            })
+            .transpose()?;
         self.immediate_transaction(|tx| {
             if let Some((owner, ids)) = groups {
                 check_user_devices(tx, owner, &[id])?;
@@ -1244,6 +1367,22 @@ impl Db {
             }
             if let Some(n) = name {
                 tx.execute("UPDATE devices SET name = ?1 WHERE id = ?2", params![n, id])?;
+            }
+            if let Some(ref dns) = normalized_dns_name {
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE dns_name = ?1 AND id != ?2)",
+                    params![dns, id],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    return Err(DbError::DnsNameConflict);
+                }
+                tx.execute("UPDATE devices SET dns_name = ?1 WHERE id = ?2", params![dns, id]).map_err(|e| {
+                    match conflict(e) {
+                        DbError::Conflict => DbError::DnsNameConflict,
+                        other => other,
+                    }
+                })?;
             }
             if let Some(e) = enabled {
                 if e {
@@ -1729,7 +1868,7 @@ impl Db {
     /// # Errors
     /// [`DbError::Invalid`] if any group does not belong to `user_id`.
     pub fn set_device_groups(&self, device_id: i64, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
-        self.edit_device(device_id, None, None, Some((user_id, group_ids)), None)
+        self.edit_device(device_id, None, None, None, Some((user_id, group_ids)), None)
     }
 
     // ---- registration tokens ----
@@ -1795,7 +1934,7 @@ impl Db {
         receipt: Option<ReceiptSigner<'_>>,
     ) -> DbResult<Option<i64>> {
         let mut c = self.c();
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let time = now();
         let token: Option<(i64, Option<String>)> = tx
             .query_row(
@@ -1989,28 +2128,239 @@ impl Db {
         Ok(Some(user))
     }
 
+    // ---- split DNS rules ----
+
+    fn parse_stored_nameservers(raw: &str) -> DbResult<Vec<SocketAddrV4>> {
+        let mut addrs = Vec::new();
+        for part in raw.split(',').filter(|s| !s.is_empty()) {
+            let addr = parse_nameserver(part).ok_or(DbError::Corrupt("dns_rules.nameservers"))?;
+            addrs.push(addr);
+        }
+        if addrs.is_empty() || addrs.len() > MAX_DNS_NAMESERVERS {
+            return Err(DbError::Corrupt("dns_rules.nameservers"));
+        }
+        Ok(addrs)
+    }
+
+    fn encode_nameservers(nameservers: &[SocketAddrV4]) -> String {
+        nameservers.iter().map(|&addr| format_nameserver(addr)).collect::<Vec<_>>().join(",")
+    }
+
+    fn validate_nameservers(nameservers: &[SocketAddrV4], server_ip: Ipv4Addr) -> DbResult<()> {
+        if nameservers.is_empty() || nameservers.len() > MAX_DNS_NAMESERVERS {
+            return Err(DbError::Invalid("specify between 1 and 4 IPv4 nameservers"));
+        }
+        let mut seen = BTreeSet::new();
+        for &addr in nameservers {
+            if addr.port() == 0 || !is_valid_nameserver_ip(*addr.ip()) {
+                return Err(DbError::Invalid("nameserver must be a valid non-reserved IPv4 address and port"));
+            }
+            if *addr.ip() == server_ip {
+                return Err(DbError::Invalid("nameserver cannot be the Warren server address"));
+            }
+            if !seen.insert(addr) {
+                return Err(DbError::Invalid("duplicate nameserver in rule"));
+            }
+        }
+        Ok(())
+    }
+
+    fn dns_rule_row(r: &Row<'_>) -> DbResult<DnsRuleRecord> {
+        let ns_raw: String = r.get(2)?;
+        Ok(DnsRuleRecord {
+            id: r.get(0)?,
+            domain: r.get(1)?,
+            nameservers: Self::parse_stored_nameservers(&ns_raw)?,
+            label: r.get(3)?,
+            enabled: r.get(4)?,
+            created_at: r.get(5)?,
+        })
+    }
+
+    fn read_dns_rules(c: &Connection) -> DbResult<Vec<DnsRuleRecord>> {
+        collect(
+            c,
+            "SELECT id, domain, nameservers, label, enabled, created_at FROM dns_rules ORDER BY domain ASC, id ASC",
+            [],
+            Self::dns_rule_row,
+        )
+    }
+
+    /// All configured split DNS rules, ordered canonically by domain.
+    ///
+    /// # Errors
+    /// On database failure or corrupt stored data.
+    pub fn list_dns_rules(&self) -> DbResult<Vec<DnsRuleRecord>> {
+        self.dns_rules()
+    }
+
+    /// One split DNS rule by id.
+    ///
+    /// # Errors
+    /// On database failure or corrupt stored data.
+    pub fn dns_rule(&self, id: i64) -> DbResult<Option<DnsRuleRecord>> {
+        let conn = self.c();
+        let mut stmt =
+            conn.prepare("SELECT id, domain, nameservers, label, enabled, created_at FROM dns_rules WHERE id = ?1")?;
+        stmt.query_and_then([id], Self::dns_rule_row)?.next().transpose()
+    }
+
+    /// Creates a split DNS rule inside an `IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] on malformed domain, nameservers, or label;
+    /// [`DbError::DnsRuleMatchesInternalDomain`] if `domain` matches the internal DNS domain;
+    /// [`DbError::Conflict`] if a rule for `domain` already exists.
+    pub fn create_dns_rule(
+        &self,
+        domain: &str,
+        nameservers: &[SocketAddrV4],
+        label: &str,
+        enabled: bool,
+        server_ip: Ipv4Addr,
+    ) -> DbResult<DnsRuleRecord> {
+        let domain = normalize_dns_domain(domain).ok_or(DbError::Invalid("invalid DNS domain suffix"))?;
+        Self::validate_nameservers(nameservers, server_ip)?;
+        let clean_label = sanitize_route_label(label).map_err(DbError::Invalid)?;
+        let encoded_ns = Self::encode_nameservers(nameservers);
+        self.immediate_transaction(|tx| {
+            let settings = Self::read_settings(tx)?;
+            if !settings.dns_domain.is_empty() && domain_matches_or_is_subdomain(&domain, &settings.dns_domain) {
+                return Err(DbError::DnsRuleMatchesInternalDomain);
+            }
+            let created_at = now();
+            tx.execute(
+                "INSERT INTO dns_rules (domain, nameservers, label, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&domain, &encoded_ns, &clean_label, enabled, created_at],
+            )
+            .map_err(conflict)?;
+            let id = tx.last_insert_rowid();
+            Ok(DnsRuleRecord { id, domain, nameservers: nameservers.to_vec(), label: clean_label, enabled, created_at })
+        })
+    }
+
+    /// Updates a split DNS rule inside an `IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// [`DbError::Invalid`] on malformed domain, nameservers, or label;
+    /// [`DbError::DnsRuleMatchesInternalDomain`] if the new domain matches the internal DNS domain;
+    /// [`DbError::Conflict`] if another rule already uses the new domain.
+    pub fn update_dns_rule(
+        &self,
+        id: i64,
+        domain: Option<&str>,
+        nameservers: Option<&[SocketAddrV4]>,
+        label: Option<&str>,
+        enabled: Option<bool>,
+        server_ip: Ipv4Addr,
+    ) -> DbResult<Option<DnsRuleRecord>> {
+        let new_domain = domain
+            .map(|raw| normalize_dns_domain(raw).ok_or(DbError::Invalid("invalid DNS domain suffix")))
+            .transpose()?;
+        if let Some(ns) = nameservers {
+            Self::validate_nameservers(ns, server_ip)?;
+        }
+        let clean_label = label.map(sanitize_route_label).transpose().map_err(DbError::Invalid)?;
+        self.immediate_transaction(|tx| {
+            let existing = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, domain, nameservers, label, enabled, created_at FROM dns_rules WHERE id = ?1",
+                )?;
+                stmt.query_and_then([id], Self::dns_rule_row)?.next().transpose()?
+            };
+            let Some(mut rule) = existing else {
+                return Ok(None);
+            };
+            if let Some(d) = new_domain {
+                let settings = Self::read_settings(tx)?;
+                if !settings.dns_domain.is_empty() && domain_matches_or_is_subdomain(&d, &settings.dns_domain) {
+                    return Err(DbError::DnsRuleMatchesInternalDomain);
+                }
+                rule.domain = d;
+            }
+            if let Some(ns) = nameservers {
+                rule.nameservers = ns.to_vec();
+            }
+            if let Some(l) = clean_label {
+                rule.label = l;
+            }
+            if let Some(e) = enabled {
+                rule.enabled = e;
+            }
+            let encoded_ns = Self::encode_nameservers(&rule.nameservers);
+            tx.execute(
+                "UPDATE dns_rules SET domain = ?1, nameservers = ?2, label = ?3, enabled = ?4 WHERE id = ?5",
+                params![&rule.domain, &encoded_ns, &rule.label, rule.enabled, id],
+            )
+            .map_err(conflict)?;
+            Ok(Some(rule))
+        })
+    }
+
+    /// Deletes a split DNS rule inside an `IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn delete_dns_rule(&self, id: i64) -> DbResult<bool> {
+        self.immediate_transaction(|tx| Ok(tx.execute("DELETE FROM dns_rules WHERE id = ?1", [id])? > 0))
+    }
+
     // ---- settings ----
 
     fn read_settings(c: &Connection) -> DbResult<Settings> {
         let v: Option<String> =
             c.query_row("SELECT value FROM settings WHERE key = 'settings'", [], |r| r.get(0)).optional()?;
-        match v {
-            Some(v) => serde_json::from_str(&v).map_err(|_| DbError::Corrupt("settings")),
-            None => Ok(Settings::default()),
+        let mut settings = match v {
+            Some(v) => serde_json::from_str(&v).map_err(|_| DbError::Corrupt("settings"))?,
+            None => Settings::default(),
+        };
+        let dns_domain: Option<String> =
+            c.query_row("SELECT value FROM settings WHERE key = 'dns_domain'", [], |r| r.get(0)).optional()?;
+        if let Some(domain) = dns_domain {
+            settings.dns_domain = domain;
         }
+        Ok(settings)
     }
 
     /// Replaces the settings.
     ///
     /// # Errors
-    /// On database failure.
+    /// [`DbError::Invalid`] if `dns_domain` is non-empty and invalid,
+    /// [`DbError::DnsDomainConflict`] if `dns_domain` conflicts with a split DNS rule,
+    /// or on database failure.
     pub fn set_settings(&self, s: &Settings) -> DbResult<()> {
-        let json = serde_json::to_string(s).map_err(|_| DbError::Corrupt("settings"))?;
-        self.c().execute(
-            "INSERT INTO settings (key, value) VALUES ('settings', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
-            [json],
-        )?;
-        Ok(())
+        let mut normalized = s.clone();
+        let trimmed = normalized.dns_domain.trim();
+        normalized.dns_domain = if trimmed.is_empty() {
+            String::new()
+        } else {
+            normalize_internal_domain(trimmed).ok_or(DbError::Invalid(
+                "internal DNS domain must have at least two valid DNS labels (e.g. warren.internal)",
+            ))?
+        };
+        let json = serde_json::to_string(&normalized).map_err(|_| DbError::Corrupt("settings"))?;
+        self.immediate_transaction(|tx| {
+            if !normalized.dns_domain.is_empty() {
+                let conflict_exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dns_rules WHERE domain = ?1 OR domain LIKE '%.' || ?1)",
+                    [&normalized.dns_domain],
+                    |r| r.get(0),
+                )?;
+                if conflict_exists {
+                    return Err(DbError::DnsDomainConflict);
+                }
+            }
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('settings', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
+                [&json],
+            )?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('dns_domain', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
+                [&normalized.dns_domain],
+            )?;
+            Ok(())
+        })
     }
 
     fn read_server_update_channel(c: &Connection) -> DbResult<Option<UpdateChannel>> {
@@ -2499,5 +2849,96 @@ mod tests {
         ] {
             assert!(!is_gateway_eligible_os(ineligible), "expected ineligible: {ineligible:?}");
         }
+    }
+
+    #[test]
+    fn migrating_devices_dns_name_backfill_is_idempotent_and_deduplicates() {
+        let (db, u) = db_with_user();
+        let d1 = db.create_device(u.id, "Laptop", "k1", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let d2 = db.create_device(u.id, "Laptop", "k2", Ipv4Addr::new(10, 77, 0, 3)).unwrap();
+        let d3 = db.create_device(u.id, "!!!", "k3", Ipv4Addr::new(10, 77, 0, 4)).unwrap();
+        assert_eq!(db.device(d1).unwrap().unwrap().dns_name, "laptop");
+        assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "laptop-2");
+        assert_eq!(db.device(d3).unwrap().unwrap().dns_name, "device");
+
+        // Simulate legacy table lacking dns_name column and index.
+        let conn = db.conn.into_inner().unwrap();
+        conn.execute_batch("DROP INDEX idx_devices_dns_name; ALTER TABLE devices DROP COLUMN dns_name;").unwrap();
+
+        let db = Db::init(conn).unwrap();
+        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        assert_eq!(db.device(d1).unwrap().unwrap().dns_name, "laptop");
+        assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "laptop-2");
+        assert_eq!(db.device(d3).unwrap().unwrap().dns_name, "device");
+
+        // Renaming dns_name validates and enforces uniqueness.
+        assert!(matches!(db.set_device_dns_name(d2, "laptop"), Err(DbError::DnsNameConflict)));
+        assert!(matches!(db.set_device_dns_name(d2, "-bad"), Err(DbError::Invalid(_))));
+        db.set_device_dns_name(d2, "Work-Laptop").unwrap();
+        assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "work-laptop");
+    }
+
+    #[test]
+    fn dns_rules_crud_and_settings_dns_domain_conflicts() {
+        let db = Db::memory().unwrap();
+        let server_ip = Ipv4Addr::new(10, 77, 0, 1);
+
+        // Default dns_domain is warren.internal, even when only legacy settings JSON exists.
+        assert_eq!(db.settings().unwrap().dns_domain, DEFAULT_DNS_DOMAIN);
+        db.c()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('settings', '{\"registration\":\"closed\",\"require_2fa\":false,\"session_ttl_hours\":168,\"token_ttl_minutes\":60}')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.settings().unwrap().dns_domain, DEFAULT_DNS_DOMAIN);
+
+        // Explicitly disabling internal naming persists empty string across reads.
+        db.set_settings(&Settings { dns_domain: String::new(), ..Settings::default() }).unwrap();
+        assert_eq!(db.settings().unwrap().dns_domain, "");
+
+        // Re-enable with custom internal domain.
+        db.set_settings(&Settings { dns_domain: "Mesh.Example.COM.".into(), ..Settings::default() }).unwrap();
+        assert_eq!(db.settings().unwrap().dns_domain, "mesh.example.com");
+
+        // Rejects rule matching internal domain, bad server IP, and bad domain.
+        let ns1 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 53), 53);
+        let ns2 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 54), 5353);
+        assert!(matches!(
+            db.create_dns_rule("mesh.example.com", &[ns1], "", true, server_ip),
+            Err(DbError::DnsRuleMatchesInternalDomain)
+        ));
+        assert!(matches!(
+            db.create_dns_rule("corp.example.com", &[SocketAddrV4::new(server_ip, 53)], "", true, server_ip),
+            Err(DbError::Invalid(_))
+        ));
+        assert!(matches!(db.create_dns_rule("corp.example.com", &[], "", true, server_ip), Err(DbError::Invalid(_))));
+
+        // Create two rules and verify canonical ordering by domain.
+        let r2 = db.create_dns_rule("Zeta.Example.", &[ns1], "  Zeta  ", true, server_ip).unwrap();
+        let r1 = db.create_dns_rule("alpha.local", &[ns1, ns2], "Alpha", false, server_ip).unwrap();
+        assert_eq!(r2.domain, "zeta.example");
+        assert_eq!(r2.label, "Zeta");
+        let list = db.list_dns_rules().unwrap();
+        assert_eq!(list.iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(), ["alpha.local", "zeta.example"]);
+
+        // Duplicate domain fails with Conflict.
+        assert!(matches!(db.create_dns_rule("ALPHA.LOCAL", &[ns1], "", true, server_ip), Err(DbError::Conflict)));
+
+        // Setting internal dns_domain to an existing rule's domain fails with DnsDomainConflict.
+        assert!(matches!(
+            db.set_settings(&Settings { dns_domain: "zeta.example".into(), ..Settings::default() }),
+            Err(DbError::DnsDomainConflict)
+        ));
+
+        // Update and delete.
+        let updated = db
+            .update_dns_rule(r1.id, Some("beta.local"), Some(&[ns2]), Some("Beta"), Some(true), server_ip)
+            .unwrap()
+            .unwrap();
+        assert_eq!((updated.domain.as_str(), updated.label.as_str(), updated.enabled), ("beta.local", "Beta", true));
+        assert_eq!(updated.nameservers, vec![ns2]);
+        assert!(db.delete_dns_rule(r1.id).unwrap());
+        assert!(!db.delete_dns_rule(r1.id).unwrap());
     }
 }

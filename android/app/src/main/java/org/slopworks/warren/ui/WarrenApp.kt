@@ -78,6 +78,7 @@ private fun PairedScreens(
         RoutesScreen(
             routes = state.routes,
             acceptExternalRoutes = state.acceptExternalRoutes,
+            acceptDns = state.acceptDns,
             onAction = onAction,
             onBack = { routesOpen = false },
         )

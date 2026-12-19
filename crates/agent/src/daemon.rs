@@ -4,6 +4,7 @@
 //! so an idle agent wakes up roughly once per [`LONG_POLL_SECS`].
 
 use crate::cli::Args;
+use crate::dns::{DnsManager, DnsPolicy};
 use crate::error::{Error, Result};
 use crate::relay::{CONTROL_LEASE, Lease, Proxy};
 use crate::routing::{self, EffectiveRoutes, ExternalRouteState, RoutingPolicy};
@@ -67,7 +68,7 @@ fn poll(
 ) -> Result<(Lease, Option<AgentConfig>)> {
     let consent = generation.map_or_else(String::new, |g| format!("&update_generation={}", percent_encode(g)));
     let path = format!(
-        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&subnets=1&gateway={}{}",
+        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&subnets=1&gateway={}&dns=1{}",
         saved.tunnel.version,
         warren_proto::VERSION,
         percent_encode(&os_tag()),
@@ -113,6 +114,7 @@ fn write_status(
     st: &Status,
     routing_policy: RoutingPolicy,
     effective: &EffectiveRoutes,
+    dns: &DnsManager,
     proxy: &Proxy,
 ) {
     let Some(status) = status else { return };
@@ -141,6 +143,7 @@ fn write_status(
         };
         kv.push("ext_route", value);
     }
+    dns.status().record(&mut kv, dns.policy());
     proxy.record_paths(&mut kv);
     if let Err(e) = status.write_public(kv.encode().as_bytes()) {
         log!(Debug, "cannot write status file", error = e);
@@ -431,13 +434,14 @@ fn initial_status(
     saved: &Saved,
     routing_policy: RoutingPolicy,
     effective: &EffectiveRoutes,
+    dns: &DnsManager,
     proxy: &Proxy,
 ) -> (Option<StatusFile>, Status) {
     let mut status = StatusFile::open(&paths.run_dir)
         .inspect_err(|e| log!(Debug, "cannot open the status directory", error = e))
         .ok();
     let st = Status { state: "starting", last_contact: 0, last_error: String::new() };
-    write_status(status.as_mut(), saved, &st, routing_policy, effective, proxy);
+    write_status(status.as_mut(), saved, &st, routing_policy, effective, dns, proxy);
     (status, st)
 }
 
@@ -465,6 +469,27 @@ pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: O
     policy.interfaces.remove().and(cleared).and(result)
 }
 
+fn reconcile_dns(policy: &TunnelPolicy, dns: &mut DnsManager) {
+    let tunnel_active = policy.desired.tunnel.relay.is_some();
+    dns.reconcile(&policy.desired.interface, &policy.desired.tunnel.dns, &policy.effective, tunnel_active);
+}
+
+fn reload_local_policies(paths: &Paths, policy: &mut TunnelPolicy, dns: &mut DnsManager) -> (bool, bool, bool) {
+    let reloaded = take_reload();
+    let policy_changed = policy.set_routing(RoutingPolicy::load(paths));
+    let dns_changed = dns.set_policy(DnsPolicy::load(paths));
+    if reloaded || policy_changed || dns_changed {
+        log!(
+            Info,
+            "reloaded local policy",
+            gateway = policy.routing.gateway,
+            accept_routes = policy.routing.accept_routes,
+            accept_dns = dns.policy().accept_dns,
+        );
+    }
+    (reloaded, policy_changed, dns_changed)
+}
+
 fn run_loop(
     args: &Args,
     install: Option<&Installation>,
@@ -473,7 +498,10 @@ fn run_loop(
     key: &[u8; 32],
     proxy: &Proxy,
 ) {
-    let (mut status, mut st) = initial_status(&args.paths, &policy.desired, policy.routing, &policy.effective, proxy);
+    crate::dns::os::cleanup_residual(Some(&policy.desired.interface));
+    let mut dns = DnsManager::new(DnsPolicy::load(&args.paths));
+    let (mut status, mut st) =
+        initial_status(&args.paths, &policy.desired, policy.routing, &policy.effective, &dns, proxy);
     let mut backoff = 0;
     let mut last_refresh: Option<Instant> = None;
     let mut updates = UpdateSchedule::new(cooldown);
@@ -481,38 +509,42 @@ fn run_loop(
     // connection right after start instead of after the first long-poll.
     let mut first = true;
     while !stopping() {
-        let reloaded = take_reload();
-        let policy_changed = policy.set_routing(RoutingPolicy::load(&args.paths));
-        if reloaded || policy_changed {
-            log!(
-                Info,
-                "reloaded local routing policy",
-                gateway = policy.routing.gateway,
-                accept_routes = policy.routing.accept_routes,
-            );
-        }
+        let (reloaded, policy_changed, dns_changed) = reload_local_policies(&args.paths, policy, &mut dns);
         policy.persist(&args.paths);
         if policy_changed || !policy.intact(proxy) {
             match policy.apply(key, proxy) {
                 Ok(()) => {
                     log!(Info, "tunnel configured", address = policy.desired.tunnel.address);
-                    if policy_changed {
-                        write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, proxy);
+                    reconcile_dns(policy, &mut dns);
+                    if policy_changed || dns_changed {
+                        write_status(
+                            status.as_mut(),
+                            &policy.desired,
+                            &st,
+                            policy.routing,
+                            &policy.effective,
+                            &dns,
+                            proxy,
+                        );
                     }
                 }
                 Err(e) => {
                     log!(Error, "cannot configure tunnel", error = e);
+                    dns.teardown(Some(&policy.desired.interface));
                     st.state = "error";
                     st.last_error = e.to_string();
-                    write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, proxy);
+                    write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, &dns, proxy);
                     sleep(30);
                     continue;
                 }
             }
+        } else if dns_changed {
+            reconcile_dns(policy, &mut dns);
+            write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, &dns, proxy);
         }
 
         let saved = &policy.desired;
-        let wait = poll_wait(&saved.tunnel, first || backoff != 0 || reloaded || policy_changed);
+        let wait = poll_wait(&saved.tunnel, first || backoff != 0 || reloaded || policy_changed || dns_changed);
         first = false;
         let started = Instant::now();
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
@@ -529,9 +561,13 @@ fn run_loop(
                     st.last_error = e.to_string();
                     st.state = "error";
                     policy.restrict(key, proxy);
+                    dns.teardown(Some(&policy.desired.interface));
                     backoff = 2;
-                } else if unchanged && wait > 0 && started.elapsed() < MIN_POLL_INTERVAL {
-                    sleep(MIN_POLL_INTERVAL.as_secs());
+                } else {
+                    reconcile_dns(policy, &mut dns);
+                    if unchanged && wait > 0 && started.elapsed() < MIN_POLL_INTERVAL {
+                        sleep(MIN_POLL_INTERVAL.as_secs());
+                    }
                 }
                 policy.persist(&args.paths);
             }
@@ -543,6 +579,7 @@ fn run_loop(
             Err(e) => {
                 if matches!(e, Error::Server { status: 403, .. }) {
                     policy.restrict(key, proxy);
+                    dns.teardown(Some(&policy.desired.interface));
                 }
                 backoff = (backoff * 2).clamp(2, MAX_BACKOFF);
                 st.state = "disconnected";
@@ -561,9 +598,10 @@ fn run_loop(
         }
 
         refresh_hub(policy, &mut last_refresh, proxy);
-        write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, proxy);
+        write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, &dns, proxy);
         sleep(backoff);
     }
+    dns.teardown(Some(&policy.desired.interface));
 }
 
 #[cfg(test)]
@@ -585,7 +623,7 @@ mod tests {
                 let mut lines = BufReader::new(&socket).lines().map(std::result::Result::unwrap);
                 let first_line = lines.next().unwrap();
                 assert!(first_line.contains("&e2ee=1&session="));
-                assert!(first_line.contains("&subnets=1&gateway=0"));
+                assert!(first_line.contains("&subnets=1&gateway=0&dns=1"));
                 for line in lines {
                     if line.is_empty() {
                         break;

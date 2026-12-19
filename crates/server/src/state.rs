@@ -9,8 +9,8 @@ use crate::acl::{Acl, Node, Rule};
 use crate::auth::RateLimiter;
 use crate::config::{Config, Net4};
 use crate::db::{
-    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceRoute, Settings, User, is_gateway_eligible_device,
-    is_gateway_eligible_os,
+    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceRoute, DnsRuleRecord, Settings, User,
+    is_gateway_eligible_device, is_gateway_eligible_os,
 };
 use crate::lan::{self, LanReport, Seen};
 use crate::relay::Relay;
@@ -24,8 +24,10 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
+use warren_proto::dns::{domain_matches_or_is_subdomain, normalize_dns_label, normalize_internal_domain};
 use warren_proto::{
-    AgentConfig, DEFAULT_KEEPALIVE, Ipv4Cidr, PeerConfig, PeerRoute, SubnetRoute, UpdateChannel, codec,
+    AgentConfig, DEFAULT_KEEPALIVE, DnsConfig, DnsHost, DnsRule, Ipv4Cidr, PeerConfig, PeerRoute, SubnetRoute,
+    UpdateChannel, codec,
 };
 
 /// A device counts as online if it completed a handshake this recently.
@@ -59,6 +61,8 @@ pub struct Snapshot {
     pub acl: Acl,
     // Per-source route revisions are computed on demand for this snapshot.
     pub(crate) route_revisions: Mutex<HashMap<Ipv4Addr, String>>,
+    /// Configured split DNS rules, sorted canonically by domain.
+    pub dns_rules: Vec<DnsRuleRecord>,
     /// Admin-editable settings.
     pub settings: Settings,
     /// Server update channel override chosen via the admin UI/API.
@@ -165,12 +169,37 @@ impl DeviceRouteView {
     }
 }
 
+/// Gateway device routing one or more nameservers of a split DNS rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DnsRuleGateway {
+    /// Gateway device id.
+    pub device_id: i64,
+    /// Gateway device display name.
+    pub device_name: String,
+    /// Subnet CIDR covering the nameserver IP.
+    pub cidr: String,
+    /// Whether the route is currently active on an eligible gateway.
+    pub active: bool,
+}
+
+/// A split DNS rule with resolved gateway hints for the admin API/UI.
+#[derive(Clone, Debug, Serialize)]
+pub struct DnsRuleView {
+    /// Stored split DNS rule fields.
+    #[serde(flatten)]
+    pub rule: DnsRuleRecord,
+    /// Gateway routes covering any of this rule's nameserver IPs.
+    pub gateways: Vec<DnsRuleGateway>,
+}
+
 /// Device fields plus live tunnel state, as the API shows them.
 #[derive(Serialize)]
 pub struct DeviceView {
     /// Stored fields.
     #[serde(flatten)]
     pub device: Device,
+    /// Full internal DNS name (`<dns_name>.<dns_domain>`), when internal naming is enabled.
+    pub dns_fqdn: Option<String>,
     /// Configured subnet routes on this device.
     pub routes: Vec<DeviceRouteView>,
     /// Number of active device pairs for which the hub requires end-to-end encryption.
@@ -197,6 +226,29 @@ pub struct DeviceView {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drops trailing `dns_host` entries if needed so the encoded config fits within `max_bytes`
+/// (leaving headroom for the HTTP response headers and the 63-bit decimal `version` field).
+pub(crate) fn trim_dns_hosts_to_budget(cfg: &mut AgentConfig, max_bytes: usize) {
+    const VERSION_HEADROOM: usize = 18;
+    const HTTP_HEADER_HEADROOM: usize = 1024;
+    let limit = max_bytes.saturating_sub(VERSION_HEADROOM + HTTP_HEADER_HEADROOM);
+    if cfg.dns.hosts.is_empty() || cfg.to_kv().encode().len() <= limit {
+        return;
+    }
+    let mut excess = cfg.to_kv().encode().len() - limit;
+    while excess > 0
+        && let Some(host) = cfg.dns.hosts.pop()
+    {
+        // Each wire line is `dns_host=<name> <ip>\n`.
+        let line_len = "dns_host=".len() + host.name.len() + 1 + host.address.to_string().len() + 1;
+        excess = excess.saturating_sub(line_len);
+    }
+    // Verify exact encoded length in case of edge rounding.
+    while !cfg.dns.hosts.is_empty() && cfg.to_kv().encode().len() > limit {
+        cfg.dns.hosts.pop();
+    }
 }
 
 impl AppState {
@@ -304,6 +356,8 @@ impl AppState {
         peers.sort_by_key(|p| p.ip);
         let acl_rules: Vec<Rule> = rows.acl_rules.into_iter().map(|r| Rule { src: r.src, dst: r.dst }).collect();
         let acl = Acl::compile(&nodes, &acl_rules);
+        let mut dns_rules = rows.dns_rules;
+        dns_rules.sort_by(|a, b| a.domain.cmp(&b.domain).then_with(|| a.id.cmp(&b.id)));
         let snap = Snapshot {
             device_by_ip,
             users,
@@ -316,6 +370,7 @@ impl AppState {
             peers,
             acl,
             route_revisions: Mutex::default(),
+            dns_rules,
             settings: rows.settings,
             update_channel: rows.server_update_channel,
         };
@@ -380,6 +435,7 @@ impl AppState {
         d: &Device,
         secret: [u8; 32],
         subnets_capable: bool,
+        dns_capable: bool,
     ) -> AgentConfig {
         let mut cfg = self.build_agent_config(d);
         let overlay = self.network.cidr();
@@ -433,9 +489,83 @@ impl AppState {
         peer_routes.sort();
         cfg.relay =
             Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, routes: peer_routes });
+        if dns_capable {
+            cfg.dns = self.build_dns_config(snap, d, overlay, subnets_capable);
+            trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
+        }
         cfg.version = 0;
         cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
         cfg
+    }
+
+    fn build_dns_config(&self, snap: &Snapshot, d: &Device, overlay: Ipv4Cidr, subnets_capable: bool) -> DnsConfig {
+        let mut dns = DnsConfig::default();
+        if let Some(domain) = normalize_internal_domain(&snap.settings.dns_domain) {
+            dns.domain = Some(domain);
+            if let Some(name) = normalize_dns_label(&d.dns_name) {
+                dns.hosts.push(DnsHost { name, address: d.address });
+            }
+            for other in snap.device_by_ip.values().filter(|&&id| id != d.id).filter_map(|id| snap.devices.get(id)) {
+                if snap.acl.e2ee.contains(&(d.address, other.address))
+                    && let Some(name) = normalize_dns_label(&other.dns_name)
+                {
+                    dns.hosts.push(DnsHost { name, address: other.address });
+                }
+            }
+            dns.hosts.sort();
+        }
+
+        let server_ip = self.network.server_ip();
+        let configured_routes: Vec<(Ipv4Cidr, i64, bool)> = snap
+            .device_routes
+            .values()
+            .flatten()
+            .filter_map(|r| {
+                let cidr = Ipv4Cidr::parse_subnet(&r.cidr).ok()?;
+                (!cidr.overlaps(overlay)).then_some((cidr, r.device_id, r.enabled))
+            })
+            .collect();
+
+        for rule in snap.dns_rules.iter().filter(|r| r.enabled) {
+            if dns.domain.as_deref().is_some_and(|dom| domain_matches_or_is_subdomain(&rule.domain, dom)) {
+                continue;
+            }
+            let nameservers: Vec<_> = rule
+                .nameservers
+                .iter()
+                .copied()
+                .filter(|ns| {
+                    let ip = *ns.ip();
+                    if ip == server_ip {
+                        return false;
+                    }
+                    if self.network.contains(ip) {
+                        return ip == d.address
+                            || (snap.active_device_at(ip).is_some() && snap.acl.e2ee.contains(&(d.address, ip)));
+                    }
+                    let matching: Vec<_> =
+                        configured_routes.iter().filter(|(cidr, _, _)| cidr.contains_ip(ip)).collect();
+                    if matching.is_empty() {
+                        return true;
+                    }
+                    matching.iter().any(|(_, gw_id, route_enabled)| {
+                        *route_enabled
+                            && snap.active_device(*gw_id).is_some_and(|gw| {
+                                gw.enabled
+                                    && gw.gateway_enabled
+                                    && is_gateway_eligible_device(gw)
+                                    && (gw.id == d.id
+                                        || (subnets_capable && snap.acl.e2ee.contains(&(d.address, gw.address))))
+                            })
+                    })
+                })
+                .collect();
+            if !nameservers.is_empty() {
+                dns.rules.push(DnsRule { domain: rule.domain.clone(), nameservers, label: rule.label.clone() });
+            }
+        }
+        dns.rules.sort_by(|a, b| a.domain.cmp(&b.domain));
+        dns
     }
 
     // The signed enrollment receipt only bootstraps the hub connection.
@@ -458,6 +588,7 @@ impl AppState {
             }],
             relay: None,
             gateway_routes: Vec::new(),
+            dns: DnsConfig::default(),
             update: String::new(),
             update_generation: None,
         };
@@ -624,6 +755,38 @@ impl AppState {
         self.latest_for(channel).map(|r| r.version)
     }
 
+    /// API view of a split DNS rule with gateway route hints.
+    #[must_use]
+    pub fn dns_rule_view(&self, snap: &Snapshot, rule: DnsRuleRecord) -> DnsRuleView {
+        let overlay = self.network.cidr();
+        let mut seen = BTreeSet::new();
+        let mut gateways = Vec::new();
+        for ns in &rule.nameservers {
+            let ip = *ns.ip();
+            for route in snap.device_routes.values().flatten() {
+                let Ok(cidr) = Ipv4Cidr::parse_subnet(&route.cidr) else { continue };
+                if cidr.overlaps(overlay) || !cidr.contains_ip(ip) {
+                    continue;
+                }
+                let Some(device) = snap.devices.get(&route.device_id) else { continue };
+                if seen.insert((device.id, route.cidr.clone())) {
+                    let active =
+                        device.enabled && device.gateway_enabled && route.enabled && is_gateway_eligible_device(device);
+                    gateways.push(DnsRuleGateway {
+                        device_id: device.id,
+                        device_name: device.name.clone(),
+                        cidr: route.cidr.clone(),
+                        active,
+                    });
+                }
+            }
+        }
+        gateways.sort_by(|a, b| {
+            b.active.cmp(&a.active).then_with(|| a.device_name.cmp(&b.device_name)).then_with(|| a.cidr.cmp(&b.cidr))
+        });
+        DnsRuleView { rule, gateways }
+    }
+
     /// API view of a device.
     pub fn device_view(&self, snap: &Snapshot, d: &Device) -> DeviceView {
         let s = self.peer_stats(d.id);
@@ -639,7 +802,10 @@ impl AppState {
             .get(&d.id)
             .map(|list| list.iter().map(|r| DeviceRouteView::from_parts(d, r.clone())).collect())
             .unwrap_or_default();
+        let dns_fqdn = (!snap.settings.dns_domain.is_empty() && !d.dns_name.is_empty())
+            .then(|| format!("{}.{}", d.dns_name, snap.settings.dns_domain));
         DeviceView {
+            dns_fqdn,
             routes,
             e2ee_peer_count: snap
                 .acl
@@ -913,13 +1079,56 @@ mod tests {
 
         assert!(!DeviceRouteView::from_parts(&mac_copy, route).active);
 
-        let mac_cfg = state.encrypted_config(&snap, &mac_copy, [9; 32], true);
+        let mac_cfg = state.encrypted_config(&snap, &mac_copy, [9; 32], true, false);
         assert_eq!(mac_cfg.gateway_routes, []);
 
-        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], true);
+        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], true, false);
         let relay = peer_cfg.relay.as_ref().unwrap();
         assert_eq!(relay.routes, []);
         assert_eq!(relay.peers.len(), 1);
         assert_eq!(relay.peers[0].allowed_ips, ["10.77.0.2/32"]);
+    }
+
+    #[test]
+    fn trim_dns_hosts_reserves_http_header_headroom_and_parses_cleanly() {
+        let hosts: Vec<DnsHost> = (0u32..10_000)
+            .map(|i| {
+                let b = u8::try_from((i / 250) + 1).unwrap();
+                let c = u8::try_from((i % 250) + 2).unwrap();
+                DnsHost { name: format!("device-{i:05}"), address: Ipv4Addr::new(10, 77, b, c) }
+            })
+            .collect();
+        let mut cfg = AgentConfig {
+            version: 0,
+            device_id: 1,
+            name: "laptop".into(),
+            address: "10.77.0.2/16".into(),
+            control: "10.77.0.1:8080".into(),
+            peers: vec![PeerConfig {
+                public_key: codec::encode_key(&[7; 32]),
+                endpoint: "203.0.113.1:51820".into(),
+                allowed_ips: vec!["10.77.0.0/16".into()],
+                keepalive: DEFAULT_KEEPALIVE,
+            }],
+            relay: None,
+            gateway_routes: Vec::new(),
+            dns: DnsConfig { domain: Some("warren.internal".into()), rules: Vec::new(), hosts },
+            update: String::new(),
+            update_generation: None,
+        };
+        assert!(cfg.to_kv().encode().len() > crate::agent_api::MAX_CONFIG_BYTES);
+
+        trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
+        cfg.version = u64::MAX >> 1;
+        let encoded = cfg.to_kv().encode();
+        assert!(
+            encoded.len() <= crate::agent_api::MAX_CONFIG_BYTES - 1024,
+            "encoded length {} exceeded header headroom budget",
+            encoded.len()
+        );
+        assert!(cfg.dns.hosts.len() > 1000);
+        assert!(cfg.dns.hosts.len() < 10_000);
+        let parsed = AgentConfig::from_kv(&warren_proto::Kv::parse(&encoded).unwrap()).unwrap();
+        assert_eq!(parsed, cfg);
     }
 }

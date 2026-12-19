@@ -25,6 +25,7 @@ sealed interface WarrenUiState {
         val routes: WarrenRoutes = WarrenRoutes.Unavailable,
         val details: WarrenConnectionDetails? = null,
         val acceptExternalRoutes: Boolean = true,
+        val acceptDns: Boolean = true,
         val canAddTile: Boolean = false,
         val error: WarrenError? = null,
     ) : WarrenUiState
@@ -44,6 +45,8 @@ enum class WarrenAction {
     CANCEL_ENROLLMENT,
     ENABLE_EXTERNAL_ROUTES,
     DISABLE_EXTERNAL_ROUTES,
+    ENABLE_DNS,
+    DISABLE_DNS,
 }
 
 enum class WarrenVpnStatus {
@@ -63,20 +66,56 @@ sealed interface WarrenRoutes {
     class Ready(
         peers: Collection<WarrenPeer>,
         externalRoutes: Collection<WarrenExternalRoute> = emptyList(),
+        val dns: WarrenDns? = null,
     ) : WarrenRoutes {
         val peers: List<WarrenPeer> = Collections.unmodifiableList(peers.toList())
         val externalRoutes: List<WarrenExternalRoute> = Collections.unmodifiableList(externalRoutes.toList())
 
         override fun equals(other: Any?): Boolean =
-            other is Ready && peers == other.peers && externalRoutes == other.externalRoutes
+            other is Ready && peers == other.peers && externalRoutes == other.externalRoutes && dns == other.dns
 
-        override fun hashCode(): Int = 31 * peers.hashCode() + externalRoutes.hashCode()
+        override fun hashCode(): Int {
+            var result = peers.hashCode()
+            result = 31 * result + externalRoutes.hashCode()
+            result = 31 * result + (dns?.hashCode() ?: 0)
+            return result
+        }
     }
 }
 
 /** [id] is a unique, stable key within a route snapshot. */
 @Immutable
-data class WarrenPeer(val id: String, val name: String?, val address: String, val path: WarrenPath, val encrypted: Boolean = false)
+data class WarrenPeer(
+    val id: String,
+    val name: String?,
+    val address: String,
+    val path: WarrenPath,
+    val encrypted: Boolean = false,
+    val hostname: String? = null,
+)
+
+@Immutable
+data class WarrenDnsRule(
+    val id: String,
+    val domain: String,
+    val nameservers: String,
+    val label: String?,
+    val status: WarrenDnsStatus,
+)
+
+enum class WarrenDnsStatus {
+    ACTIVE,
+    OPTED_OUT,
+}
+
+@Immutable
+data class WarrenDns(
+    val domain: String?,
+    val active: Boolean,
+    val rules: List<WarrenDnsRule> = emptyList(),
+) {
+    val hasContent: Boolean get() = domain != null || rules.isNotEmpty()
+}
 
 /** [id] is a unique, stable key within a route snapshot. */
 @Immutable
@@ -111,6 +150,9 @@ data class WarrenConnectionDetails(
     val reconnects: Boolean = false,
     val acceptExternalRoutes: Boolean = true,
     val hasActiveExternalRoutes: Boolean = false,
+    val acceptDns: Boolean = true,
+    val dnsDomain: String? = null,
+    val hasActiveDns: Boolean = false,
 )
 
 enum class WarrenError {

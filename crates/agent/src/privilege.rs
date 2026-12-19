@@ -11,6 +11,7 @@ fn needs_root(command: &Command) -> bool {
             | Command::Version
             | Command::Update { check: true, remote: None, .. }
             | Command::Routes { gateway: None, accept: None }
+            | Command::Dns { accept: None }
     )
 }
 
@@ -43,13 +44,15 @@ mod tests {
             Command::Service(crate::cli::Service::Install),
             Command::Service(crate::cli::Service::Uninstall),
             Command::Service(crate::cli::Service::Restart),
-            Command::Up { gateway: false, no_accept_routes: false },
+            Command::Up { gateway: false, no_accept_routes: false, no_accept_dns: false },
             Command::Run,
             Command::Status,
             Command::Down,
             Command::Routes { gateway: Some(true), accept: None },
             Command::Routes { gateway: None, accept: Some(false) },
             Command::Routes { gateway: Some(false), accept: Some(true) },
+            Command::Dns { accept: Some(false) },
+            Command::Dns { accept: Some(true) },
             Command::Update { check: false, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(needs_root(&command));
@@ -59,6 +62,7 @@ mod tests {
             Command::Help,
             Command::Version,
             Command::Routes { gateway: None, accept: None },
+            Command::Dns { accept: None },
             Command::Update { check: true, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(!needs_root(&command));

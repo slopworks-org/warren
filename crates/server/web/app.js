@@ -518,6 +518,7 @@ async function devicesPage(el) {
             : null;
           return h('tr', {},
             h('td', {}, h('div', { text: d.name }),
+              d.dns_fqdn ? h('div', { class: 'sub mono', text: d.dns_fqdn, title: 'Internal DNS name' }) : null,
               h('div', { class: 'chips' }, badges),
               h('div', { class: 'sub', text: subtitle }),
               routeSummary),
@@ -825,10 +826,40 @@ function editGroupDialog(g, allDevices, reload) {
 }
 
 function renameDevice(d, reload) {
-  modal('Rename device', (body) => {
+  modal('Edit device', (body) => {
     const name = h('input', { value: d.name, required: true, maxlength: 64 });
-    body.append(field('Name', name));
-    return async () => { await api('PATCH', '/devices/' + d.id, { name: name.value }); reload(); return true; };
+    const dnsName = h('input', {
+      class: 'mono',
+      value: d.dns_name || '',
+      required: true,
+      maxlength: 63,
+      placeholder: 'my-device',
+    });
+    const domain = server && server.dns_domain ? server.dns_domain : '';
+    const preview = h('div', { class: 'hint' });
+    function updatePreview() {
+      const label = dnsName.value.trim().toLowerCase();
+      if (domain) {
+        preview.replaceChildren('Resolves as ', h('code', { text: (label || 'device') + '.' + domain }));
+      } else {
+        preview.textContent = 'Internal DNS naming is currently disabled in Settings.';
+      }
+    }
+    dnsName.addEventListener('input', updatePreview);
+    updatePreview();
+    body.append(
+      field('Name', name),
+      field('DNS name', dnsName, '1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.'),
+      preview,
+    );
+    return async () => {
+      const payload = { name: name.value };
+      const trimmedDns = dnsName.value.trim();
+      if (trimmedDns !== (d.dns_name || '')) payload.dns_name = trimmedDns;
+      await api('PATCH', '/devices/' + d.id, payload);
+      reload();
+      return true;
+    };
   });
 }
 
@@ -1033,20 +1064,38 @@ async function settingsPage(el) {
   const require2fa = h('input', { type: 'checkbox', checked: s.require_2fa });
   const sessionTtl = h('input', { type: 'number', min: 1, max: 2160, value: s.session_ttl_hours });
   const tokenTtl = h('input', { type: 'number', min: 5, max: 1440, value: s.token_ttl_minutes });
+  const dnsDomain = h('input', {
+    class: 'mono',
+    value: s.dns_domain || '',
+    maxlength: 253,
+    placeholder: 'warren.internal',
+  });
+  const settingsError = h('div', { class: 'error' });
   const form = h('form', { class: 'panel pad' },
     field('Registration', registration),
     h('label', { class: 'check' }, require2fa, 'Require two-factor authentication for everyone'),
     h('div', { class: 'row' }, field('Session lifetime (hours)', sessionTtl), field('Device token lifetime (minutes)', tokenTtl)),
+    field('Internal DNS domain', dnsDomain,
+      'Devices are reachable at <hostname>.<domain> (for example, laptop.warren.internal). Leave blank to disable internal naming.'),
+    settingsError,
     h('div', { class: 'buttons' }, h('button', { class: 'primary', type: 'submit', text: 'Save settings' })));
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    settingsError.textContent = '';
     const saved = await attempt(() => api('PUT', '/settings', {
       registration: registration.value, require_2fa: require2fa.checked,
       session_ttl_hours: Number(sessionTtl.value), token_ttl_minutes: Number(tokenTtl.value),
-    }));
-    if (saved) { toast('Settings saved'); await loadMe(); }
+      dns_domain: dnsDomain.value.trim(),
+    }), settingsError);
+    if (saved) {
+      dnsDomain.value = saved.dns_domain || '';
+      toast('Settings saved');
+      await loadMe();
+      renderServerInfo();
+    }
   });
 
+  const dnsPanel = h('div', { class: 'panel' });
   const acl = h('div', { class: 'panel' });
   const serverHead = h('div', { class: 'head' });
   const info = h('div', { class: 'panel pad' });
@@ -1114,14 +1163,18 @@ async function settingsPage(el) {
       h('dt', { text: 'Version' }), versionCell,
       h('dt', { text: 'Update channel' }), h('dd', {}, channelSelect),
       [['Admin URL', server.admin_url],
+        ['Internal DNS domain', server.dns_domain || 'Disabled'],
         ['WireGuard endpoint', server.wg_endpoint], ['Tunnel network', server.network + ' (server ' + server.server_ip + ')'],
         ['Server public key', server.public_key], ['Tunnel backend', server.backend], ['TLS', server.tls_mode]]
-        .map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k.includes('key') ? 'mono' : null, text: v })])));
+        .map(([k, v]) => [h('dt', { text: k }), h('dd', { class: k.includes('key') || k.includes('DNS') ? 'mono' : null, text: v })])));
   }
   onServerUpdateChange = renderServerInfo;
   renderServerInfo();
 
   el.append(h('h1', { text: 'Settings' }), h('p', { class: 'lead', text: 'Server-wide policies.' }), form,
+    h('div', { class: 'head' }, h('h2', { text: 'Split DNS rules' }), h('button', { text: 'Add rule', onclick: () => dnsRuleDialog(null, load) })),
+    h('p', { class: 'hint', text: 'Forward queries for matching domain suffixes to upstream IPv4 resolvers. Rules pointing at private subnets require an active subnet gateway.' }),
+    dnsPanel,
     h('div', { class: 'head' }, h('h2', { text: 'Device access rules' }), h('button', { text: 'Add rule', onclick: () => addRule() })),
     h('p', { class: 'hint', text: 'Devices of the same user reach each other when they share a group. These rules allow mutual end-to-end access between additional peers.' }),
     acl, serverHead, server ? info : null);
@@ -1144,7 +1197,48 @@ async function settingsPage(el) {
     devices = await attempt(() => api('GET', '/devices')) || [];
     groups = await attempt(() => api('GET', '/groups')) || [];
     users = await attempt(() => api('GET', '/users')) || [];
-    const rules = await attempt(() => api('GET', '/acl')) || [];
+    const [dnsRules, rules] = await Promise.all([
+      attempt(() => api('GET', '/dns/rules')).then((r) => r || []),
+      attempt(() => api('GET', '/acl')).then((r) => r || []),
+    ]);
+    dnsPanel.replaceChildren(dnsRules.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {},
+        h('th', { text: 'Domain suffix' }),
+        h('th', { text: 'Resolvers' }),
+        h('th', { class: 'hide-sm', text: 'Label' }),
+        h('th', { text: 'Status' }),
+        h('th'))),
+      h('tbody', {}, dnsRules.map((r) => {
+        const gws = r.gateways || [];
+        const gwBadges = gws.length
+          ? h('div', { class: 'chips dns-gw-chips' }, gws.map((g) => h('span', {
+              class: g.active ? 'badge ok' : 'badge warn',
+              text: 'via ' + g.device_name + ' (' + g.cidr + ')' + (g.active ? '' : ' · inactive'),
+              title: g.active
+                ? 'Routed through active subnet gateway ' + g.device_name
+                : 'Gateway route ' + g.cidr + ' on ' + g.device_name + ' is not currently active',
+            })))
+          : null;
+        return h('tr', {},
+          h('td', {}, h('span', { class: 'badge plain mono-chip', text: r.domain })),
+          h('td', {},
+            h('div', { class: 'chips' }, (r.nameservers || []).map((ns) => h('span', { class: 'badge plain mono-chip', text: ns }))),
+            gwBadges),
+          h('td', { class: 'hide-sm', text: r.label || '—' }),
+          h('td', {}, r.enabled ? h('span', { class: 'badge ok', text: 'Enabled' }) : h('span', { class: 'badge plain', text: 'Disabled' })),
+          h('td', {}, h('div', { class: 'actions' },
+            h('button', { class: 'small', text: 'Edit', onclick: () => dnsRuleDialog(r, load) }),
+            h('button', { class: 'small', text: r.enabled ? 'Disable' : 'Enable', onclick: async () => {
+              const updated = await attempt(() => api('PATCH', '/dns/rules/' + r.id, { enabled: !r.enabled }));
+              if (updated) load();
+            } }),
+            h('button', { class: 'small danger', text: 'Delete', onclick: () => confirmDialog('Delete split DNS rule ' + r.domain + '?',
+              'Devices will stop forwarding queries for this domain suffix.', async () => {
+                await api('DELETE', '/dns/rules/' + r.id);
+                toast('Split DNS rule deleted');
+                load();
+              }) }))));
+      })))) : h('div', { class: 'empty', text: 'No split DNS rules yet. Add one to forward a private domain to internal resolvers.' }));
     acl.replaceChildren(rules.length ? h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', { text: 'Between' }), h('th', { text: 'And' }), h('th', { class: 'hide-sm', text: 'Note' }), h('th'))),
       h('tbody', {}, rules.map((r) => h('tr', {},
@@ -1160,6 +1254,54 @@ async function settingsPage(el) {
     return [['any', 'Any device'], ...users.map((u) => ['user:' + u.id, 'Devices of ' + u.username]),
       ...groups.map((g) => ['group:' + g.id, 'Group ' + g.name + ' (' + g.owner + ')']),
       ...devices.map((d) => ['device:' + d.id, 'Device ' + d.name + ' (' + d.address + ')'])];
+  }
+
+  function dnsRuleDialog(existing, reload) {
+    modal(existing ? 'Edit split DNS rule' : 'Add split DNS rule', (body) => {
+      const domain = h('input', {
+        class: 'mono',
+        required: true,
+        maxlength: 253,
+        placeholder: 'corp.example.com',
+        value: existing ? existing.domain : '',
+      });
+      const nameservers = h('textarea', {
+        class: 'mono dns-ns-input',
+        required: true,
+        placeholder: '192.168.10.53\n192.168.10.54:5353',
+        value: existing ? (existing.nameservers || []).join('\n') : '',
+      });
+      const label = h('input', {
+        maxlength: 64,
+        placeholder: 'Office DNS (optional)',
+        value: existing ? existing.label : '',
+      });
+      const enabled = h('input', { type: 'checkbox', checked: existing ? existing.enabled : true });
+      body.append(
+        field('Domain suffix', domain, 'Lowercase DNS domain suffix, e.g. corp.example.com or internal.'),
+        field('Resolvers', nameservers, '1–4 IPv4 addresses (optional :port), separated by commas or new lines.'),
+        field('Label', label, 'Optional, up to 64 characters.'),
+        h('label', { class: 'check' }, enabled, 'Enabled'),
+      );
+      return async () => {
+        const list = nameservers.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+        const payload = {
+          domain: domain.value.trim(),
+          nameservers: list,
+          label: label.value,
+          enabled: enabled.checked,
+        };
+        if (existing) {
+          await api('PATCH', '/dns/rules/' + existing.id, payload);
+          toast('Split DNS rule updated');
+        } else {
+          await api('POST', '/dns/rules', payload);
+          toast('Split DNS rule created');
+        }
+        reload();
+        return true;
+      };
+    }, existing ? 'Save' : 'Add');
   }
 
   function addRule() {

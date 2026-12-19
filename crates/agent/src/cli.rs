@@ -10,12 +10,14 @@ warren — Warren agent
 
 USAGE:
     warren up --server <URL> --token <TOKEN> [--name <NAME>] [--interface <IFACE>]
-              [--gateway] [--no-accept-routes] [--force]
+              [--gateway] [--no-accept-routes] [--no-accept-dns] [--force]
     warren run                 keep the tunnel up (run this as a service)
     warren service <install|uninstall|restart>   manage the background service
     warren status              show the agent version and connection state
     warren routes [--gateway <on|off>] [--accept <on|off>]
                                show or update local subnet routing settings
+    warren dns [--accept <on|off>]
+                               show or update local split-DNS settings
     warren update              install the latest build on the configured channel
     warren update --check [--channel <release|main>]
                                check a channel without changing settings
@@ -61,10 +63,11 @@ pub enum Service {
 pub enum Command {
     Service(Service),
     ServiceHelp,
-    Up { gateway: bool, no_accept_routes: bool },
+    Up { gateway: bool, no_accept_routes: bool, no_accept_dns: bool },
     Run,
     Status,
     Routes { gateway: Option<bool>, accept: Option<bool> },
+    Dns { accept: Option<bool> },
     Update { check: bool, remote: Option<bool>, channel: Option<UpdateChannel> },
     Down,
     Version,
@@ -102,10 +105,11 @@ fn parse_command(it: &mut impl Iterator<Item = String>) -> Result<Command> {
             Some("--help" | "-h" | "help") | None => Ok(Command::ServiceHelp),
             Some(other) => Err(Error::Usage(format!("unknown service command {other:?}"))),
         },
-        Some("up") => Ok(Command::Up { gateway: false, no_accept_routes: false }),
+        Some("up") => Ok(Command::Up { gateway: false, no_accept_routes: false, no_accept_dns: false }),
         Some("run") => Ok(Command::Run),
         Some("status") => Ok(Command::Status),
         Some("routes") => Ok(Command::Routes { gateway: None, accept: None }),
+        Some("dns") => Ok(Command::Dns { accept: None }),
         Some("update") => Ok(Command::Update { check: false, remote: None, channel: None }),
         Some("down") => Ok(Command::Down),
         Some("version" | "--version" | "-V") => Ok(Command::Version),
@@ -144,7 +148,7 @@ impl Args {
                 "--config-dir" => args.paths.config_dir = PathBuf::from(value()?),
                 "--run-dir" => args.paths.run_dir = PathBuf::from(value()?),
                 "--log-level" => args.log_level = Some(value()?),
-                "--force" | "--forget" | "--no-accept-routes" if inline.is_some() => {
+                "--force" | "--forget" | "--no-accept-routes" | "--no-accept-dns" if inline.is_some() => {
                     return Err(Error::Usage(format!("{flag} takes no value")));
                 }
                 "--gateway" => match &mut args.command {
@@ -158,12 +162,18 @@ impl Args {
                     _ => return Err(Error::Usage("--gateway is only for `warren up` or `warren routes`".into())),
                 },
                 "--accept" => match &mut args.command {
-                    Command::Routes { accept, .. } => *accept = Some(parse_on_off("--accept", &value()?)?),
-                    _ => return Err(Error::Usage("--accept is only for `warren routes`".into())),
+                    Command::Routes { accept, .. } | Command::Dns { accept } => {
+                        *accept = Some(parse_on_off("--accept", &value()?)?);
+                    }
+                    _ => return Err(Error::Usage("--accept is only for `warren routes` or `warren dns`".into())),
                 },
                 "--no-accept-routes" => match &mut args.command {
                     Command::Up { no_accept_routes, .. } => *no_accept_routes = true,
                     _ => return Err(Error::Usage("--no-accept-routes is only for `warren up`".into())),
+                },
+                "--no-accept-dns" => match &mut args.command {
+                    Command::Up { no_accept_dns, .. } => *no_accept_dns = true,
+                    _ => return Err(Error::Usage("--no-accept-dns is only for `warren up`".into())),
                 },
                 "--check" if inline.is_none() => match &mut args.command {
                     Command::Update { check, remote: None, .. } => *check = true,
@@ -211,7 +221,7 @@ mod tests {
     #[test]
     fn parses_up() {
         let a = parse("up --server=https://x --token wrt_a -n box --config-dir /tmp/w").unwrap();
-        assert_eq!(a.command, Command::Up { gateway: false, no_accept_routes: false });
+        assert_eq!(a.command, Command::Up { gateway: false, no_accept_routes: false, no_accept_dns: false });
         assert_eq!(a.server.as_deref(), Some("https://x"));
         assert_eq!(a.token.as_deref(), Some("wrt_a"));
         assert_eq!(a.name.as_deref(), Some("box"));
@@ -252,8 +262,12 @@ mod tests {
             Command::Routes { gateway: Some(false), accept: Some(true) }
         );
 
-        let up = parse("up --server https://x --token wrt_a --gateway --no-accept-routes").unwrap();
-        assert_eq!(up.command, Command::Up { gateway: true, no_accept_routes: true });
+        let up = parse("up --server https://x --token wrt_a --gateway --no-accept-routes --no-accept-dns").unwrap();
+        assert_eq!(up.command, Command::Up { gateway: true, no_accept_routes: true, no_accept_dns: true });
+
+        assert_eq!(parse("dns").unwrap().command, Command::Dns { accept: None });
+        assert_eq!(parse("dns --accept off").unwrap().command, Command::Dns { accept: Some(false) });
+        assert_eq!(parse("dns --accept=on").unwrap().command, Command::Dns { accept: Some(true) });
 
         for invalid in [
             "routes --gateway",
@@ -261,11 +275,18 @@ mod tests {
             "routes --accept",
             "routes --accept nope",
             "routes --no-accept-routes",
+            "routes --no-accept-dns",
+            "dns --accept",
+            "dns --accept yes",
+            "dns --gateway on",
+            "dns --no-accept-dns",
             "status --gateway on",
             "status --accept off",
             "status --no-accept-routes",
+            "status --no-accept-dns",
             "up --server https://x --token wrt_a --gateway=on",
             "up --server https://x --token wrt_a --no-accept-routes=1",
+            "up --server https://x --token wrt_a --no-accept-dns=1",
             "up --server https://x --token wrt_a --accept off",
         ] {
             assert!(parse(invalid).is_err(), "expected error for {invalid:?}");

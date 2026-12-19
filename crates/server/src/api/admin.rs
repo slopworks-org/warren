@@ -4,7 +4,7 @@ use super::session::hash_password;
 use super::{ApiError, ApiResult, Auth, Caller, JsonResult, PendingAuth, ServerState, rebuild, valid_username};
 use crate::acl::Subject;
 use crate::auth::{Perm, password_ok};
-use crate::db::Settings;
+use crate::db::{Registration, Settings};
 use crate::state::AppState;
 use crate::util::{now, sha256_hex, token};
 use axum::Json;
@@ -14,16 +14,19 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use warren_proto::UpdateChannel;
 use warren_proto::codec::b64url_encode;
+use warren_proto::dns::normalize_internal_domain;
 
 /// `GET /api/v1/server`: facts about this server.
 pub async fn server_info(State(state): ServerState, _auth: PendingAuth) -> Json<Value> {
     let c = &state.config;
+    let snap = state.snapshot();
     Json(json!({
         "version": warren_proto::VERSION,
         "update_channel": state.update_channel().as_str(),
         "update": crate::update::available(&state),
         "self_update": crate::update::self_update_blocker().is_none(),
         "domain": c.domain,
+        "dns_domain": snap.settings.dns_domain,
         "admin_host": c.admin_host(),
         "admin_url": c.https_origin(c.admin_host()),
         "wg_endpoint": c.wg_endpoint(),
@@ -257,8 +260,7 @@ pub async fn settings(State(state): ServerState, auth: Auth) -> ApiResult<Json<S
     Ok(Json(state.db.settings()?))
 }
 
-/// `PUT /api/v1/settings`.
-pub async fn update_settings(caller: Caller, Json(new): Json<Settings>) -> ApiResult<Json<Settings>> {
+fn save_settings(caller: &Caller, mut new: Settings) -> ApiResult<Json<Settings>> {
     caller.auth.require(Perm::ManageSettings)?;
     if !(1..=24 * 90).contains(&new.session_ttl_hours) {
         return Err(ApiError::bad("session lifetime must be between 1 hour and 90 days"));
@@ -271,6 +273,14 @@ pub async fn update_settings(caller: Caller, Json(new): Json<Settings>) -> ApiRe
             "turn on two-factor authentication for your own account before requiring it".into(),
         ));
     }
+    let trimmed_domain = new.dns_domain.trim();
+    new.dns_domain = if trimmed_domain.is_empty() {
+        String::new()
+    } else {
+        normalize_internal_domain(trimmed_domain).ok_or_else(|| {
+            ApiError::bad("internal DNS domain must have at least two valid DNS labels (e.g. warren.internal)")
+        })?
+    };
     let old = caller.state.db.settings()?;
     caller.state.db.set_settings(&new)?;
     rebuild(&caller.state)?;
@@ -281,6 +291,43 @@ pub async fn update_settings(caller: Caller, Json(new): Json<Settings>) -> ApiRe
         &format!("{} → {details}", serde_json::to_string(&old).unwrap_or_default()),
     );
     Ok(Json(new))
+}
+
+/// `PUT /api/v1/settings`.
+pub async fn update_settings(caller: Caller, Json(new): Json<Settings>) -> ApiResult<Json<Settings>> {
+    save_settings(&caller, new)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchSettingsReq {
+    registration: Option<Registration>,
+    require_2fa: Option<bool>,
+    session_ttl_hours: Option<u32>,
+    token_ttl_minutes: Option<u32>,
+    dns_domain: Option<String>,
+}
+
+/// `PATCH /api/v1/settings`.
+pub async fn patch_settings(caller: Caller, Json(req): Json<PatchSettingsReq>) -> ApiResult<Json<Settings>> {
+    caller.auth.require(Perm::ManageSettings)?;
+    let mut merged = caller.state.db.settings()?;
+    if let Some(registration) = req.registration {
+        merged.registration = registration;
+    }
+    if let Some(require_2fa) = req.require_2fa {
+        merged.require_2fa = require_2fa;
+    }
+    if let Some(session_ttl_hours) = req.session_ttl_hours {
+        merged.session_ttl_hours = session_ttl_hours;
+    }
+    if let Some(token_ttl_minutes) = req.token_ttl_minutes {
+        merged.token_ttl_minutes = token_ttl_minutes;
+    }
+    if let Some(dns_domain) = req.dns_domain {
+        merged.dns_domain = dns_domain;
+    }
+    save_settings(&caller, merged)
 }
 
 /// `GET /api/v1/acl`.

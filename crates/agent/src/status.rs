@@ -1,6 +1,7 @@
 //! `warren status` and `warren down`.
 
 use crate::cli::Args;
+use crate::dns::{DnsPolicy, DnsRuleState};
 use crate::error::{Error, Result};
 use crate::routing::{ExternalRouteState, RoutingPolicy};
 use crate::state::Saved;
@@ -54,11 +55,12 @@ pub fn status(args: &Args) -> Result<()> {
         if crate::selfupdate::remote_enabled(&args.paths) { "on" } else { "off" }
     );
     let policy = RoutingPolicy::load(&args.paths);
+    let dns_policy = DnsPolicy::load(&args.paths);
     match saved {
         Some(saved) => tunnel_status(&saved),
         None => println!("Device:     not registered"),
     }
-    control_status(&args.paths.status(), policy);
+    control_status(&args.paths.status(), policy, dns_policy);
     Ok(())
 }
 
@@ -198,11 +200,80 @@ pub fn print_live_routes(path: &std::path::Path, policy: RoutingPolicy) {
     }
 }
 
-fn control_status(path: &std::path::Path, policy: RoutingPolicy) {
+fn parse_dns_rule(line: &str) -> Option<(DnsRuleState, &str, &str, &str)> {
+    let (state_str, rest) = line.split_once(' ')?;
+    let (domain, rest) = rest.split_once(' ')?;
+    let (ns, label) = rest.split_once(' ').map_or((rest, ""), |(n, l)| (n, l.trim()));
+    Some((DnsRuleState::parse(state_str)?, domain, ns, label))
+}
+
+fn format_dns_rule_line(raw: &str) -> Option<String> {
+    let (state, domain, ns, label) = parse_dns_rule(raw)?;
+    let lbl = if label.is_empty() { String::new() } else { format!(" ({label})") };
+    let suffix = match state {
+        DnsRuleState::Active => "",
+        DnsRuleState::OptedOut => " [opted out locally]",
+        DnsRuleState::Conflict => " [skipped: OS resolver conflict]",
+        DnsRuleState::RouteOptedOut => " [skipped: subnet route opted out]",
+        DnsRuleState::RouteConflict => " [skipped: subnet route conflict]",
+    };
+    Some(format!("DNS rule:   {domain} -> {ns}{lbl}{suffix}"))
+}
+
+fn format_dns_lines(kv: Option<&Kv>, policy: DnsPolicy, include_hosts: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(kv) = kv else {
+        lines.push(format!("DNS:        {}", if policy.accept_dns { "accepting" } else { "opted out locally" }));
+        return lines;
+    };
+    let backend = kv.get("dns_backend").unwrap_or("disabled");
+    let listen = kv.get("dns_listen");
+    if !policy.accept_dns || backend == "opted_out" {
+        lines.push("DNS:        opted out locally".into());
+    } else if let Some(listen) = listen {
+        lines.push(format!("DNS:        active via {backend} ({listen})"));
+    } else {
+        lines.push(format!("DNS:        {backend}"));
+    }
+    if let Some(domain) = kv.get("dns_domain") {
+        let hosts: Vec<(&str, &str)> = kv.get_all("dns_host").filter_map(|h| h.split_once(' ')).collect();
+        let noun = if hosts.len() == 1 { "host" } else { "hosts" };
+        lines.push(format!("DNS domain: {domain} ({} {noun})", hosts.len()));
+        if include_hosts {
+            for (name, ip) in hosts {
+                lines.push(format!("DNS host:   {name}.{domain} -> {ip}"));
+            }
+        }
+    }
+    for raw in kv.get_all("dns_rule") {
+        if let Some(line) = format_dns_rule_line(raw) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Prints live split-DNS resolver state, internal hosts, and zones for `warren dns`.
+pub fn print_live_dns(path: &std::path::Path, policy: DnsPolicy) {
+    match load_live_status(path) {
+        Ok(Some(kv)) => {
+            for line in format_dns_lines(Some(&kv), policy, true) {
+                println!("{line}");
+            }
+        }
+        Ok(None) => println!("Control:    agent is not running"),
+        Err(msg) => println!("Control:    {msg}"),
+    }
+}
+
+fn control_status(path: &std::path::Path, policy: RoutingPolicy, dns_policy: DnsPolicy) {
     let kv = match load_live_status(path) {
         Ok(Some(kv)) => kv,
         Ok(None) => {
             for line in format_routing_lines(None, policy, cfg!(target_os = "linux")) {
+                println!("{line}");
+            }
+            for line in format_dns_lines(None, dns_policy, false) {
                 println!("{line}");
             }
             println!("Control:    agent is not running");
@@ -210,6 +281,9 @@ fn control_status(path: &std::path::Path, policy: RoutingPolicy) {
         }
         Err(msg) => {
             for line in format_routing_lines(None, policy, cfg!(target_os = "linux")) {
+                println!("{line}");
+            }
+            for line in format_dns_lines(None, dns_policy, false) {
                 println!("{line}");
             }
             println!("Control:    {msg}");
@@ -222,6 +296,9 @@ fn control_status(path: &std::path::Path, policy: RoutingPolicy) {
         }
     }
     for line in format_routing_lines(Some(&kv), policy, cfg!(target_os = "linux")) {
+        println!("{line}");
+    }
+    for line in format_dns_lines(Some(&kv), dns_policy, false) {
         println!("{line}");
     }
     let state = kv.get("state").unwrap_or("unknown");
@@ -260,6 +337,7 @@ pub fn down(args: &Args) -> Result<()> {
         }
     })?;
     crate::gateway::cleanup_residual();
+    crate::dns::os::cleanup_residual(Some(&iface));
     if let Some(registration) = registration {
         registration.revoke()?;
     }
@@ -334,6 +412,38 @@ mod tests {
 
         let macos_lines = format_routing_lines(None, RoutingPolicy { gateway: false, accept_routes: true }, false);
         assert_eq!(macos_lines, vec!["External routes: accepting"]);
+    }
+
+    #[test]
+    fn renders_dns_status_for_active_and_opted_out_states() {
+        let mut kv = Kv::new();
+        kv.push("dns_backend", "systemd-resolved");
+        kv.push("dns_listen", "127.0.0.100:53");
+        kv.push("dns_domain", "warren.internal");
+        kv.push("dns_host", "gw 10.77.0.2");
+        kv.push("dns_host", "nas 10.77.0.3");
+        kv.push("dns_rule", "active corp1.local 10.50.0.2 Office");
+        kv.push("dns_rule", "conflict custom.local 10.60.0.2");
+        kv.push("dns_rule", "route_opted_out lab.local 10.70.0.2 Lab");
+
+        let summary = format_dns_lines(Some(&kv), DnsPolicy { accept_dns: true }, false);
+        assert_eq!(
+            summary,
+            vec![
+                "DNS:        active via systemd-resolved (127.0.0.100:53)",
+                "DNS domain: warren.internal (2 hosts)",
+                "DNS rule:   corp1.local -> 10.50.0.2 (Office)",
+                "DNS rule:   custom.local -> 10.60.0.2 [skipped: OS resolver conflict]",
+                "DNS rule:   lab.local -> 10.70.0.2 (Lab) [skipped: subnet route opted out]",
+            ]
+        );
+
+        let detailed = format_dns_lines(Some(&kv), DnsPolicy { accept_dns: true }, true);
+        assert!(detailed.contains(&"DNS host:   gw.warren.internal -> 10.77.0.2".to_string()));
+        assert!(detailed.contains(&"DNS host:   nas.warren.internal -> 10.77.0.3".to_string()));
+
+        let opted_out = format_dns_lines(None, DnsPolicy { accept_dns: false }, false);
+        assert_eq!(opted_out, vec!["DNS:        opted out locally"]);
     }
 
     #[test]

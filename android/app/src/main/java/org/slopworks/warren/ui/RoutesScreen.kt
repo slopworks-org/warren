@@ -63,12 +63,14 @@ import kotlin.math.sin
 internal fun RoutesScreen(
     routes: WarrenRoutes,
     acceptExternalRoutes: Boolean,
+    acceptDns: Boolean,
     onAction: (WarrenAction) -> Unit,
     onBack: () -> Unit,
 ) {
     val ready = routes as? WarrenRoutes.Ready
     val peers = ready?.peers.orEmpty()
     val externalRoutes = ready?.externalRoutes.orEmpty()
+    val dns = ready?.dns?.takeIf { it.hasContent }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(routes) {
         if (routes != WarrenRoutes.Loading && peers.none { it.id == expandedId && it.path != WarrenPath.UNAVAILABLE }) {
@@ -89,12 +91,58 @@ internal fun RoutesScreen(
                 )
             }
             item {
-                ExternalRoutesToggleCard(
+                PreferenceToggleCard(
+                    title = stringResource(R.string.warren_ui_accept_external_routes),
+                    description = stringResource(R.string.warren_ui_accept_external_routes_detail),
                     checked = acceptExternalRoutes,
                     onCheckedChange = { enabled ->
                         onAction(if (enabled) WarrenAction.ENABLE_EXTERNAL_ROUTES else WarrenAction.DISABLE_EXTERNAL_ROUTES)
                     },
                 )
+            }
+            item {
+                PreferenceToggleCard(
+                    title = stringResource(R.string.warren_ui_accept_dns),
+                    description = stringResource(R.string.warren_ui_accept_dns_detail),
+                    checked = acceptDns,
+                    onCheckedChange = { enabled ->
+                        onAction(if (enabled) WarrenAction.ENABLE_DNS else WarrenAction.DISABLE_DNS)
+                    },
+                )
+            }
+            if (dns != null) {
+                item {
+                    SectionHeading(stringResource(R.string.warren_ui_private_dns))
+                }
+                val hasDomain = dns.domain != null
+                val totalDnsItems = (if (hasDomain) 1 else 0) + dns.rules.size
+                if (hasDomain) {
+                    item(key = "dns:domain") {
+                        val top = 26.dp
+                        val bottom = if (totalDnsItems == 1) 26.dp else 7.dp
+                        DnsDomainCard(
+                            domain = dns.domain,
+                            active = dns.active,
+                            shape = RoundedCornerShape(top, top, bottom, bottom),
+                        )
+                    }
+                }
+                itemsIndexed(dns.rules, key = { _, rule -> "dns:${rule.id}" }) { index, rule ->
+                    val globalIndex = index + if (hasDomain) 1 else 0
+                    val top = if (globalIndex == 0) 26.dp else 7.dp
+                    val bottom = if (globalIndex == totalDnsItems - 1) 26.dp else 7.dp
+                    DnsRuleCard(rule, RoundedCornerShape(top, top, bottom, bottom))
+                }
+                if (dns.active) {
+                    item(key = "dns:strict-note") {
+                        Text(
+                            stringResource(R.string.warren_ui_dns_private_dns_note),
+                            Modifier.padding(start = 5.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
             if (externalRoutes.isNotEmpty()) {
                 item {
@@ -106,7 +154,7 @@ internal fun RoutesScreen(
                     ExternalRouteCard(route, RoundedCornerShape(top, top, bottom, bottom))
                 }
             }
-            if (peers.isEmpty() && externalRoutes.isEmpty()) {
+            if (peers.isEmpty() && externalRoutes.isEmpty() && dns == null) {
                 item {
                     val message = when (routes) {
                         WarrenRoutes.Loading -> R.string.warren_ui_routes_loading
@@ -119,7 +167,7 @@ internal fun RoutesScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            } else if (peers.isNotEmpty() && externalRoutes.isNotEmpty()) {
+            } else if (peers.isNotEmpty() && (externalRoutes.isNotEmpty() || dns != null)) {
                 item {
                     SectionHeading(stringResource(R.string.warren_ui_devices))
                 }
@@ -150,7 +198,12 @@ private fun SectionHeading(title: String) {
 }
 
 @Composable
-private fun ExternalRoutesToggleCard(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun PreferenceToggleCard(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(24.dp)
     Surface(
@@ -168,9 +221,9 @@ private fun ExternalRoutesToggleCard(checked: Boolean, onCheckedChange: (Boolean
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(stringResource(R.string.warren_ui_accept_external_routes), style = MaterialTheme.typography.titleMedium)
+                Text(title, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    stringResource(R.string.warren_ui_accept_external_routes_detail),
+                    description,
                     color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -180,6 +233,78 @@ private fun ExternalRoutesToggleCard(checked: Boolean, onCheckedChange: (Boolean
                 onCheckedChange = null,
                 modifier = Modifier.clearAndSetSemantics {},
             )
+        }
+    }
+}
+
+@Composable
+private fun DnsDomainCard(domain: String, active: Boolean, shape: Shape) {
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val (tileColor, iconTint) = if (active) {
+        colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) to colors.primary
+    } else {
+        colors.surfaceContainerHigh to colors.onSurfaceVariant
+    }
+    val statusText = stringResource(if (active) R.string.warren_ui_dns_active else R.string.warren_ui_dns_opted_out)
+    val statusColor = if (active) colors.primary else colors.onSurfaceVariant
+    Surface(shape = shape, color = colors.surfaceContainer, contentColor = colors.onSurface) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(13.dp), color = tileColor, contentColor = iconTint) {
+                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
+                    WarrenIcon(R.drawable.warren_ui_internet, Modifier.size(21.dp))
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(domain, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(R.string.warren_ui_dns_internal_domain),
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DnsRuleCard(rule: WarrenDnsRule, shape: Shape) {
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val active = rule.status == WarrenDnsStatus.ACTIVE
+    val (tileColor, iconTint) = if (active) {
+        colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) to colors.primary
+    } else {
+        colors.surfaceContainerHigh to colors.onSurfaceVariant
+    }
+    val subtitle = if (rule.label != null) {
+        stringResource(R.string.warren_ui_route_detail, rule.domain, rule.nameservers)
+    } else {
+        rule.nameservers
+    }
+    val statusText = stringResource(if (active) R.string.warren_ui_dns_active else R.string.warren_ui_dns_opted_out)
+    val statusColor = if (active) colors.primary else colors.onSurfaceVariant
+    Surface(shape = shape, color = colors.surfaceContainer, contentColor = colors.onSurface) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(13.dp), color = tileColor, contentColor = iconTint) {
+                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
+                    WarrenIcon(R.drawable.warren_ui_internet, Modifier.size(21.dp))
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(rule.label ?: rule.domain, style = MaterialTheme.typography.titleMedium)
+                Text(subtitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }
@@ -304,6 +429,9 @@ private fun PeerHeader(peer: WarrenPeer, expanded: Boolean) {
         }
         Column(Modifier.weight(1f)) {
             Text(peer.name ?: peer.address, style = MaterialTheme.typography.titleMedium)
+            if (peer.hostname != null) {
+                Text(peer.hostname, color = colors.primary, style = MaterialTheme.typography.bodySmall)
+            }
             val path = if (peer.encrypted) stringResource(R.string.warren_ui_e2ee_path, stringResource(subtitle)) else stringResource(subtitle)
             val detail = if (peer.name == null) path else stringResource(R.string.warren_ui_route_detail, peer.address, path)
             Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)

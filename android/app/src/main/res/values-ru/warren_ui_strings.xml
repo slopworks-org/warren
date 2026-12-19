@@ -33,6 +33,14 @@
     <string name="warren_ui_bypasses_vpn">Напрямую</string>
     <string name="warren_ui_accept_external_routes">Принимать внешние маршруты</string>
     <string name="warren_ui_accept_external_routes_detail">Направлять удалённые сети, объявленные шлюзами, через VPN</string>
+    <string name="warren_ui_accept_dns">Приватный DNS и имена устройств</string>
+    <string name="warren_ui_accept_dns_detail">Разрешать внутренние имена устройств и приватные DNS-зоны, оставляя обычный интернет-DNS прямым</string>
+    <string name="warren_ui_accept_dns_domain_active">Активен для %1$s и настроенных приватных зон</string>
+    <string name="warren_ui_private_dns">Приватный DNS</string>
+    <string name="warren_ui_dns_internal_domain">Внутренний домен имён устройств</string>
+    <string name="warren_ui_dns_active">Активен</string>
+    <string name="warren_ui_dns_opted_out">Отключён на этом устройстве</string>
+    <string name="warren_ui_dns_private_dns_note">Системный «Персональный DNS-сервер» Android в строгом режиме может обходить DNS в VPN.</string>
     <string name="warren_ui_external_routes">Внешние сети</string>
     <string name="warren_ui_devices">Устройства</string>
     <string name="warren_ui_external_route_via">Через %1$s</string>

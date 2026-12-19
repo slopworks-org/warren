@@ -18,18 +18,21 @@ import org.slopworks.warren.agent.AgentClient
 import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
+import org.slopworks.warren.agent.DnsConfig
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import java.io.IOException
+import java.net.InetAddress
 
 internal typealias Phase = org.slopworks.warren.ui.WarrenVpnStatus
 internal data class VpnStatus(
     val phase: Phase,
     val peers: List<PeerPath>? = null,
     val externalRoutes: List<ExternalRoutePath> = emptyList(),
+    val dns: DnsSnapshot? = null,
     val failed: Boolean = false,
     val routesLoading: Boolean = false,
 )
@@ -62,11 +65,20 @@ internal fun tunnelMtu(underlay: UnderlaySnapshot<*>): Int {
     return (linkMtu - TUNNEL_OVERHEAD).coerceIn(MIN_TUNNEL_MTU, DEFAULT_TUNNEL_MTU)
 }
 
+private data class InterfaceConfig(
+    val externalRoutes: Set<Prefix> = emptySet(),
+    val osDns: OsDnsConfig = OsDnsConfig(),
+    val cachedDns: DnsConfig = DnsConfig(),
+    val cachedExternalCidrs: List<Prefix> = emptyList(),
+)
+
 internal class TunnelSession(
     private val service: WarrenVpnService,
     private val store: ProfileStore,
     private val pending: PendingIntent,
     private val acceptExternalRoutes: StateFlow<Boolean>,
+    private val acceptDns: StateFlow<Boolean>,
+    private val underlayDns: StateFlow<List<InetAddress>>,
     private val publish: (VpnStatus) -> Unit,
 ) {
     suspend fun run(underlay: Underlay, endpoints: HubEndpoints) = lifetime.run {
@@ -74,12 +86,22 @@ internal class TunnelSession(
     }
 
     private suspend fun runSession(underlay: Underlay, endpoints: HubEndpoints) = withContext(Dispatchers.IO) {
-        var pendingExternalRoutes: Set<Prefix> = emptySet()
+        var pendingConfig = InterfaceConfig()
         while (currentCoroutineContext().isActive) {
             val profile = store.activeProfile() ?: return@withContext
-            val installedExternalRoutes = if (acceptExternalRoutes.value) pendingExternalRoutes else emptySet()
-            pendingExternalRoutes = runSingleInterface(underlay, endpoints, profile, installedExternalRoutes)
-                ?: return@withContext
+            val installedExternalRoutes = if (acceptExternalRoutes.value) pendingConfig.externalRoutes else emptySet()
+            val installedDns = if (acceptDns.value) pendingConfig.osDns else OsDnsConfig()
+            val initialDns = if (installedDns.enabled) pendingConfig.cachedDns else DnsConfig()
+            val initialExternalCidrs = if (installedDns.enabled) pendingConfig.cachedExternalCidrs else emptyList()
+            pendingConfig = runSingleInterface(
+                underlay,
+                endpoints,
+                profile,
+                installedExternalRoutes,
+                installedDns,
+                initialDns,
+                initialExternalCidrs,
+            ) ?: return@withContext
         }
     }
 
@@ -88,7 +110,10 @@ internal class TunnelSession(
         endpoints: HubEndpoints,
         initialProfile: Profile,
         installedExternalRoutes: Set<Prefix>,
-    ): Set<Prefix>? {
+        installedDns: OsDnsConfig,
+        initialDns: DnsConfig,
+        initialExternalCidrs: List<Prefix>,
+    ): InterfaceConfig? {
         var profile = initialProfile
         val ip = profile.config.address.ip
         var installed = profile.config
@@ -108,11 +133,25 @@ internal class TunnelSession(
         installedExternalRoutes.forEach { route ->
             builder.addRoute(route.network().inet(), route.bits)
         }
+        if (installedDns.enabled) {
+            builder.addDnsServer(Ipv4.parse(installed.control.host).inet())
+            installedDns.searchDomain?.let(builder::addSearchDomain)
+        }
         val fd = checkNotNull(builder.establish()) { "VPN permission is unavailable" }.detachFd()
         check(WireGuard.open(fd, ip.bits, Ipv4.parse(installed.control.host).bits, installed.control.port))
-        var rebuildRoutes: Set<Prefix>? = null
+        var rebuildConfig: InterfaceConfig? = null
         try {
             bindSockets(underlay)
+            var appliedDnsWire = nativeDnsConfig(
+                virtualIp = installed.control.host,
+                hubAllowed = installed.hub.allowed,
+                dns = initialDns,
+                enabled = installedDns.enabled,
+                underlayDns = underlayDns.value,
+                externalCidrs = initialExternalCidrs,
+                underlayInterfaceName = underlay.links.interfaceName,
+            )
+            check(WireGuard.setDns(appliedDnsWire))
             var hubConfig = hubUapi(profile, endpoints).also { installHub(it, endpoints) }
             val port = WireGuard.lanPort().also { check(it in 1..65535) }
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
@@ -131,6 +170,7 @@ internal class TunnelSession(
                     var latestConfig: AgentConfig? = null
                     var latestPeers: List<Peer> = emptyList()
                     var latestResolved: List<ResolvedExternalRoute> = emptyList()
+                    var latestDns: DnsSnapshot? = null
                     coroutineScope {
                         val pollJob = launch {
                             var first = true
@@ -176,16 +216,34 @@ internal class TunnelSession(
                                     underlay.lan,
                                 )
                                 val activeSubnets = resolvedExternalRoutes.activeSubnets()
+                                val nextOsDns = profile.config.desiredOsDns(acceptDns.value)
                                 val baseChanged = updated != null && (
                                     updated.address != installed.address ||
                                         updated.hub.allowed != installed.hub.allowed ||
                                         updated.control != installed.control
                                     )
-                                if (baseChanged || needsOsRouteRebuild(installedExternalRoutes, activeSubnets)) {
+                                if (baseChanged ||
+                                    needsOsRouteRebuild(installedExternalRoutes, activeSubnets) ||
+                                    needsOsDnsRebuild(installedDns, nextOsDns)
+                                ) {
                                     check(WireGuard.setLan(emptyLan, "", 0, ""))
                                     if (updated != null) store.saveConfig(profile)
-                                    rebuildRoutes = activeSubnets
+                                    rebuildConfig = InterfaceConfig(
+                                        activeSubnets,
+                                        nextOsDns,
+                                        profile.config.dns,
+                                        profile.config.relay?.routes.orEmpty().map { it.cidr },
+                                    )
                                     return@launch
+                                }
+                                val nextDnsWire = profile.config.nativeDnsConfig(
+                                    acceptDns.value,
+                                    underlayDns.value,
+                                    underlay.links.interfaceName,
+                                )
+                                if (nextDnsWire != appliedDnsWire) {
+                                    check(WireGuard.setDns(nextDnsWire))
+                                    appliedDnsWire = nextDnsWire
                                 }
                                 val peers = profile.config.eligibleLan(underlay.lan)
                                 val relay = profile.config.relay
@@ -205,12 +263,14 @@ internal class TunnelSession(
                                 val directConfig = directUapi(emptyLan, peers, relay, activeSubnets)
                                 val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
                                 check(WireGuard.setLan(directConfig, addresses, lanDeadline, relayConfig))
-                                val routesChanged = resolvedExternalRoutes != latestResolved
+                                val dnsSnapshot = profile.config.resolveDns(acceptDns.value)
+                                val routesChanged = resolvedExternalRoutes != latestResolved || dnsSnapshot != latestDns
                                 latestConfig = profile.config
                                 latestPeers = peers
                                 latestResolved = resolvedExternalRoutes
+                                latestDns = dnsSnapshot
                                 if (!ready || updated != null || routesChanged) {
-                                    update(profile.config, peers, resolvedExternalRoutes)
+                                    update(profile.config, peers, resolvedExternalRoutes, dnsSnapshot)
                                 }
                                 if (updated != null) {
                                     store.saveConfig(profile)
@@ -234,23 +294,89 @@ internal class TunnelSession(
                                 val nextActive = resolved.activeSubnets()
                                 if (needsOsRouteRebuild(installedExternalRoutes, nextActive)) {
                                     check(WireGuard.setLan(emptyLan, "", 0, ""))
-                                    rebuildRoutes = nextActive
+                                    rebuildConfig = InterfaceConfig(
+                                        nextActive,
+                                        cfg.desiredOsDns(acceptDns.value),
+                                        cfg.dns,
+                                        cfg.relay?.routes.orEmpty().map { it.cidr },
+                                    )
                                     pollJob.cancel()
                                 } else if (resolved != latestResolved) {
                                     latestResolved = resolved
-                                    if (ready) update(cfg, latestPeers, resolved)
+                                    if (ready) update(cfg, latestPeers, resolved, latestDns)
+                                }
+                            }
+                        }
+                        val dnsPrefJob = launch {
+                            acceptDns.collect { accept ->
+                                val cfg = latestConfig
+                                if (cfg == null) {
+                                    if (!accept && installedDns.enabled) {
+                                        check(WireGuard.setDns("enabled=0\n"))
+                                        appliedDnsWire = "enabled=0\n"
+                                        rebuildConfig = InterfaceConfig(installedExternalRoutes, OsDnsConfig(), DnsConfig())
+                                        pollJob.cancel()
+                                    }
+                                    return@collect
+                                }
+                                val nextOsDns = cfg.desiredOsDns(accept)
+                                if (needsOsDnsRebuild(installedDns, nextOsDns)) {
+                                    check(WireGuard.setLan(emptyLan, "", 0, ""))
+                                    val activeSubnets = cfg.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan).activeSubnets()
+                                    rebuildConfig = InterfaceConfig(
+                                        activeSubnets,
+                                        nextOsDns,
+                                        cfg.dns,
+                                        cfg.relay?.routes.orEmpty().map { it.cidr },
+                                    )
+                                    pollJob.cancel()
+                                } else {
+                                    val nextDnsWire = cfg.nativeDnsConfig(accept, underlayDns.value, underlay.links.interfaceName)
+                                    if (nextDnsWire != appliedDnsWire) {
+                                        check(WireGuard.setDns(nextDnsWire))
+                                        appliedDnsWire = nextDnsWire
+                                    }
+                                    val dnsSnapshot = cfg.resolveDns(accept)
+                                    if (dnsSnapshot != latestDns) {
+                                        latestDns = dnsSnapshot
+                                        if (ready) update(cfg, latestPeers, latestResolved, dnsSnapshot)
+                                    }
+                                }
+                            }
+                        }
+                        val underlayDnsJob = launch {
+                            underlayDns.collect { servers ->
+                                val cfg = latestConfig
+                                val nextDnsWire = if (cfg != null) {
+                                    cfg.nativeDnsConfig(acceptDns.value, servers, underlay.links.interfaceName)
+                                } else {
+                                    nativeDnsConfig(
+                                        virtualIp = installed.control.host,
+                                        hubAllowed = installed.hub.allowed,
+                                        dns = initialDns,
+                                        enabled = installedDns.enabled && acceptDns.value,
+                                        underlayDns = servers,
+                                        externalCidrs = initialExternalCidrs,
+                                        underlayInterfaceName = underlay.links.interfaceName,
+                                    )
+                                }
+                                if (nextDnsWire != appliedDnsWire) {
+                                    check(WireGuard.setDns(nextDnsWire))
+                                    appliedDnsWire = nextDnsWire
                                 }
                             }
                         }
                         pollJob.join()
                         prefJob.cancel()
+                        dnsPrefJob.cancel()
+                        underlayDnsJob.cancel()
                     }
                 }
             }
         } finally {
             WireGuard.close()
         }
-        return rebuildRoutes
+        return rebuildConfig
     }
 
     companion object {
@@ -264,6 +390,11 @@ internal class TunnelSession(
                 if (!ipv6) error("WireGuard socket unavailable")
                 continue
             }
+            check(service.protect(fd))
+            ParcelFileDescriptor.fromFd(fd).use { underlay.network.bindSocket(it.fileDescriptor) }
+        }
+        for (fd in WireGuard.dnsSockets()) {
+            if (fd < 0) continue
             check(service.protect(fd))
             ParcelFileDescriptor.fromFd(fd).use { underlay.network.bindSocket(it.fileDescriptor) }
         }

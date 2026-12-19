@@ -36,6 +36,14 @@
     <string name="warren_ui_bypasses_vpn">Direct</string>
     <string name="warren_ui_accept_external_routes">Accept external routes</string>
     <string name="warren_ui_accept_external_routes_detail">Route remote networks advertised by gateway devices through the VPN</string>
+    <string name="warren_ui_accept_dns">Private DNS &amp; device names</string>
+    <string name="warren_ui_accept_dns_detail">Resolve internal device hostnames and private DNS zones while keeping internet DNS direct</string>
+    <string name="warren_ui_accept_dns_domain_active">Active for %1$s and configured private zones</string>
+    <string name="warren_ui_private_dns">Private DNS</string>
+    <string name="warren_ui_dns_internal_domain">Internal device naming domain</string>
+    <string name="warren_ui_dns_active">Active</string>
+    <string name="warren_ui_dns_opted_out">Disabled locally</string>
+    <string name="warren_ui_dns_private_dns_note">Android’s system Private DNS (strict mode) may bypass VPN DNS.</string>
     <string name="warren_ui_external_routes">External networks</string>
     <string name="warren_ui_devices">Devices</string>
     <string name="warren_ui_external_route_via">Via %1$s</string>

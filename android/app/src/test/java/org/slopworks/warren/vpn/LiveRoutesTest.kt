@@ -44,6 +44,7 @@ class LiveRoutesTest {
                         val path = socket.request()
                         assertTrue(path.contains("&wait=${poll.waitSeconds}&"))
                         assertTrue(path.contains("&subnets=1&"))
+                        assertTrue(path.contains("&dns=1&"))
                         assertTrue(path.contains("&session=$TEST_RELAY_SESSION&"))
                         socket.respond("304 Not Modified")
                     }

@@ -34,6 +34,7 @@ type engine struct {
 	hubPort, lanPort *packetPort
 	hub, lan         *device.Device
 	relay            *relayBind
+	dns              *dnsResolver
 	pinned           map[uint32]bool
 	subnets          []subnetRoute
 	relayConfig      string
@@ -55,6 +56,7 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 		tun: in, local: local, control: control, controlPort: port, elapsed: elapsed, shutdown: make(chan struct{}),
 		hubPort: newPort(in), lanPort: newPort(in),
 	}
+	e.dns = newDNSResolver(e)
 	e.hubPort.fromPeer = e.receiveHub
 	e.hubPort.toPeer = e.transmitHub
 	e.lanPort.fromPeer = e.receiveLAN
@@ -201,10 +203,17 @@ func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error)
 
 func (e *engine) receiveHub(packet []byte) bool {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	src := ipv4(packet, 12)
-	return !e.pinned[src] && !e.isPinnedSubnet(src) && ipv4(packet, 16) == e.local &&
+	allowed := !e.pinned[src] && !e.isPinnedSubnet(src) && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
+	e.mu.Unlock()
+	if !allowed {
+		return false
+	}
+	if e.dns != nil && e.dns.consumeTunnelReply(packet) {
+		return false
+	}
+	return true
 }
 
 func (e *engine) transmitHub(packet []byte) bool {
@@ -229,9 +238,73 @@ func controlTCP(packet []byte, addrOffset, portOffset int, ip uint32, port uint1
 func (e *engine) close() {
 	close(e.shutdown)
 	e.tun.Close()
+	if e.dns != nil {
+		e.dns.closeSockets()
+	}
 	e.work.Wait()
+	if e.dns != nil {
+		e.dns.wait()
+	}
 	e.hub.Close()
 	e.lan.Close()
+}
+
+func (e *engine) setDNS(config string) error {
+	if e.dns == nil {
+		return errors.New("DNS resolver not initialized")
+	}
+	return e.dns.configure(config)
+}
+
+func (e *engine) dnsSockets() (int, int) {
+	if e.dns == nil {
+		return -1, -1
+	}
+	return e.dns.sockets()
+}
+
+func (e *engine) isTunnelDest(hubCIDRs, externalCIDRs []netip.Prefix, dstIP uint32) bool {
+	e.mu.Lock()
+	tunnel := e.pinned[dstIP] || e.isPinnedSubnet(dstIP) || e.peers[dstIP] != nil
+	e.mu.Unlock()
+	if tunnel {
+		return true
+	}
+	return containsIPv4Prefix(hubCIDRs, dstIP) || containsIPv4Prefix(externalCIDRs, dstIP)
+}
+
+func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packet []byte) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.elapsed()
+	if e.pinned[dstIP] {
+		if !e.authorized(now) || e.peers[dstIP] == nil {
+			return false
+		}
+		e.lanPort.enqueue(packet)
+		return true
+	}
+	if gw, ok := e.lookupSubnet(dstIP); ok && e.pinned[gw] {
+		if !e.authorized(now) || e.peers[gw] == nil {
+			return false
+		}
+		e.lanPort.enqueue(packet)
+		return true
+	}
+	// Fail closed for server-advertised external gateway subnets whose route is
+	// not installed (pre-setLan, opted out, or local subnet conflict).
+	if containsIPv4Prefix(externalCIDRs, dstIP) {
+		return false
+	}
+	if e.direct(dstIP, now) {
+		e.lanPort.enqueue(packet)
+		return true
+	}
+	if !e.forwarding {
+		return false
+	}
+	e.hubPort.enqueue(packet)
+	return true
 }
 
 func (e *engine) dispatch() {
@@ -247,6 +320,9 @@ func (e *engine) dispatch() {
 			continue
 		}
 		packet := append([]byte(nil), buf[:sizes[0]]...)
+		if e.dns != nil && e.dns.intercept(packet) {
+			continue
+		}
 		e.mu.Lock()
 		if dst := ipv4(packet, 16); e.pinned[dst] || e.isPinnedSubnet(dst) || e.direct(dst, e.elapsed()) {
 			e.lanPort.enqueue(packet)
@@ -297,19 +373,26 @@ func (e *engine) transmitLAN(packet []byte) bool {
 
 func (e *engine) receiveLAN(packet []byte) bool {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	now := e.elapsed()
 	if !e.authorized(now) {
+		e.mu.Unlock()
 		return false
 	}
 	// WireGuard checked the decrypted packet against its peer's allowed IPs.
 	// Our own round-trip proof only controls where we send traffic.
 	if ipv4(packet, 16) == e.local {
 		src := ipv4(packet, 12)
-		if e.peers[src] != nil {
-			return true
+		allowed := e.peers[src] != nil
+		if !allowed {
+			if gw, ok := e.lookupSubnet(src); ok && e.pinned[gw] && e.peers[gw] != nil {
+				allowed = true
+			}
 		}
-		if gw, ok := e.lookupSubnet(src); ok && e.pinned[gw] && e.peers[gw] != nil {
+		if allowed {
+			e.mu.Unlock()
+			if e.dns != nil && e.dns.consumeTunnelReply(packet) {
+				return false
+			}
 			return true
 		}
 	}
@@ -324,6 +407,7 @@ func (e *engine) receiveLAN(packet []byte) bool {
 			}
 		}
 	}
+	e.mu.Unlock()
 	return false
 }
 

@@ -177,6 +177,19 @@ private fun ConnectionDetailsSheet(
                     onAction(if (enabled) WarrenAction.ENABLE_EXTERNAL_ROUTES else WarrenAction.DISABLE_EXTERNAL_ROUTES)
                 },
             )
+            ToggleDetailRow(
+                icon = R.drawable.warren_ui_internet,
+                title = stringResource(R.string.warren_ui_accept_dns),
+                description = if (details.dnsDomain != null && details.hasActiveDns) {
+                    stringResource(R.string.warren_ui_accept_dns_domain_active, details.dnsDomain)
+                } else {
+                    stringResource(R.string.warren_ui_accept_dns_detail)
+                },
+                checked = details.acceptDns,
+                onCheckedChange = { enabled ->
+                    onAction(if (enabled) WarrenAction.ENABLE_DNS else WarrenAction.DISABLE_DNS)
+                },
+            )
         }
         if (details.reconnects) {
             DetailRow(
