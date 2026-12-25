@@ -46,6 +46,7 @@ jobs:
         run: |
           scripts/build-agent.sh aarch64 armv7 x86_64
           scripts/build-ipk.sh
+          scripts/build-luci-ipk.sh
 
       - uses: actions/upload-artifact@v7
         with:

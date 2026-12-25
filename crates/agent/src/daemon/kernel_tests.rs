@@ -746,7 +746,12 @@ fn multi_gateway_subnet_routes_opt_out_and_local_conflict_reconcile_in_kernel() 
     assert_eq!(wg::routes(&f.mesh).unwrap().get(&ext_ok_1), Some(&Some(LOCAL)));
 
     // Local opt-out removes external subnet routes while keeping overlay /32 routes.
-    assert!(f.policy.set_routing(RoutingPolicy { gateway: false, accept_routes: false }));
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: false,
+        accept_routes: false,
+        manage_firewall: false,
+        fwmark: 0,
+    }));
     f.policy.apply(&[7; 32], &f.proxy).unwrap();
     let routes = wg::routes(&f.mesh).unwrap();
     assert!(!routes.contains_key(&ext_ok_1));
@@ -772,7 +777,12 @@ fn gateway_forwarding_and_nftables_lifecycle_preserves_preexisting_ip_forward() 
         warren_proto::SubnetRoute { cidr: "203.0.113.0/25".parse().unwrap(), label: "Lab A".into() },
         warren_proto::SubnetRoute { cidr: "203.0.113.128/25".parse().unwrap(), label: "Lab B".into() },
     ];
-    assert!(f.policy.set_routing(RoutingPolicy { gateway: true, accept_routes: true }));
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: true,
+        accept_routes: true,
+        manage_firewall: true,
+        fwmark: 0,
+    }));
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
     assert!(f.policy.intact(&f.proxy));
     assert_eq!(fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{}/forwarding", f.mesh)).unwrap().trim(), "1");
@@ -800,9 +810,61 @@ fn gateway_forwarding_and_nftables_lifecycle_preserves_preexisting_ip_forward() 
     fs::write("/proc/sys/net/ipv4/ip_forward", b"0\n").unwrap();
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
     assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "1");
-    assert!(f.policy.set_routing(RoutingPolicy { gateway: false, accept_routes: true }));
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: false,
+        accept_routes: true,
+        manage_firewall: true,
+        fwmark: 0,
+    }));
     f.policy.apply(&[7; 32], &f.proxy).unwrap();
     assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "0");
+    assert!(!has_gw_table());
+
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", orig_ip_forward);
+}
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn fwmark_and_unmanaged_firewall_reconcile_without_touching_nftables() {
+    let _guard = NETWORK.lock().unwrap();
+    let orig_ip_forward = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap();
+    let mut f = Fixture::new();
+
+    let has_gw_table =
+        || Command::new("nft").args(["list", "table", "inet", "warren_gw"]).output().unwrap().status.success();
+    let _ = Command::new("nft").args(["delete", "table", "inet", "warren_gw"]).status();
+
+    f.live.gateway_routes =
+        vec![warren_proto::SubnetRoute { cidr: "203.0.113.0/25".parse().unwrap(), label: "Lab".into() }];
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: true,
+        accept_routes: false,
+        manage_firewall: false,
+        fwmark: 0x0020_0000,
+    }));
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert!(f.policy.intact(&f.proxy));
+    assert_eq!(wg::get_device(&f.mesh).unwrap().fwmark, 0x0020_0000);
+    assert!(!has_gw_table(), "manage_firewall=false must not create table inet warren_gw");
+    assert_eq!(fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{}/forwarding", f.mesh)).unwrap().trim(), "1");
+
+    // External fwmark drift is detected by intact() and restored on next reconcile.
+    wg::set_device(&f.mesh, &wg::DeviceSet { fwmark: Some(0), ..Default::default() }).unwrap();
+    assert!(!f.policy.intact(&f.proxy));
+    f.accept(None, Lease::from_poll_start());
+    assert!(f.policy.intact(&f.proxy));
+    assert_eq!(wg::get_device(&f.mesh).unwrap().fwmark, 0x0020_0000);
+
+    // Clearing fwmark via policy updates the kernel WG device to 0.
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: true,
+        accept_routes: false,
+        manage_firewall: false,
+        fwmark: 0,
+    }));
+    f.policy.apply(&[7; 32], &f.proxy).unwrap();
+    assert_eq!(wg::get_device(&f.mesh).unwrap().fwmark, 0);
+    assert!(f.policy.intact(&f.proxy));
     assert!(!has_gw_table());
 
     let _ = fs::write("/proc/sys/net/ipv4/ip_forward", orig_ip_forward);

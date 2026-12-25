@@ -21,6 +21,12 @@ pub const DEFAULT_RUN_DIR: &str = "/var/db/warren/run";
 pub const DEFAULT_INTERFACE: &str = "warren0";
 pub const DEFAULT_MTU: u32 = 1420;
 
+/// Returns `true` when running on OpenWrt Linux (`/etc/openwrt_release` exists).
+#[must_use]
+pub fn is_openwrt() -> bool {
+    cfg!(target_os = "linux") && Path::new("/etc/openwrt_release").is_file()
+}
+
 /// Where the agent keeps its files.
 #[derive(Debug)]
 pub struct Paths {
@@ -348,6 +354,18 @@ pub fn write_at(dir: &fs::File, name: &CStr, data: &[u8], mode: u32) -> Result<(
     })
     .and_then(|()| dir.sync_all())
     .map_err(failed())
+}
+
+/// Removes `name` inside `dir` (without following symlinks) and syncs `dir` if it existed.
+pub fn remove_at(dir: &fs::File, name: &CStr) -> Result<bool> {
+    let failed = || Error::io(format!("removing {}", name.to_string_lossy()));
+    // SAFETY: `dir` and `name` remain live for the `unlinkat` call.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        dir.sync_all().map_err(failed())?;
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(failed()(error)) }
 }
 
 fn replace_at(

@@ -133,6 +133,8 @@ pub struct DeviceSet {
     pub private_key: Option<Key>,
     /// New UDP listen port.
     pub listen_port: Option<u16>,
+    /// Firewall mark (`SO_MARK`) applied to outer WireGuard UDP packets; `Some(0)` clears it.
+    pub fwmark: Option<u32>,
     /// Remove every peer not listed in `peers`. Drops their sessions.
     pub replace_peers: bool,
     /// Peers to add, update or remove.
@@ -165,6 +167,8 @@ pub struct DeviceInfo {
     pub public_key: Option<Key>,
     /// UDP listen port.
     pub listen_port: u16,
+    /// Firewall mark (`SO_MARK`) on outer WireGuard UDP packets; `0` when unset.
+    pub fwmark: u32,
     /// Configured peers.
     pub peers: Vec<PeerInfo>,
 }

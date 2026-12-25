@@ -21,7 +21,7 @@ usage="usage: install.sh [server|agent] [options]
   Server options:
     server --domain <domain> --email <email> [--channel <release|main> | --version <tag>]
   Agent options:
-    agent [--server <url> --token <token> [--name <name>]] [--remote <on|off>] [--channel <release|main> | --version <tag>]"
+    agent [--server <url> --token <token> [--name <name>]] [--remote <on|off>] [--setup-firewall] [--channel <release|main> | --version <tag>]"
 
 work=''
 root_ready=''
@@ -35,13 +35,15 @@ main() {
   version_set=${WARREN_VERSION:+1}
   channel=${WARREN_CHANNEL-release}
   channel_set=${WARREN_CHANNEL+1}
-  domain='' email='' server='' token='' name='' remote=''
+  domain='' email='' server='' token='' name='' remote='' setup_firewall=''
   while [ $# -gt 0 ]; do
     case "$1" in
       -h | --help) printf '%s\n' "$usage"; exit 0 ;;
       server | agent)
         [ -z "$mode" ] || die "mode already set to $mode"
         mode=$1; shift ;;
+      --setup-firewall)
+        setup_firewall=1; shift ;;
       --domain | --email | --server | --token | --name | --version | --channel | --remote)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
@@ -62,7 +64,7 @@ $usage" ;;
   done
   server_opts='' agent_opts=''
   if [ -n "$domain" ] || [ -n "$email" ]; then server_opts=1; fi
-  if [ -n "$server" ] || [ -n "$token" ] || [ -n "$name" ] || [ -n "$remote" ]; then agent_opts=1; fi
+  if [ -n "$server" ] || [ -n "$token" ] || [ -n "$name" ] || [ -n "$remote" ] || [ -n "$setup_firewall" ]; then agent_opts=1; fi
   [ -z "$server_opts" ] || [ -z "$agent_opts" ] || die "cannot combine server options (--domain, --email) with agent options"
   if [ -n "$server_opts" ]; then
     [ -z "$mode" ] && mode=server
@@ -70,7 +72,7 @@ $usage" ;;
   fi
   if [ -n "$agent_opts" ]; then
     [ -z "$mode" ] && mode=agent
-    [ "$mode" = agent ] || die "--server, --token, --name and --remote are only for agent installs"
+    [ "$mode" = agent ] || die "--server, --token, --name, --remote and --setup-firewall are only for agent installs"
   fi
   case "$channel" in
     release | main) ;;
@@ -430,6 +432,13 @@ has_wireguard_go() {
     [ -x /opt/homebrew/bin/wireguard-go ] || [ -x /usr/local/bin/wireguard-go ]
 }
 
+print_openwrt_firewall_note() {
+  if [ -f /etc/openwrt_release ] && [ -z "$setup_firewall" ]; then
+    echo "OpenWrt note: Warren leaves firewall and dnsmasq untouched by default."
+    echo "Configure warren0 in LuCI (VPN -> Warren / Network -> Firewall), or re-run with --setup-firewall."
+  fi
+}
+
 install_agent() {
   case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
@@ -475,10 +484,15 @@ install_agent() {
       fi
     fi
     say "Downloading the agent ($version, $arch)"
-    download "$asset" warren.init warren.uci-defaults
-    put 0755 "$work/warren.init" /etc/init.d/warren
-    # The firewall zone for the tunnel; the script does nothing if it exists.
-    run_root sh "$work/warren.uci-defaults"
+    if [ -n "$setup_firewall" ]; then
+      download "$asset" warren.init warren.uci-defaults
+      put 0755 "$work/warren.init" /etc/init.d/warren
+      # Opt-in firewall zone for the tunnel; the script does nothing if it exists.
+      run_root sh "$work/warren.uci-defaults"
+    else
+      download "$asset" warren.init
+      put 0755 "$work/warren.init" /etc/init.d/warren
+    fi
   else
     bin=/usr/local/bin/warren
     ensure_root
@@ -513,6 +527,7 @@ install_agent() {
     else
       echo "and run this installer again, or start the service yourself."
     fi
+    print_openwrt_firewall_note
     return
   fi
   if { [ "$os" = Darwin ] || [ -f /etc/openwrt_release ] || has_systemd; } && "$bin" service --help >/dev/null 2>&1; then
@@ -533,6 +548,7 @@ install_agent() {
   fi
   say "The agent is running; check it with: warren status"
   echo "Use 'warren update' to install official releases. Update checks require curl and system CA certificates."
+  print_openwrt_firewall_note
 }
 
 main "$@"

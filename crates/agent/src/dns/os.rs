@@ -47,6 +47,8 @@ pub enum BackendKind {
     /// Minimal Linux/container fallback: local UDP stub + `/etc/hosts` fenced block.
     #[cfg(not(target_os = "macos"))]
     HostsFallback,
+    /// Local UDP stub only; never touches OS DNS resolvers, dnsmasq, or `/etc/hosts`.
+    StubOnly,
 }
 
 /// Outcome of applying OS DNS hooks for the current active configuration.
@@ -95,6 +97,9 @@ pub fn preferred_listen_addrs(backend: &BackendKind) -> Vec<SocketAddrV4> {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         BackendKind::HostsFallback => vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
+        BackendKind::StubOnly => {
+            vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)]
+        }
     }
 }
 
@@ -231,6 +236,10 @@ impl OsDns {
                     Ok(ApplyReport { backend: "stub-only", conflicted_zones: BTreeSet::new() })
                 }
             }
+            BackendKind::StubOnly => {
+                let _ = (iface, listen, zones);
+                Ok(ApplyReport { backend: "stub-only", conflicted_zones: BTreeSet::new() })
+            }
         }
     }
 
@@ -261,6 +270,9 @@ impl OsDns {
                 let _ = iface;
                 #[cfg(target_os = "linux")]
                 cleanup_hosts_file(Path::new(LINUX_HOSTS_PATH));
+            }
+            BackendKind::StubOnly => {
+                let _ = iface;
             }
         }
     }

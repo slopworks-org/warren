@@ -1,0 +1,22 @@
+{
+	"luci-app-warren": {
+		"description": "Grant access to Warren VPN LuCI management",
+		"read": {
+			"ubus": {
+				"luci.warren": [
+					"status"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.warren": [
+					"service",
+					"enroll",
+					"disconnect",
+					"set_settings"
+				]
+			}
+		}
+	}
+}

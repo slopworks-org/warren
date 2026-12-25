@@ -38,6 +38,7 @@ const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
 const WGDEVICE_A_PUBLIC_KEY: u16 = 4;
 const WGDEVICE_A_FLAGS: u16 = 5;
 const WGDEVICE_A_LISTEN_PORT: u16 = 6;
+const WGDEVICE_A_FWMARK: u16 = 7;
 const WGDEVICE_A_PEERS: u16 = 8;
 const WGDEVICE_F_REPLACE_PEERS: u32 = 1;
 const WGPEER_A_PUBLIC_KEY: u16 = 1;
@@ -583,17 +584,13 @@ pub fn get_device_at(_: &str, index: u32, _: fn(&crate::Key) -> crate::Key) -> i
     read_device(index)
 }
 
-fn read_device(index: u32) -> io::Result<DeviceInfo> {
-    let mut s = Socket::open(libc::NETLINK_GENERIC)?;
-    let family = wireguard_family(&mut s)?;
-    let mut m = Msg::new(&genl_header(WG_CMD_GET_DEVICE));
-    m.attr(WGDEVICE_A_IFINDEX, &index.to_ne_bytes());
-    let replies = s.request(m, family, NLM_F_DUMP)?;
+fn parse_device_replies(replies: &[Vec<u8>]) -> DeviceInfo {
     let mut dev = DeviceInfo::default();
     for (t, v) in replies.iter().filter_map(|r| r.get(4..)).flat_map(Attrs) {
         match t {
             WGDEVICE_A_PUBLIC_KEY => dev.public_key = v.try_into().ok(),
             WGDEVICE_A_LISTEN_PORT => dev.listen_port = ne_u16(v).unwrap_or(0),
+            WGDEVICE_A_FWMARK => dev.fwmark = ne_u32(v).unwrap_or(0),
             WGDEVICE_A_PEERS => {
                 for peer in Attrs(v).filter_map(|(_, pd)| parse_peer(pd)) {
                     // A peer with many allowed IPs is split across messages.
@@ -608,7 +605,16 @@ fn read_device(index: u32) -> io::Result<DeviceInfo> {
             _ => {}
         }
     }
-    Ok(dev)
+    dev
+}
+
+fn read_device(index: u32) -> io::Result<DeviceInfo> {
+    let mut s = Socket::open(libc::NETLINK_GENERIC)?;
+    let family = wireguard_family(&mut s)?;
+    let mut m = Msg::new(&genl_header(WG_CMD_GET_DEVICE));
+    m.attr(WGDEVICE_A_IFINDEX, &index.to_ne_bytes());
+    let replies = s.request(m, family, NLM_F_DUMP)?;
+    Ok(parse_device_replies(&replies))
 }
 
 /// One peer entry of a SET message. A peer whose allowed IPs do not fit in
@@ -697,6 +703,9 @@ fn set_message(index: u32, set: &DeviceSet, batch: &[Entry<'_>], first: bool) ->
         }
         if let Some(p) = set.listen_port {
             m.attr(WGDEVICE_A_LISTEN_PORT, &p.to_ne_bytes());
+        }
+        if let Some(mark) = set.fwmark {
+            m.attr(WGDEVICE_A_FWMARK, &mark.to_ne_bytes());
         }
         if set.replace_peers {
             m.attr(WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes());
@@ -856,5 +865,37 @@ mod tests {
         let mut wrong_v6_scope = v6_payload.to_vec();
         wrong_v6_scope[6] = libc::RT_SCOPE_LINK;
         assert_eq!(parse_route_reply(&wrong_v6_scope, 9), None);
+    }
+
+    #[test]
+    fn fwmark_netlink_encoding_and_decoding() {
+        let mark = 0x0020_0000_u32;
+        let set = DeviceSet { fwmark: Some(mark), listen_port: Some(51820), ..DeviceSet::default() };
+        let raw = set_message(7, &set, &[], true).finish(1, 0, 1).unwrap();
+        let attrs: Vec<_> = Attrs(&raw[NLMSG_HDR_LEN + 4..]).collect();
+        assert!(attrs.contains(&(WGDEVICE_A_FWMARK, &mark.to_ne_bytes()[..])));
+
+        // Clearing fwmark emits WGDEVICE_A_FWMARK with 0.
+        let clear = DeviceSet { fwmark: Some(0), ..DeviceSet::default() };
+        let clear_raw = set_message(7, &clear, &[], true).finish(1, 0, 2).unwrap();
+        let clear_attrs: Vec<_> = Attrs(&clear_raw[NLMSG_HDR_LEN + 4..]).collect();
+        assert!(clear_attrs.contains(&(WGDEVICE_A_FWMARK, &0u32.to_ne_bytes()[..])));
+
+        // Non-first batches and fwmark = None omit WGDEVICE_A_FWMARK.
+        let follow = set_message(7, &set, &[], false).finish(1, 0, 3).unwrap();
+        assert!(!Attrs(&follow[NLMSG_HDR_LEN + 4..]).any(|(t, _)| t == WGDEVICE_A_FWMARK));
+        let omitted = set_message(7, &DeviceSet::default(), &[], true).finish(1, 0, 4).unwrap();
+        assert!(!Attrs(&omitted[NLMSG_HDR_LEN + 4..]).any(|(t, _)| t == WGDEVICE_A_FWMARK));
+
+        // Decoding a reply populates fwmark and defaults to 0 when absent.
+        let dev = parse_device_replies(&[raw[NLMSG_HDR_LEN..].to_vec()]);
+        assert_eq!(dev.fwmark, mark);
+        assert_eq!(dev.listen_port, 51820);
+
+        let cleared = parse_device_replies(&[clear_raw[NLMSG_HDR_LEN..].to_vec()]);
+        assert_eq!(cleared.fwmark, 0);
+
+        let none = parse_device_replies(&[omitted[NLMSG_HDR_LEN..].to_vec()]);
+        assert_eq!(none.fwmark, 0);
     }
 }

@@ -109,15 +109,15 @@ fn main() -> ExitCode {
             print!("{}", cli::SERVICE_HELP);
             Ok(())
         }
-        Command::Up { gateway, no_accept_routes, no_accept_dns } => {
-            up::run(&args, gateway, no_accept_routes, no_accept_dns)
-        }
+        Command::Up(opts) => up::run(&args, opts),
         Command::Run => install_signal_handlers()
             .map_err(error::Error::io("installing signal handlers"))
             .and_then(|()| update_service::run(&args)),
-        Command::Status => status::status(&args),
-        Command::Routes { gateway, accept } => routing::run(&args.paths, gateway, accept),
-        Command::Dns { accept } => dns::run(&args.paths, accept),
+        Command::Status { json } => status::status(&args, json),
+        Command::Routes { gateway, accept, manage_firewall, fwmark } => {
+            routing::run(&args.paths, gateway, accept, manage_firewall, fwmark)
+        }
+        Command::Dns { accept, manage_os, listen } => dns::run(&args.paths, accept, manage_os, listen),
         Command::Update { check, remote, channel } => selfupdate::run(&args.paths, check, remote, channel),
         Command::Down => status::down(&args),
         Command::Version => {

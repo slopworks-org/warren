@@ -10,8 +10,8 @@ fn needs_root(command: &Command) -> bool {
             | Command::Help
             | Command::Version
             | Command::Update { check: true, remote: None, .. }
-            | Command::Routes { gateway: None, accept: None }
-            | Command::Dns { accept: None }
+            | Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: None }
+            | Command::Dns { accept: None, manage_os: None, listen: None }
     )
 }
 
@@ -44,15 +44,18 @@ mod tests {
             Command::Service(crate::cli::Service::Install),
             Command::Service(crate::cli::Service::Uninstall),
             Command::Service(crate::cli::Service::Restart),
-            Command::Up { gateway: false, no_accept_routes: false, no_accept_dns: false },
+            Command::Up(crate::cli::UpOptions::default()),
             Command::Run,
-            Command::Status,
+            Command::Status { json: false },
+            Command::Status { json: true },
             Command::Down,
-            Command::Routes { gateway: Some(true), accept: None },
-            Command::Routes { gateway: None, accept: Some(false) },
-            Command::Routes { gateway: Some(false), accept: Some(true) },
-            Command::Dns { accept: Some(false) },
-            Command::Dns { accept: Some(true) },
+            Command::Routes { gateway: Some(true), accept: None, manage_firewall: None, fwmark: None },
+            Command::Routes { gateway: None, accept: Some(false), manage_firewall: None, fwmark: None },
+            Command::Routes { gateway: None, accept: None, manage_firewall: Some(false), fwmark: None },
+            Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: Some(1) },
+            Command::Dns { accept: Some(false), manage_os: None, listen: None },
+            Command::Dns { accept: None, manage_os: Some(false), listen: None },
+            Command::Dns { accept: None, manage_os: None, listen: Some(crate::dns::DnsListenSetting::Auto) },
             Command::Update { check: false, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(needs_root(&command));
@@ -61,8 +64,8 @@ mod tests {
             Command::ServiceHelp,
             Command::Help,
             Command::Version,
-            Command::Routes { gateway: None, accept: None },
-            Command::Dns { accept: None },
+            Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: None },
+            Command::Dns { accept: None, manage_os: None, listen: None },
             Command::Update { check: true, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(!needs_root(&command));

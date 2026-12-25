@@ -345,7 +345,11 @@ impl<'a> Forget<'a> {
             (CHANNEL_NAME, self.paths.config_dir.join("update-channel")),
             (crate::routing::GATEWAY_NAME, self.paths.config_dir.join("gateway")),
             (crate::routing::ACCEPT_ROUTES_NAME, self.paths.config_dir.join("accept-routes")),
+            (crate::routing::MANAGE_FIREWALL_NAME, self.paths.config_dir.join("manage-firewall")),
+            (crate::routing::FWMARK_NAME, self.paths.config_dir.join("fwmark")),
             (crate::dns::ACCEPT_DNS_NAME, self.paths.config_dir.join("accept-dns")),
+            (crate::dns::DNS_MANAGE_OS_NAME, self.paths.config_dir.join("dns-manage-os")),
+            (crate::dns::DNS_LISTEN_NAME, self.paths.config_dir.join("dns-listen")),
         ] {
             if unlink_entry(&self.dir, name).map_err(Error::io(format!("deleting {}", path.display())))? {
                 println!("Deleted {}.", path.display());

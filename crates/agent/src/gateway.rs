@@ -322,8 +322,14 @@ mod sys {
     }
 
     impl GatewayState {
-        /// Reconciles forwarding and firewall rules for `active_cidrs` on `iface`.
-        pub fn apply(&mut self, iface: &str, overlay: Ipv4Cidr, active_cidrs: &[Ipv4Cidr]) -> Result<()> {
+        /// Reconciles forwarding and (when `manage_firewall` is true) firewall rules for `active_cidrs` on `iface`.
+        pub fn apply(
+            &mut self,
+            iface: &str,
+            overlay: Ipv4Cidr,
+            active_cidrs: &[Ipv4Cidr],
+            manage_firewall: bool,
+        ) -> Result<()> {
             let cidrs = canonical_cidrs(active_cidrs);
             if cidrs.is_empty() {
                 self.clear(Some(iface));
@@ -348,6 +354,18 @@ mod sys {
                     return Err(e);
                 }
                 self.enabled_global_ip_forward = true;
+            }
+
+            if !manage_firewall {
+                match self.backend.take() {
+                    Some(FirewallBackend::Nft) => clear_nft(),
+                    Some(FirewallBackend::Iptables) => clear_iptables(),
+                    None => {}
+                }
+                self.applied_iface = Some(iface.to_string());
+                self.applied_overlay = Some(overlay);
+                self.applied_cidrs = cidrs;
+                return Ok(());
             }
 
             let use_nft = nft_available();
@@ -403,8 +421,8 @@ mod sys {
             Ok(())
         }
 
-        /// Verifies forwarding and firewall rules still match `iface`, `overlay`, and `active_cidrs`.
-        pub fn intact(&self, iface: &str, overlay: Ipv4Cidr, active_cidrs: &[Ipv4Cidr]) -> bool {
+        /// Verifies forwarding and firewall rules still match `iface`, `overlay`, `active_cidrs`, and `manage_firewall`.
+        pub fn intact(&self, iface: &str, overlay: Ipv4Cidr, active_cidrs: &[Ipv4Cidr], manage_firewall: bool) -> bool {
             let cidrs = canonical_cidrs(active_cidrs);
             if cidrs.is_empty() {
                 return self.applied_cidrs.is_empty()
@@ -422,6 +440,9 @@ mod sys {
             if !sysctl_is_one(IP_FORWARD_PATH) || !sysctl_is_one(&format!("/proc/sys/net/ipv4/conf/{iface}/forwarding"))
             {
                 return false;
+            }
+            if !manage_firewall {
+                return self.backend.is_none();
             }
             match self.backend {
                 Some(FirewallBackend::Nft) => {
@@ -519,12 +540,24 @@ mod sys {
 
     impl GatewayState {
         #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "matches Linux GatewayState API")]
-        pub fn apply(&mut self, _iface: &str, _overlay: Ipv4Cidr, _active_cidrs: &[Ipv4Cidr]) -> Result<()> {
+        pub fn apply(
+            &mut self,
+            _iface: &str,
+            _overlay: Ipv4Cidr,
+            _active_cidrs: &[Ipv4Cidr],
+            _manage_firewall: bool,
+        ) -> Result<()> {
             Ok(())
         }
 
         #[expect(clippy::unused_self, reason = "matches Linux GatewayState API")]
-        pub fn intact(&self, _iface: &str, _overlay: Ipv4Cidr, active_cidrs: &[Ipv4Cidr]) -> bool {
+        pub fn intact(
+            &self,
+            _iface: &str,
+            _overlay: Ipv4Cidr,
+            active_cidrs: &[Ipv4Cidr],
+            _manage_firewall: bool,
+        ) -> bool {
             active_cidrs.is_empty()
         }
 
