@@ -21,7 +21,7 @@ usage="usage: install.sh [server|agent] [options]
   Server options:
     server --domain <domain> --email <email> [--channel <release|main> | --version <tag>]
   Agent options:
-    agent [--server <url> --token <token> [--name <name>]] [--remote <on|off>] [--setup-firewall] [--channel <release|main> | --version <tag>]"
+    agent [--server <url> --token <token> [--name <name>]] [--remote <on|off>] [--luci <on|off>] [--setup-firewall] [--channel <release|main> | --version <tag>]"
 
 work=''
 root_ready=''
@@ -35,7 +35,7 @@ main() {
   version_set=${WARREN_VERSION:+1}
   channel=${WARREN_CHANNEL-release}
   channel_set=${WARREN_CHANNEL+1}
-  domain='' email='' server='' token='' name='' remote='' setup_firewall=''
+  domain='' email='' server='' token='' name='' remote='' luci='' setup_firewall=''
   while [ $# -gt 0 ]; do
     case "$1" in
       -h | --help) printf '%s\n' "$usage"; exit 0 ;;
@@ -44,7 +44,7 @@ main() {
         mode=$1; shift ;;
       --setup-firewall)
         setup_firewall=1; shift ;;
-      --domain | --email | --server | --token | --name | --version | --channel | --remote)
+      --domain | --email | --server | --token | --name | --version | --channel | --remote | --luci)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
           --domain) domain=$2 ;;
@@ -56,6 +56,8 @@ main() {
           --channel) channel=$2; channel_set=1 ;;
           --remote)
             case "$2" in on | off) remote=$2 ;; *) die "--remote needs on or off" ;; esac ;;
+          --luci)
+            case "$2" in on | off) luci=$2 ;; *) die "--luci needs on or off" ;; esac ;;
         esac
         shift 2 ;;
       *) die "unknown option $1
@@ -64,7 +66,7 @@ $usage" ;;
   done
   server_opts='' agent_opts=''
   if [ -n "$domain" ] || [ -n "$email" ]; then server_opts=1; fi
-  if [ -n "$server" ] || [ -n "$token" ] || [ -n "$name" ] || [ -n "$remote" ] || [ -n "$setup_firewall" ]; then agent_opts=1; fi
+  if [ -n "$server" ] || [ -n "$token" ] || [ -n "$name" ] || [ -n "$remote" ] || [ -n "$luci" ] || [ -n "$setup_firewall" ]; then agent_opts=1; fi
   [ -z "$server_opts" ] || [ -z "$agent_opts" ] || die "cannot combine server options (--domain, --email) with agent options"
   if [ -n "$server_opts" ]; then
     [ -z "$mode" ] && mode=server
@@ -72,7 +74,7 @@ $usage" ;;
   fi
   if [ -n "$agent_opts" ]; then
     [ -z "$mode" ] && mode=agent
-    [ "$mode" = agent ] || die "--server, --token, --name, --remote and --setup-firewall are only for agent installs"
+    [ "$mode" = agent ] || die "--server, --token, --name, --remote, --luci and --setup-firewall are only for agent installs"
   fi
   case "$channel" in
     release | main) ;;
@@ -134,15 +136,33 @@ sha256() {
   fi
 }
 
-# Downloads release assets into $work and checks them against SHA256SUMS.
-download() {
+fetch_checksums() {
   [ -f "$work/SHA256SUMS" ] || fetch "$base/SHA256SUMS" "$work/SHA256SUMS" ||
     die "no release $version at github.com/$repo"
+}
+
+# Downloads release assets into $work and checks them against SHA256SUMS.
+download() {
+  fetch_checksums
   for f in "$@"; do
     fetch "$base/$f" "$work/$f" || die "cannot download $f"
     want=$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
     [ -n "$want" ] && [ "$(sha256 "$work/$f")" = "$want" ] || die "checksum mismatch for $f"
   done
+}
+
+find_luci_ipk() {
+  LC_ALL=C awk '
+    {
+      name = $2
+      sub(/^\*/, "", name)
+      if (name ~ /^luci-app-warren_[A-Za-z0-9.+~-]+_all\.ipk$/) {
+        if (++count > 1) exit 1
+        found = name
+      }
+    }
+    END { if (count == 1) print found }
+  ' "$work/SHA256SUMS"
 }
 
 # install(1) without the coreutils one, which OpenWrt's busybox lacks.
@@ -439,7 +459,56 @@ print_openwrt_firewall_note() {
   fi
 }
 
+openwrt_has_pkg() { # <pkg>
+  if command -v apk >/dev/null 2>&1; then
+    run_root apk info -e "$1" >/dev/null 2>&1
+  else
+    printf '%s\n' "$openwrt_installed" | grep -q "^$1 "
+  fi
+}
+
+install_openwrt_luci() {
+  fetch_checksums
+  luci_ipk=$(find_luci_ipk) || die "multiple luci-app-warren packages in SHA256SUMS"
+  if [ -z "$luci_ipk" ]; then
+    if [ "$luci" = on ]; then
+      die "release $version does not include luci-app-warren"
+    fi
+    say "Skipping LuCI UI (not included in release $version)"
+    return 0
+  fi
+  say "Downloading $luci_ipk"
+  download "$luci_ipk"
+  if command -v apk >/dev/null 2>&1; then
+    mkdir -p "$work/luci-pkg" "$work/luci-data"
+    tar -xzf "$work/$luci_ipk" -C "$work/luci-pkg" || die "cannot unpack $luci_ipk"
+    [ -f "$work/luci-pkg/data.tar.gz" ] || die "invalid $luci_ipk (missing data.tar.gz)"
+    tar -xzf "$work/luci-pkg/data.tar.gz" -C "$work/luci-data" || die "cannot unpack $luci_ipk data"
+    luci_files=$(cd "$work/luci-data" && find . -type f)
+    [ -n "$luci_files" ] || die "empty $luci_ipk"
+    for rel in $luci_files; do
+      rel=${rel#./}
+      case "$rel" in
+        *../* | /* | ..) die "invalid path in $luci_ipk" ;;
+      esac
+      mode=0644
+      [ -x "$work/luci-data/$rel" ] && mode=0755
+      put "$mode" "$work/luci-data/$rel" "/$rel"
+    done
+    run_root rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
+    run_root rm -rf /tmp/luci-modulecache/
+    run_root /etc/init.d/rpcd reload 2>/dev/null || true
+  else
+    run_root opkg install --force-downgrade "$work/$luci_ipk" || die "cannot install $luci_ipk"
+  fi
+  luci_installed=1
+  say "Installed LuCI UI ($luci_ipk)"
+}
+
 install_agent() {
+  if [ "$luci" = on ] && [ ! -f /etc/openwrt_release ]; then
+    die "--luci on is only supported on OpenWrt"
+  fi
   case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
     aarch64 | arm64) arch=aarch64 ;;
@@ -448,6 +517,7 @@ install_agent() {
   esac
   asset=warren-linux-$arch
   plist=/Library/LaunchDaemons/org.slopworks.warren.plist
+  want_luci='' luci_installed='' openwrt_installed=''
   if [ "$os" = Darwin ]; then
     [ "$arch" = armv7 ] && die "no agent build for $(uname -m)"
     # Homebrew refuses to run as root, so the installer cannot do this itself.
@@ -464,22 +534,28 @@ install_agent() {
     if [ "$remote" = on ]; then
       packages="$packages curl ca-bundle"
     fi
-    missing=''
-    if command -v apk >/dev/null 2>&1; then
-      for package in $packages; do
-        run_root apk info -e "$package" >/dev/null || missing="$missing $package"
-      done
-      if [ -n "$missing" ]; then
-        say "Installing$missing"
-        run_root apk update >/dev/null && run_root apk add $missing || die "cannot install$missing"
+    if ! command -v apk >/dev/null 2>&1; then
+      openwrt_installed=$(run_root opkg list-installed)
+    fi
+    if [ "$luci" = on ]; then
+      want_luci=1
+      packages="$packages luci-base rpcd-mod-ucode"
+    elif [ -z "$luci" ]; then
+      if openwrt_has_pkg luci-base && openwrt_has_pkg rpcd-mod-ucode; then
+        want_luci=1
+      elif openwrt_has_pkg luci-base; then
+        say "Skipping LuCI UI (requires OpenWrt 24.10+ with rpcd-mod-ucode)"
       fi
-    else
-      installed=$(run_root opkg list-installed)
-      for package in $packages; do
-        echo "$installed" | grep -q "^$package " || missing="$missing $package"
-      done
-      if [ -n "$missing" ]; then
-        say "Installing$missing"
+    fi
+    missing=''
+    for package in $packages; do
+      openwrt_has_pkg "$package" || missing="$missing $package"
+    done
+    if [ -n "$missing" ]; then
+      say "Installing$missing"
+      if command -v apk >/dev/null 2>&1; then
+        run_root apk update >/dev/null && run_root apk add $missing || die "cannot install$missing"
+      else
         run_root opkg update >/dev/null && run_root opkg install $missing || die "cannot install$missing"
       fi
     fi
@@ -507,6 +583,9 @@ install_agent() {
   fi
   put 0755 "$work/$asset" "$bin"
   say "Installed $("$bin" version) to $bin"
+  if [ -n "$want_luci" ]; then
+    install_openwrt_luci
+  fi
 
   if ! run_root test -f /etc/warren/agent.conf; then
     prompt_agent_registration
@@ -526,6 +605,9 @@ install_agent() {
       echo "  $bin service install"
     else
       echo "and run this installer again, or start the service yourself."
+    fi
+    if [ -n "$luci_installed" ]; then
+      echo "Or open LuCI (VPN -> Warren) to enroll this router and configure fwmark."
     fi
     print_openwrt_firewall_note
     return
