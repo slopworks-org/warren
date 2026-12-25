@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.VpnService
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,10 +26,39 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.slopworks.warren.MainActivity
 import org.slopworks.warren.R
+import org.slopworks.warren.agent.AgentException
+import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.PendingEnrollment
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import java.net.InetAddress
+
+internal class HealthySessionTracker(private val thresholdNanos: Long) {
+    private val lock = Any()
+    private var connectedSinceNanos = 0L
+    private var achievedHealthyRun = false
+
+    fun resetAttempt() = synchronized(lock) {
+        connectedSinceNanos = 0L
+        achievedHealthyRun = false
+    }
+
+    fun onPhase(phase: Phase, nowNanos: Long) = synchronized(lock) {
+        if (phase == Phase.CONNECTED) {
+            if (connectedSinceNanos == 0L) connectedSinceNanos = nowNanos
+        } else {
+            if (connectedSinceNanos != 0L && nowNanos - connectedSinceNanos >= thresholdNanos) {
+                achievedHealthyRun = true
+            }
+            connectedSinceNanos = 0L
+        }
+    }
+
+    fun wasHealthy(nowNanos: Long): Boolean = synchronized(lock) {
+        achievedHealthyRun ||
+            (connectedSinceNanos != 0L && nowNanos - connectedSinceNanos >= thresholdNanos)
+    }
+}
 
 internal class TunnelControlState(
     private val mutableStatus: MutableStateFlow<VpnStatus> = MutableStateFlow(VpnStatus(Phase.OFF)),
@@ -261,6 +291,7 @@ internal class WarrenVpnService : VpnService() {
     private suspend fun runTunnel(current: Int, open: PendingIntent) {
         try {
             val underlayDns = MutableStateFlow<List<InetAddress>>(emptyList())
+            val healthy = HealthySessionTracker(HEALTHY_SESSION_RESET_NANOS)
             val session = TunnelSession(
                 this@WarrenVpnService,
                 store,
@@ -269,6 +300,7 @@ internal class WarrenVpnService : VpnService() {
                 DnsPrefs.acceptDns(this@WarrenVpnService),
                 underlayDns,
             ) { value ->
+                healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
                 control.publishIfCurrent(current, value) { WarrenTile.requestUpdate(this@WarrenVpnService) }
             }
             var attempted = false
@@ -284,15 +316,23 @@ internal class WarrenVpnService : VpnService() {
                     return@collectLatest
                 }
                 val endpoints = HubEndpoints(network.network::getAllByName)
+                var lastRevoked = false
                 retryTunnel(
                     desired = { control.isCurrentDesired(current) },
                     attempt = {
+                        healthy.resetAttempt()
+                        lastRevoked = false
                         control.publishIfCurrent(
                             current,
                             VpnStatus(if (attempted) Phase.RECOVERING else Phase.CONNECTING),
                         ) { WarrenTile.requestUpdate(this@WarrenVpnService) }
                         attempted = true
-                        session.run(network, endpoints)
+                        try {
+                            session.run(network, endpoints)
+                        } catch (e: AgentException) {
+                            if (e.failure == AgentFailure.REVOKED) lastRevoked = true
+                            throw e
+                        }
                     },
                     canRetry = {
                         val consent = VpnService.prepare(this@WarrenVpnService) == null
@@ -304,6 +344,10 @@ internal class WarrenVpnService : VpnService() {
                             WarrenTile.requestUpdate(this@WarrenVpnService)
                         }
                         delay(it)
+                    },
+                    hasAlternative = { !lastRevoked && endpoints.consumeFailedAlternative() },
+                    shouldResetBackoff = {
+                        !lastRevoked && healthy.wasHealthy(SystemClock.elapsedRealtimeNanos())
                     },
                 )
             }
@@ -376,6 +420,7 @@ internal class WarrenVpnService : VpnService() {
         private const val ACTION_STOP = "org.slopworks.warren.STOP_VPN"
         private const val CHANNEL = "vpn"
         private const val NOTIFICATION = 41
+        private const val HEALTHY_SESSION_RESET_NANOS = 10_000_000_000L
 
         @OptIn(ExperimentalCoroutinesApi::class)
         private val persistence = Dispatchers.IO.limitedParallelism(1)

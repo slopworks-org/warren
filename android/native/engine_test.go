@@ -179,11 +179,12 @@ type labPeer struct {
 }
 
 type nativeLab struct {
-	elapsed atomic.Int64
-	peers   [2]labPeer
-	relay   *lanRelay
-	hubTun  *memoryTun
-	hubPort *packetPort
+	elapsed   atomic.Int64
+	peers     [2]labPeer
+	relay     *lanRelay
+	hubTun    *memoryTun
+	hubPort   *packetPort
+	hubSecret string
 }
 
 const testAuthorizationTTL = 12 * time.Second
@@ -201,6 +202,7 @@ func newNativeLab(t *testing.T) *nativeLab {
 	t.Cleanup(hub.Close)
 	requireOK(t, hub.Up())
 	hubSecret, hubPublic := keys(t)
+	lab.hubSecret = hubSecret
 	hubConfig := fmt.Sprintf("private_key=%s\n", hubSecret)
 	var secrets, publics [2]string
 	for i := range lab.peers {
@@ -713,4 +715,87 @@ func TestParseAndLookupSubnetsLongestPrefixAndValidation(t *testing.T) {
 			t.Fatalf("expected error for invalid subnet %s", bad)
 		}
 	}
+}
+
+func TestHubInPlaceAllowedIpsUpdatePreservesSession(t *testing.T) {
+	lab := newNativeLab(t)
+	a := &lab.peers[0]
+
+	// Establish the initial hub WireGuard session.
+	lab.send(t, 0, 1, true)
+
+	before, err := a.engine.hub.IpcGet()
+	requireOK(t, err)
+	var privKey, pubKey, endpoint, handshakeBefore string
+	for line := range strings.SplitSeq(before, "\n") {
+		switch {
+		case strings.HasPrefix(line, "private_key="):
+			privKey = strings.TrimPrefix(line, "private_key=")
+		case strings.HasPrefix(line, "public_key="):
+			pubKey = strings.TrimPrefix(line, "public_key=")
+		case strings.HasPrefix(line, "endpoint="):
+			endpoint = strings.TrimPrefix(line, "endpoint=")
+		case strings.HasPrefix(line, "last_handshake_time_sec="):
+			handshakeBefore = strings.TrimPrefix(line, "last_handshake_time_sec=")
+		}
+	}
+	if handshakeBefore == "" || handshakeBefore == "0" {
+		t.Fatalf("expected active hub handshake before update, got %q", handshakeBefore)
+	}
+
+	// Narrow hub allowed_ip in place (without replace_peers=true).
+	inPlace := fmt.Sprintf(
+		"private_key=%s\npublic_key=%s\nendpoint=%s\npersistent_keepalive_interval=15\nreplace_allowed_ips=true\nallowed_ip=10.77.0.1/32\nallowed_ip=10.77.0.3/32\n",
+		privKey, pubKey, endpoint,
+	)
+	requireOK(t, a.engine.hub.IpcSet(inPlace))
+
+	after, err := a.engine.hub.IpcGet()
+	requireOK(t, err)
+	var handshakeAfter string
+	for line := range strings.SplitSeq(after, "\n") {
+		if v, ok := strings.CutPrefix(line, "last_handshake_time_sec="); ok {
+			handshakeAfter = v
+		}
+	}
+	if handshakeAfter != handshakeBefore {
+		t.Fatalf("in-place hub update cleared active handshake: before=%s after=%s", handshakeBefore, handshakeAfter)
+	}
+	lab.send(t, 0, 2, true)
+
+	// Endpoint migration to a fresh hub backend sharing the same static key must
+	// replace the peer so stale Noise session keys are discarded immediately.
+	hub2Tun := memory()
+	hub2Port := newPort(hub2Tun)
+	hub2Port.fromPeer = func([]byte) bool { return true }
+	hub2 := device.NewDevice(hub2Port, conn.NewStdNetBind(), device.NewLogger(device.LogLevelSilent, ""))
+	t.Cleanup(hub2.Close)
+	requireOK(t, hub2.Up())
+	aKey, err := ecdh.X25519().NewPrivateKey(mustDecodeHex(t, privKey))
+	requireOK(t, err)
+	aPub := fmt.Sprintf("%x", aKey.PublicKey().Bytes())
+	requireOK(t, hub2.IpcSet(fmt.Sprintf(
+		"private_key=%s\npublic_key=%s\nendpoint=%s\nallowed_ip=10.77.0.2/32\n",
+		lab.hubSecret, aPub, listen(t, a.engine.hub),
+	)))
+	replace := fmt.Sprintf(
+		"private_key=%s\nreplace_peers=true\npublic_key=%s\nendpoint=%s\npersistent_keepalive_interval=15\nallowed_ip=10.77.0.1/32\nallowed_ip=10.77.0.3/32\n",
+		privKey, pubKey, listen(t, hub2),
+	)
+	requireOK(t, a.engine.hub.IpcSet(replace))
+	a.tun.read <- ipPacket(a.ip, lab.peers[1].ip, 3)
+	expectPacket(t, hub2Tun.written, 3)
+}
+
+func mustDecodeHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b := make([]byte, len(s)/2)
+	for i := range b {
+		var v byte
+		if _, err := fmt.Sscanf(s[2*i:2*i+2], "%02x", &v); err != nil {
+			t.Fatal(err)
+		}
+		b[i] = v
+	}
+	return b
 }

@@ -47,13 +47,17 @@ internal data class UnderlayLinks(
     fun onlyAddsIpv6To(previous: UnderlayLinks): Boolean {
         if (interfaceName != previous.interfaceName || mtu != previous.mtu) return false
         if (!addresses.containsAll(previous.addresses) || !routes.containsAll(previous.routes)) return false
-        if (previous.addresses.none { it.first is Inet4Address } ||
-            previous.routes.none { it.destination is Inet4Address && it.prefixLength == 0 && it.unicast }
-        ) return false
         if ((addresses - previous.addresses).any { it.first !is Inet6Address }) return false
         val addedRoutes = routes - previous.routes
         if (addedRoutes.any { it.destination !is Inet6Address || !it.unicast }) return false
-        if (addedRoutes.isEmpty()) return true
+        val hasIpv4Default = previous.addresses.any { it.first is Inet4Address } &&
+            previous.routes.any { it.destination is Inet4Address && it.prefixLength == 0 && it.unicast }
+        if (addedRoutes.isEmpty()) {
+            val hasIpv6Default = previous.addresses.any { it.first is Inet6Address && !it.first.isLinkLocalAddress } &&
+                previous.routes.any { it.destination is Inet6Address && it.prefixLength == 0 && it.unicast }
+            return hasIpv4Default || hasIpv6Default
+        }
+        if (!hasIpv4Default) return false
         val oldIpv6 = previous.routes.filter { it.destination is Inet6Address }
         // A first default extends reachability. Added non-default routes are safe
         // only during initial provisioning, while the old IPv6 paths are link-local.
@@ -141,7 +145,7 @@ internal class UnderlayTracker<N : Any>(
         onDnsServers(next?.dnsServers.orEmpty())
         if (next != null && previous != null && (
                 previous.sameTransportAs(next) ||
-                    (next.wifi && previous.wifi && next.network == previous.network &&
+                    (next.transport == previous.transport && next.network == previous.network &&
                         next.links.onlyAddsIpv6To(previous.links))
                 )
         ) return

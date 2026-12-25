@@ -230,6 +230,46 @@ class UnderlayTest {
         assertEquals(listOf(listOf(dns1), listOf(dns1), listOf(dns1)), observedDns)
     }
 
+    @Test
+    fun cellularIpv6ProvisioningAndPrivacyAddressAdditionsKeepSession() {
+        val changes = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int> { changes.add(it) }
+        val cellularV4 = wifi.copy(interfaceName = "rmnet_data0", mtu = 1420)
+        val cellularDualStack = dualStack.copy(interfaceName = "rmnet_data0", mtu = 1420)
+        val privacyAddr = InetAddress.getByName("2001:db8::cafe") to 64
+        val cellularIpv6Only = UnderlayLinks(
+            "rmnet_data1",
+            setOf(InetAddress.getByName("2001:db8::1") to 64),
+            setOf(wifiV6, route("2001:db8::", 64)),
+            1420,
+        )
+        val cellularIpv6WithPrivacy = cellularIpv6Only.copy(
+            addresses = cellularIpv6Only.addresses + privacyAddr,
+        )
+
+        tracker.available(201)
+        tracker.capabilities(201, Transport.OTHER)
+        tracker.properties(201, cellularV4)
+        tracker.properties(201, cellularDualStack)
+
+        tracker.available(202)
+        tracker.capabilities(202, Transport.OTHER)
+        tracker.properties(202, cellularIpv6Only)
+        tracker.properties(202, cellularIpv6WithPrivacy)
+        // Removing the previously added privacy address must still rebind.
+        tracker.properties(202, cellularIpv6Only)
+
+        assertEquals(
+            listOf(
+                UnderlaySnapshot(201, Transport.OTHER, cellularV4),
+                null,
+                UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only),
+                UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only),
+            ),
+            changes,
+        )
+    }
+
     private data class Route(
         override val destination: InetAddress,
         override val prefixLength: Int,
