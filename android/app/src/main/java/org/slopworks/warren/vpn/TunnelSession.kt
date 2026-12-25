@@ -19,6 +19,7 @@ import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.DnsConfig
+import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
@@ -37,9 +38,13 @@ internal data class VpnStatus(
     val routesLoading: Boolean = false,
 )
 
-internal enum class PeerPoll(val waitSeconds: Int, private val leaseSeconds: Int) {
-    LAN(5, 12),
-    NO_LAN(50, 120);
+internal enum class PeerPoll(
+    val waitSeconds: Int,
+    private val leaseSeconds: Int,
+    val readMarginSecs: Int,
+) {
+    LAN(waitSeconds = 5, leaseSeconds = 12, readMarginSecs = 5),
+    NO_LAN(waitSeconds = 50, leaseSeconds = 120, readMarginSecs = 10);
 
     // Both 200 and 304 renew the lease. Bound it to the request so a reply
     // delivered after suspend cannot revive a stale authorization.
@@ -56,6 +61,88 @@ internal const val DEFAULT_TUNNEL_MTU = 1376
 internal const val MIN_TUNNEL_MTU = 1280
 // IPv6 (40) + UDP (8) + relay envelope (32) + WireGuard data header/tag (32) + padding (12).
 private const val TUNNEL_OVERHEAD = 124
+// Keep hub UDP NAT mappings alive across aggressive carrier CGNAT timeouts (often 15-30 s)
+// during 50 s cellular control long-polls.
+internal const val CELLULAR_MAX_HUB_KEEPALIVE_SECS = 15
+
+internal data class HubPeerSpec(
+    val privateKey: String,
+    val publicKey: String,
+    val endpoint: Endpoint,
+    val keepalive: Int,
+    val allowed: List<Prefix>,
+) {
+    fun needsPeerReplacement(previous: HubPeerSpec?): Boolean =
+        previous == null ||
+            previous.privateKey != privateKey ||
+            previous.publicKey != publicKey ||
+            previous.endpoint != endpoint
+
+    fun needsReachabilityReset(previous: HubPeerSpec?): Boolean =
+        needsPeerReplacement(previous)
+
+    fun toUapi(replacePeers: Boolean): String = buildString {
+        appendLine("private_key=$privateKey")
+        if (replacePeers) appendLine("replace_peers=true")
+        appendLine("public_key=$publicKey")
+        appendLine("endpoint=$endpoint")
+        appendLine("persistent_keepalive_interval=$keepalive")
+        if (!replacePeers) appendLine("replace_allowed_ips=true")
+        allowed.forEach { appendLine("allowed_ip=$it") }
+    }
+}
+
+internal fun hubPeerSpec(
+    profile: Profile,
+    endpoint: Endpoint,
+    transport: Transport,
+): HubPeerSpec {
+    val peer = profile.config.hub
+    val relay = profile.config.relay
+    val controlIp = Ipv4.parse(profile.config.control.host)
+    val allowed = when {
+        relay != null -> (listOf(controlIp) + relay.hubIps).map { Prefix(it, 32) }
+        profile.config.isBootstrap && profile.config.requiresEncryption -> listOf(Prefix(controlIp, 32))
+        else -> peer.allowed
+    }
+    val keepalive = if (transport == Transport.OTHER && peer.keepalive > 0) {
+        minOf(peer.keepalive, CELLULAR_MAX_HUB_KEEPALIVE_SECS)
+    } else {
+        peer.keepalive
+    }
+    return HubPeerSpec(
+        privateKey = profile.privateKey,
+        publicKey = peer.key,
+        endpoint = endpoint,
+        keepalive = keepalive,
+        allowed = allowed,
+    )
+}
+
+internal enum class PollFailureAction {
+    RETRY_SILENTLY,
+    RETRY_RECOVERING,
+    FAIL_OVER_NOW,
+    EXHAUSTED,
+}
+
+internal fun decidePollFailure(
+    first: Boolean,
+    failures: Int,
+    hasAlternativeEndpoint: Boolean,
+    isProtocolError: Boolean,
+    nowNanos: Long,
+    lanDeadlineNanos: Long,
+): PollFailureAction {
+    if (first && hasAlternativeEndpoint) return PollFailureAction.FAIL_OVER_NOW
+    if (!first && !isProtocolError && failures == 1 &&
+        nowNanos + 1_000_000_000L < lanDeadlineNanos
+    ) {
+        return PollFailureAction.RETRY_SILENTLY
+    }
+    val limit = if (first) 2 else 3
+    return if (failures >= limit) PollFailureAction.EXHAUSTED else PollFailureAction.RETRY_RECOVERING
+}
 
 internal fun tunnelMtu(underlay: UnderlaySnapshot<*>): Int {
     val linkMtu = underlay.links.mtu
@@ -140,6 +227,7 @@ internal class TunnelSession(
         val fd = checkNotNull(builder.establish()) { "VPN permission is unavailable" }.detachFd()
         check(WireGuard.open(fd, ip.bits, Ipv4.parse(installed.control.host).bits, installed.control.port))
         var rebuildConfig: InterfaceConfig? = null
+        var reachedConnected = false
         try {
             bindSockets(underlay)
             var appliedDnsWire = nativeDnsConfig(
@@ -152,7 +240,8 @@ internal class TunnelSession(
                 underlayInterfaceName = underlay.links.interfaceName,
             )
             check(WireGuard.setDns(appliedDnsWire))
-            var hubConfig = hubUapi(profile, endpoints).also { installHub(it, endpoints) }
+            var hubSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
+            installHub(hubSpec.toUapi(replacePeers = true), endpoints)
             val port = WireGuard.lanPort().also { check(it in 1..65535) }
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
             // The saved config gives us enough information to reach the control
@@ -181,23 +270,63 @@ internal class TunnelSession(
                                 val before = SystemClock.elapsedRealtime()
                                 val requestNanos = SystemClock.elapsedRealtimeNanos()
                                 val wait = if (first || failures > 0) 0 else poll.waitWithinLease(requestNanos, lanDeadline)
-                                val updated = try {
-                                    AgentClient.poll(profile.config, wait, underlay.lan, port, relaySession, onForbidden = ::revoke)
+                                val readMargin = if (wait == 0) 10 else poll.readMarginSecs
+                                val (updated, nextDeadline) = try {
+                                    val reply = AgentClient.poll(
+                                        profile.config,
+                                        wait,
+                                        underlay.lan,
+                                        port,
+                                        relaySession,
+                                        readMarginSecs = readMargin,
+                                        onForbidden = ::revoke,
+                                    )
+                                    val renewed = poll.renewedDeadline(requestNanos, SystemClock.elapsedRealtimeNanos())
+                                        ?: run {
+                                            lanDeadline = 0L
+                                            throw IOException("Control reply exceeded lease")
+                                        }
+                                    reply to renewed
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: IOException) {
                                     if (e is AgentException && e.failure == AgentFailure.REVOKED) throw e
-                                    clear()
-                                    check(WireGuard.setLan(emptyLan, "", 0, ""))
-                                    publish(VpnStatus(Phase.RECOVERING, failed = true))
-                                    // Give a working endpoint time to recover from a transient control failure.
-                                    // A candidate that has never reached control can yield immediately.
-                                    if (first || ++failures >= 3) {
-                                        endpoints.failed()
-                                        throw e
+                                    failures++
+                                    val action = decidePollFailure(
+                                        first = first,
+                                        failures = failures,
+                                        hasAlternativeEndpoint = endpoints.hasAlternative(),
+                                        isProtocolError = e is AgentException,
+                                        nowNanos = SystemClock.elapsedRealtimeNanos(),
+                                        lanDeadlineNanos = lanDeadline,
+                                    )
+                                    when (action) {
+                                        PollFailureAction.RETRY_SILENTLY -> {
+                                            delay(1000L)
+                                            continue
+                                        }
+                                        PollFailureAction.RETRY_RECOVERING -> {
+                                            clear()
+                                            check(WireGuard.setLan(emptyLan, "", 0, ""))
+                                            publish(VpnStatus(Phase.RECOVERING))
+                                            delay(1000L * failures)
+                                            continue
+                                        }
+                                        PollFailureAction.FAIL_OVER_NOW -> {
+                                            clear()
+                                            check(WireGuard.setLan(emptyLan, "", 0, ""))
+                                            publish(VpnStatus(Phase.RECOVERING))
+                                            endpoints.failed()
+                                            throw e
+                                        }
+                                        PollFailureAction.EXHAUSTED -> {
+                                            clear()
+                                            check(WireGuard.setLan(emptyLan, "", 0, ""))
+                                            publish(VpnStatus(Phase.RECOVERING, failed = true))
+                                            endpoints.failed()
+                                            throw e
+                                        }
                                     }
-                                    delay(1000L * failures)
-                                    continue
                                 }
                                 if (updated == null && profile.config.isBootstrap) {
                                     // An unchanged reply cannot authorize bootstrap-only state.
@@ -206,8 +335,7 @@ internal class TunnelSession(
                                 }
                                 failures = 0
                                 first = false
-                                lanDeadline = poll.renewedDeadline(requestNanos, SystemClock.elapsedRealtimeNanos()) ?: 0L
-                                if (lanDeadline == 0L) continue
+                                lanDeadline = nextDeadline
                                 if (updated != null) {
                                     profile = profile.withConfig(updated)
                                 }
@@ -269,18 +397,26 @@ internal class TunnelSession(
                                 latestPeers = peers
                                 latestResolved = resolvedExternalRoutes
                                 latestDns = dnsSnapshot
-                                if (!ready || updated != null || routesChanged) {
-                                    update(profile.config, peers, resolvedExternalRoutes, dnsSnapshot)
-                                }
                                 if (updated != null) {
                                     store.saveConfig(profile)
-                                    val candidate = hubUapi(profile, endpoints)
-                                    if (candidate != hubConfig) {
-                                        installHub(candidate, endpoints)
-                                        hubConfig = candidate
-                                        first = true
+                                    val candidate = hubPeerSpec(
+                                        profile,
+                                        endpoints.select(profile.config.hub.endpoint),
+                                        underlay.transport,
+                                    )
+                                    if (candidate != hubSpec) {
+                                        installHub(
+                                            candidate.toUapi(replacePeers = candidate.needsPeerReplacement(hubSpec)),
+                                            endpoints,
+                                        )
+                                        if (candidate.needsReachabilityReset(hubSpec)) first = true
+                                        hubSpec = candidate
                                     }
                                     installed = updated
+                                }
+                                if (!ready || updated != null || routesChanged) {
+                                    reachedConnected = true
+                                    update(profile.config, peers, resolvedExternalRoutes, dnsSnapshot)
                                 }
                                 WireGuard.setForwarding(true)
                                 val elapsed = SystemClock.elapsedRealtime() - before
@@ -376,6 +512,9 @@ internal class TunnelSession(
         } finally {
             WireGuard.close()
         }
+        if (rebuildConfig != null && reachedConnected) {
+            publish(VpnStatus(Phase.RECOVERING))
+        }
         return rebuildConfig
     }
 
@@ -405,27 +544,6 @@ internal class TunnelSession(
             endpoints.failed()
             error("WireGuard rejected hub configuration")
         }
-    }
-
-    private fun hubUapi(profile: Profile, endpoints: HubEndpoints): String {
-        val peer = profile.config.hub
-        val endpoint = endpoints.select(peer.endpoint).toString()
-        return buildString {
-            appendLine("private_key=${profile.privateKey}")
-            appendLine("replace_peers=true")
-            val relay = profile.config.relay
-            val hubPeer = if (relay == null) peer else peer.copy(
-                allowed = (listOf(Ipv4.parse(profile.config.control.host)) + relay.hubIps).map { Prefix(it, 32) },
-            )
-            appendPeer(hubPeer, endpoint)
-        }
-    }
-
-    private fun StringBuilder.appendPeer(peer: Peer, endpoint: String) {
-        appendLine("public_key=${peer.key}")
-        appendLine("endpoint=$endpoint")
-        appendLine("persistent_keepalive_interval=${peer.keepalive}")
-        peer.allowed.forEach { appendLine("allowed_ip=$it") }
     }
 }
 

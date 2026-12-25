@@ -205,6 +205,30 @@ class LiveRoutesTest {
         }
     }
 
+    @Test
+    fun truncatedAndMalformed403OnRouteDirectoryStillRevoke() = runBlocking {
+        listener().use { server ->
+            val current = config(server, revision)
+            val rawReplies = listOf(
+                "HTTP/1.0 403 Forbidden\r\n",
+                "HTTP/1.0 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            val replies = async(Dispatchers.IO) {
+                for (raw in rawReplies) {
+                    server.accept().use { socket ->
+                        assertEquals(path(revision), socket.request())
+                        socket.getOutputStream().write(raw.toByteArray())
+                    }
+                }
+            }
+            repeat(rawReplies.size) {
+                val caught = runCatching { AgentClient.routePeers(current) }.exceptionOrNull()
+                assertTrue("Expected REVOKED AgentException, got $caught", caught is AgentException && caught.failure == AgentFailure.REVOKED)
+            }
+            replies.await()
+        }
+    }
+
     private fun listener() = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
 
     private fun Socket.request(): String {

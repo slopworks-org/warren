@@ -9,6 +9,8 @@ internal suspend fun retryTunnel(
     attempt: suspend () -> Unit,
     canRetry: () -> Boolean,
     wait: suspend (Long) -> Unit,
+    hasAlternative: () -> Boolean = { false },
+    shouldResetBackoff: () -> Boolean = { false },
 ) {
     var backoff = 1000L
     while (currentCoroutineContext().isActive && desired()) {
@@ -20,9 +22,11 @@ internal suspend fun retryTunnel(
             throw e
         } catch (_: Exception) {
             if (!canRetry()) return
+            if (shouldResetBackoff()) backoff = 1000L
             true
         }
         if (!desired()) return
+        if (failed && hasAlternative()) continue
         wait(backoff)
         if (failed) backoff = (backoff * 2).coerceAtMost(30_000)
     }

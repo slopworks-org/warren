@@ -10,12 +10,14 @@ internal class HubEndpoints(private val resolve: (String) -> Array<InetAddress>)
     private var target: Endpoint? = null
     private var remaining = emptyList<InetAddress>().iterator()
     private var selected: Endpoint? = null
+    private var failedWithAlternative = false
 
     fun select(endpoint: Endpoint): Endpoint {
         if (target != endpoint) {
             target = endpoint
             remaining = emptyList<InetAddress>().iterator()
             selected = null
+            failedWithAlternative = false
         }
         selected?.let { return it }
         if (!remaining.hasNext()) {
@@ -26,10 +28,20 @@ internal class HubEndpoints(private val resolve: (String) -> Array<InetAddress>)
                 .iterator()
         }
         if (!remaining.hasNext()) throw UnknownHostException(endpoint.host)
+        failedWithAlternative = false
         return Endpoint(checkNotNull(remaining.next().hostAddress), endpoint.port).also { selected = it }
+    }
+
+    fun hasAlternative(): Boolean = remaining.hasNext()
+
+    fun consumeFailedAlternative(): Boolean {
+        val result = failedWithAlternative
+        failedWithAlternative = false
+        return result
     }
 
     fun failed() {
         selected = null
+        failedWithAlternative = remaining.hasNext()
     }
 }
