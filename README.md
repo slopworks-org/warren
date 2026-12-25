@@ -31,10 +31,10 @@ Requires a Linux VPS with a domain pointed at it and ports `80/tcp`, `443/tcp`, 
      ```sh
      curl -fsSL https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh
      ```
-     On OpenWrt, use `wget -qO- https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh`. On macOS, install `wireguard-go` first (`brew install wireguard-go`). Enter the server URL and token when prompted, or skip and run `warren up` later.
+     On OpenWrt, use `wget -qO- https://github.com/slopworks-org/warren/releases/latest/download/install.sh | sh`. On OpenWrt, Warren leaves firewall and `dnsmasq` untouched by default; configure `warren0` in LuCI (`VPN → Warren` / `Network → Firewall`), or pass `--setup-firewall` to opt in to automatic firewall zone setup. For OpenWrt 24.10+ web management, install `luci-app-warren_*_all.ipk` from [GitHub Releases](https://github.com/slopworks-org/warren/releases). On macOS, install `wireguard-go` first (`brew install wireguard-go`). Enter the server URL and token when prompted, or skip and run `warren up` later.
    - **Android**: select **Warren Android app**, create a one-time enrollment QR code, and scan it in the Warren Android app.
 
-For non-interactive installs, pass options after `sh -s --` (run `install.sh --help` for flags). Prebuilt binaries, the OpenWrt `.ipk`, and the Android APK are on [GitHub Releases](https://github.com/slopworks-org/warren/releases). Run `warren --help` and `warren-server --help` for CLI commands, service controls, and updates.
+For non-interactive installs, pass options after `sh -s --` (run `install.sh --help` for flags). Prebuilt binaries, the OpenWrt `.ipk` packages (`warren` and `luci-app-warren`), and the Android APK are on [GitHub Releases](https://github.com/slopworks-org/warren/releases). Run `warren --help` and `warren-server --help` for CLI commands, service controls, and updates.
 
 ## Build
 
@@ -43,7 +43,8 @@ Requires [just](https://github.com/casey/just), Rust 1.92+, and Docker (for Linu
 ```sh
 just server amd64      # or arm64
 just agent aarch64     # or armv7, x86_64, macos-aarch64, macos-x86_64
-just ipk               # OpenWrt package
+just ipk               # OpenWrt agent package
+just luci-ipk          # OpenWrt LuCI web interface package
 ```
 
 See [android/README.md](android/README.md) to build the Android app.

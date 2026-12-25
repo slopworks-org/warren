@@ -59,6 +59,7 @@ impl Kernel {
             &DeviceSet {
                 private_key: Some(spec.private_key),
                 listen_port: Some(spec.port),
+                fwmark: None,
                 replace_peers: true,
                 peers: Vec::new(),
             },

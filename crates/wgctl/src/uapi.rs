@@ -80,6 +80,7 @@ fn parse_get(lines: &[String], public_key: Option<fn(&Key) -> Key>) -> io::Resul
         let Some(peer) = dev.peers.last_mut() else {
             match (k, public_key) {
                 ("listen_port", _) => dev.listen_port = v.parse().map_err(|_| bad(k, v))?,
+                ("fwmark", _) => dev.fwmark = v.parse().map_err(|_| bad(k, v))?,
                 ("private_key", Some(derive)) => {
                     let key = unhex(v).ok_or_else(|| invalid("invalid device private key".into()))?;
                     dev.public_key = (key != [0; 32]).then(|| derive(&key));
@@ -116,6 +117,9 @@ fn set_request(set: &DeviceSet) -> String {
     }
     if let Some(p) = set.listen_port {
         let _ = writeln!(r, "listen_port={p}");
+    }
+    if let Some(mark) = set.fwmark {
+        let _ = writeln!(r, "fwmark={mark}");
     }
     if set.replace_peers {
         r.push_str("replace_peers=true\n");
@@ -190,7 +194,7 @@ mod tests {
     fn parses_get_reply() {
         let key = hex(&[7u8; 32]);
         let reply = format!(
-            "private_key={key}\nlisten_port=51820\npublic_key={key}\nendpoint=[::1]:51820\n\
+            "private_key={key}\nlisten_port=51820\nfwmark=2097152\npublic_key={key}\nendpoint=[::1]:51820\n\
              last_handshake_time_sec=1700000000\nlast_handshake_time_nsec=5\nrx_bytes=10\ntx_bytes=20\n\
              persistent_keepalive_interval=25\nallowed_ip=10.77.0.0/16\nallowed_ip=fd00::/8\n\
              public_key={key}\nendpoint=0.0.0.0:0\nlast_handshake_time_sec=0\nlast_handshake_time_nsec=0"
@@ -206,6 +210,7 @@ mod tests {
         .unwrap();
         assert_eq!(dev.public_key, Some([9; 32]));
         assert_eq!(dev.listen_port, 51820);
+        assert_eq!(dev.fwmark, 2_097_152);
         assert_eq!(dev.peers.len(), 2);
         let p = &dev.peers[0];
         assert_eq!(p.public_key, [7u8; 32]);

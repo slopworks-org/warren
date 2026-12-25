@@ -1,9 +1,10 @@
 //! `warren up`: one-time registration with a token.
 
-use crate::cli::Args;
+use crate::cli::{Args, UpOptions};
 use crate::error::{Error, Result};
 use crate::state::{self, DEFAULT_MTU, Saved};
 use crate::{http, tunnel};
+use std::io::{self, Read};
 use std::time::Duration;
 use warren_proto::register::{self, RegToken};
 use warren_proto::{AgentConfig, Kv, REGISTER_PATH, codec};
@@ -76,14 +77,35 @@ fn enrollment_config(token: &RegToken, nonce: &str, reply: &Kv) -> Result<AgentC
     AgentConfig::from_kv(reply).map_err(|source| Error::Format { what: "registration reply", source })
 }
 
-pub fn run(args: &Args, gateway: bool, no_accept_routes: bool, no_accept_dns: bool) -> Result<()> {
-    let (Some(server), Some(token)) = (&args.server, &args.token) else {
-        return Err(Error::Usage("`warren up` needs --server and --token".into()));
-    };
-    if gateway && !cfg!(target_os = "linux") {
-        return Err(Error::Usage(crate::routing::GATEWAY_UNSUPPORTED.into()));
+fn read_token_from(mut reader: impl Read) -> Result<String> {
+    let mut raw = String::new();
+    reader.by_ref().take(4097).read_to_string(&mut raw).map_err(Error::io("reading registration token from stdin"))?;
+    if raw.len() > 4096 {
+        return Err(Error::Usage("token on stdin is too long".into()));
     }
-    let token = RegToken::parse(token).ok_or_else(|| Error::Usage("malformed token".into()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Usage("no token provided on stdin".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn run(args: &Args, opts: UpOptions) -> Result<()> {
+    let Some(server) = &args.server else {
+        return Err(Error::Usage("`warren up` needs --server and --token (or --token-stdin)".into()));
+    };
+    if args.token.is_some() && opts.token_stdin {
+        return Err(Error::Usage("--token and --token-stdin cannot be used together".into()));
+    }
+    crate::routing::validate_overrides(opts.gateway, opts.manage_firewall, opts.fwmark)?;
+    let raw_token = if opts.token_stdin {
+        read_token_from(io::stdin())?
+    } else if let Some(t) = &args.token {
+        t.clone()
+    } else {
+        return Err(Error::Usage("`warren up` needs --server and --token (or --token-stdin)".into()));
+    };
+    let token = RegToken::parse(&raw_token).ok_or_else(|| Error::Usage("malformed token".into()))?;
     let paths = &args.paths;
     let (addr, host) = register_target(server)?;
     let _registration = crate::update_service::claim_enrollment(&paths.config_dir)?;
@@ -93,6 +115,8 @@ pub fn run(args: &Args, gateway: bool, no_accept_routes: bool, no_accept_dns: bo
             paths.config().display()
         )));
     }
+
+    let effective_fwmark = opts.fwmark.unwrap_or_else(|| crate::routing::RoutingPolicy::load(paths).fwmark);
 
     let (private, public) = state::generate_keypair()?;
     let nonce = codec::hex_encode(&state::random_bytes::<16>()?);
@@ -111,8 +135,16 @@ pub fn run(args: &Args, gateway: bool, no_accept_routes: bool, no_accept_dns: bo
         prepare_replacement(args)?;
     }
     crate::log!(Info, "registering", server = addr, token = token.id_hex());
-    let resp = http::request(&addr, &host, "POST", REGISTER_PATH, Some(&req.encode()), Duration::from_secs(30))
-        .map_err(Error::io(format!("contacting {addr}")))?;
+    let resp = http::request_with_fwmark(
+        &addr,
+        &host,
+        "POST",
+        REGISTER_PATH,
+        Some(&req.encode()),
+        Duration::from_secs(30),
+        effective_fwmark,
+    )
+    .map_err(Error::io(format!("contacting {addr}")))?;
     if resp.status != 200 {
         return Err(server_error(&resp));
     }
@@ -124,11 +156,12 @@ pub fn run(args: &Args, gateway: bool, no_accept_routes: bool, no_accept_dns: bo
             .bootstrap()?;
     state::store_key(&paths.key(), &private)?;
     saved.store(&paths.config())?;
-    if gateway || no_accept_routes {
-        crate::routing::store(paths, gateway.then_some(true), no_accept_routes.then_some(false))?;
+    if opts.gateway.is_some() || opts.accept_routes.is_some() || opts.manage_firewall.is_some() || opts.fwmark.is_some()
+    {
+        crate::routing::store(paths, opts.gateway, opts.accept_routes, opts.manage_firewall, opts.fwmark)?;
     }
-    if no_accept_dns {
-        crate::dns::store(paths, false)?;
+    if opts.accept_dns.is_some() || opts.dns_manage_os.is_some() || opts.dns_listen.is_some() {
+        crate::dns::store(paths, opts.accept_dns, opts.dns_manage_os, opts.dns_listen)?;
     }
     println!("Registered as {:?} with address {}.", saved.tunnel.name, saved.tunnel.address);
 
@@ -137,6 +170,7 @@ pub fn run(args: &Args, gateway: bool, no_accept_routes: bool, no_accept_dns: bo
         &crate::routing::EffectiveRoutes::default(),
         &private,
         &std::collections::BTreeSet::new(),
+        effective_fwmark,
     ) {
         Ok(_) => println!("Interface {} is configured.", saved.interface),
         Err(e) => println!("Could not configure the interface yet: {e}"),
@@ -183,6 +217,13 @@ mod tests {
             register::sign_reply(&token.secret, "nonce", &mut receipt);
             assert_eq!(enrollment_config(&token, "nonce", &receipt).is_ok(), acks == ["1"]);
         }
+    }
+
+    #[test]
+    fn reads_and_trims_token_from_stdin() {
+        assert_eq!(read_token_from("  wrt_abc123\r\n".as_bytes()).unwrap(), "wrt_abc123");
+        assert!(read_token_from("   \n\t ".as_bytes()).is_err());
+        assert!(read_token_from(vec![b'a'; 4097].as_slice()).is_err());
     }
 
     #[test]

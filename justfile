@@ -36,3 +36,7 @@ server *arch:
 # OpenWrt .ipk of the aarch64 agent (default arch: aarch64_cortex-a53)
 ipk *arch:
     scripts/build-ipk.sh {{ arch }}
+
+# OpenWrt LuCI web interface .ipk (architecture-independent)
+luci-ipk:
+    scripts/build-luci-ipk.sh

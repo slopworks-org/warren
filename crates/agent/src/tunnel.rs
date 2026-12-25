@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::gateway::GatewayState;
 use crate::relay::{Direct, MeshConfig, Proxy, Target};
-use crate::routing::EffectiveRoutes;
+use crate::routing::{EffectiveRoutes, RoutingPolicy};
 use crate::state::Saved;
 use crate::{lan, state};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -123,9 +123,15 @@ impl Managed {
         self.link.as_ref().map_or(Ok(()), Link::remove)
     }
 
-    fn configure(&mut self, device: &OpenDevice, peers: Vec<PeerSet>, retained: &BTreeSet<wg::Key>) -> Result<()> {
+    fn configure(
+        &mut self,
+        device: &OpenDevice,
+        peers: Vec<PeerSet>,
+        retained: &BTreeSet<wg::Key>,
+        fwmark: u32,
+    ) -> Result<()> {
         let wanted: BTreeSet<_> = peers.iter().map(|p| p.public_key).chain(retained.iter().copied()).collect();
-        let mut set = DeviceSet { peers, ..Default::default() };
+        let mut set = DeviceSet { fwmark: cfg!(target_os = "linux").then_some(fwmark), peers, ..Default::default() };
         let kept = set.peers.len();
         set.peers.extend(device.current.peers.iter().filter(|p| !wanted.contains(&p.public_key)).map(|p| PeerSet {
             public_key: p.public_key,
@@ -187,7 +193,7 @@ impl Interfaces {
         Ok(())
     }
 
-    pub fn intact(&self, saved: &Saved, effective: &EffectiveRoutes, proxy: &Proxy) -> bool {
+    pub fn intact(&self, saved: &Saved, effective: &EffectiveRoutes, routing: RoutingPolicy, proxy: &Proxy) -> bool {
         let Ok(address) = parse_ip(&saved.tunnel.address) else { return false };
         let IpAddr::V4(source) = address.addr else { return false };
         let Some(overlay) = Ipv4Cidr::parse_overlay_network(&saved.tunnel.address) else { return false };
@@ -195,17 +201,26 @@ impl Interfaces {
         let Some((iface, dev)) = self.managed.ready(&[address], saved.mtu.min(warren_proto::relay::MTU)) else {
             return false;
         };
+        if cfg!(target_os = "linux") && dev.fwmark != routing.fwmark {
+            return false;
+        }
         let Ok(expected) = expected_routes(saved, effective, control.ip(), source) else { return false };
         let Ok(routes) = iface.routes() else { return false };
         let expected_source = cfg!(target_os = "linux").then_some(source);
         routes.len() == expected.len()
             && expected.iter().all(|prefix| routes.get(prefix) == Some(&expected_source))
             && proxy.with_installed(|peers| self.managed.matches(&dev, peers))
-            && self.gateway.intact(&saved.interface, overlay, &effective.gateway_cidrs())
+            && self.gateway.intact(&saved.interface, overlay, &effective.gateway_cidrs(), routing.manage_firewall)
     }
 
-    pub fn apply_gateway(&mut self, iface: &str, overlay: Ipv4Cidr, active_cidrs: &[Ipv4Cidr]) -> Result<()> {
-        self.gateway.apply(iface, overlay, active_cidrs)
+    pub fn apply_gateway(
+        &mut self,
+        iface: &str,
+        overlay: Ipv4Cidr,
+        active_cidrs: &[Ipv4Cidr],
+        manage_firewall: bool,
+    ) -> Result<()> {
+        self.gateway.apply(iface, overlay, active_cidrs, manage_firewall)
     }
 
     pub fn clear_gateway(&mut self, iface: Option<&str>) {
@@ -243,6 +258,7 @@ impl Interfaces {
         effective: &EffectiveRoutes,
         key: &wg::Key,
         retained: &BTreeSet<wg::Key>,
+        fwmark: u32,
     ) -> Result<Option<MeshConfig>> {
         let address = parse_ip(&saved.tunnel.address)?;
         if !address.addr.is_ipv4() {
@@ -260,6 +276,7 @@ impl Interfaces {
             key,
             control.ip(),
             if replaced { &empty } else { retained },
+            fwmark,
         );
         if result.is_err() && replaced {
             if let Err(err) = mesh.link.remove() {
@@ -307,6 +324,7 @@ fn listen_port(mut read_port: impl FnMut() -> Result<u16>) -> Result<u16> {
     Err(Error::InvalidConfig("WireGuard listen port did not become ready"))
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal direct tunnel configuration helper")]
 fn configure_direct(
     managed: &mut Managed,
     mesh: &OpenDevice,
@@ -315,6 +333,7 @@ fn configure_direct(
     key: &wg::Key,
     control: IpAddr,
     retained: &BTreeSet<wg::Key>,
+    fwmark: u32,
 ) -> Result<Option<MeshConfig>> {
     let iface = &mesh.link.iface;
     let address = parse_ip(&saved.tunnel.address)?;
@@ -348,7 +367,7 @@ fn configure_direct(
         None
     };
 
-    managed.configure(mesh, peers, retained)?;
+    managed.configure(mesh, peers, retained, fwmark)?;
     // set_link_up(mtu) + set_addresses must precede reading listen_port() for wireguard-go on macOS.
     iface.ensure_addresses(&[address], saved.mtu.min(warren_proto::relay::MTU))?;
     let wanted = expected_routes(saved, effective, control, source)?;
@@ -626,7 +645,7 @@ mod tests {
 
         let eff = crate::routing::effective_routes(
             &saved.tunnel,
-            crate::routing::RoutingPolicy { gateway: false, accept_routes: true },
+            RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 },
             &local_subnets,
             server_ip,
         )
@@ -650,7 +669,7 @@ mod tests {
         // Local opt-out strips all external subnets from both WG targets and OS routes.
         let opted_out = crate::routing::effective_routes(
             &saved.tunnel,
-            crate::routing::RoutingPolicy { gateway: false, accept_routes: false },
+            RoutingPolicy { gateway: false, accept_routes: false, manage_firewall: false, fwmark: 0 },
             &local_subnets,
             server_ip,
         )

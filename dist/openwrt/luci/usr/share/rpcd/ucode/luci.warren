@@ -1,0 +1,451 @@
+'use strict';
+
+import { popen, open, access, chmod, unlink } from 'fs';
+
+const WARREN_BIN = '/usr/bin/warren';
+const INIT_SCRIPT = '/etc/init.d/warren';
+
+const ALLOWED_SERVICE_ACTIONS = {
+	start: true,
+	stop: true,
+	restart: true,
+	reload: true,
+	enable: true,
+	disable: true
+};
+
+function has_control_chars(s) {
+	if (type(s) != 'string')
+		return true;
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		if (c < 32 || c == 127)
+			return true;
+	}
+	return false;
+}
+
+function has_whitespace(s) {
+	if (type(s) != 'string')
+		return true;
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		if (c <= 32 || c == 127)
+			return true;
+	}
+	return false;
+}
+
+function shellquote(s) {
+	return "'" + replace(s ?? '', "'", "'\\''") + "'";
+}
+
+function run_cmd(cmd) {
+	let proc = popen(cmd, 'r');
+	if (!proc)
+		return { ok: false, code: -1, output: 'Failed to execute command' };
+	let out = proc.read('all') ?? '';
+	let code = proc.close();
+	return {
+		ok: code === 0,
+		code: type(code) == 'int' ? code : -1,
+		output: trim(out)
+	};
+}
+
+function is_valid_server_url(val) {
+	if (type(val) != 'string' || length(val) < 8 || length(val) > 512)
+		return false;
+	if (has_whitespace(val))
+		return false;
+	return match(val, /^https?:\/\/[^\/]+/) != null;
+}
+
+function is_valid_token(val) {
+	if (type(val) != 'string' || length(val) == 0 || length(val) > 512)
+		return false;
+	return !has_whitespace(val);
+}
+
+function is_valid_fwmark(val) {
+	if (type(val) != 'string' || length(val) == 0 || length(val) > 32)
+		return false;
+	if (has_whitespace(val))
+		return false;
+	return match(val, /^(0|off|none|[0-9]+|0[xX][0-9a-fA-F]+)$/) != null;
+}
+
+function is_valid_dns_listen(val) {
+	if (type(val) != 'string' || has_whitespace(val))
+		return false;
+	if (val == '' || val == 'auto')
+		return true;
+	let m = match(val, /^127\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5]):([1-9][0-9]{0,4})$/);
+	if (!m)
+		return false;
+	let port = int(m[4]);
+	return port >= 1 && port <= 65535;
+}
+
+function make_secret_file(secret) {
+	let rng = open('/dev/urandom', 'r');
+	if (!rng)
+		return null;
+	let raw = rng.read(16);
+	rng.close();
+	if (!raw || length(raw) < 16)
+		return null;
+
+	let hex = '';
+	for (let i = 0; i < length(raw); i++)
+		hex += sprintf('%02x', ord(raw, i));
+
+	let path = sprintf('/tmp/warren-tok-%s', hex);
+	let f = open(path, 'wx', 0o600);
+	if (!f)
+		return null;
+	chmod(path, 0o600);
+	let payload = secret + '\n';
+	let wrote = f.write(payload);
+	f.close();
+	if (wrote != length(payload)) {
+		unlink(path);
+		return null;
+	}
+	return path;
+}
+
+function read_status() {
+	if (!access(WARREN_BIN, 'x'))
+		return { error: 'Warren binary not found at /usr/bin/warren' };
+
+	let res = run_cmd(sprintf('%s status --json 2>/dev/null', shellquote(WARREN_BIN)));
+	let data = null;
+	if (res.output != '') {
+		try {
+			data = json(res.output);
+		} catch (e) {
+			data = null;
+		}
+	}
+
+	if (type(data) != 'object') {
+		return {
+			error: res.ok
+				? 'Invalid JSON response from warren status'
+				: sprintf('Failed to read warren status (exit code %d)', res.code)
+		};
+	}
+
+	return data;
+}
+
+function stop_and_wait() {
+	let st = read_status();
+	let was_running = (type(st) == 'object' && !st.error && st.running === true);
+	let output = '';
+
+	if (access(INIT_SCRIPT, 'x')) {
+		let stop_res = run_cmd(sprintf('%s stop 2>&1', shellquote(INIT_SCRIPT)));
+		output = stop_res.output;
+	}
+
+	let use_builtin_sleep = (type(sleep) == 'function');
+	let max_attempts = use_builtin_sleep ? 25 : 5;
+	for (let i = 0; i < max_attempts; i++) {
+		st = read_status();
+		if (type(st) == 'object' && !st.error && st.running !== true)
+			return { stopped: true, was_running: was_running, output: output };
+		if (use_builtin_sleep)
+			sleep(200);
+		else
+			system(['sleep', '1']);
+	}
+
+	st = read_status();
+	let stopped = (type(st) == 'object' && !st.error && st.running !== true);
+	return { stopped: stopped, was_running: was_running, output: output };
+}
+
+const methods = {
+	status: {
+		call: function() {
+			let data = read_status();
+			if (data.error)
+				return data;
+
+			let enabled = false;
+			if (access(INIT_SCRIPT, 'x'))
+				enabled = (system([INIT_SCRIPT, 'enabled']) === 0);
+			data.service_enabled = enabled;
+			return data;
+		}
+	},
+
+	service: {
+		args: {
+			action: 'string'
+		},
+		call: function(req) {
+			let args = req.args || {};
+			let action = args.action;
+			if (type(action) != 'string' || !ALLOWED_SERVICE_ACTIONS[action])
+				return { ok: false, code: 22, output: 'Invalid service action' };
+
+			if (!access(INIT_SCRIPT, 'x'))
+				return { ok: false, code: 127, output: 'Init script /etc/init.d/warren not found' };
+
+			let res = run_cmd(sprintf('%s %s 2>&1', shellquote(INIT_SCRIPT), action));
+			return {
+				ok: res.ok,
+				code: res.code,
+				output: res.output
+			};
+		}
+	},
+
+	enroll: {
+		args: {
+			server: 'string',
+			token: 'string',
+			name: 'string',
+			fwmark: 'string',
+			force: true
+		},
+		call: function(req) {
+			let args = req.args || {};
+			if (!access(WARREN_BIN, 'x'))
+				return { ok: false, output: 'Warren binary not found at /usr/bin/warren' };
+
+			if (args.server != null && has_control_chars(args.server))
+				return { ok: false, output: 'Server URL contains invalid characters' };
+			let server = trim(args.server ?? '');
+			if (!is_valid_server_url(server))
+				return { ok: false, output: 'Server URL must start with http:// or https:// and contain no whitespace' };
+
+			if (args.token != null && has_control_chars(args.token))
+				return { ok: false, output: 'Registration token contains invalid characters' };
+			let token = trim(args.token ?? '');
+			if (!is_valid_token(token))
+				return { ok: false, output: 'Registration token is required and must contain no whitespace' };
+
+			let name = '';
+			if (args.name != null && args.name != '') {
+				if (has_control_chars(args.name))
+					return { ok: false, output: 'Device name contains invalid characters' };
+				name = trim(args.name);
+				if (length(name) > 128)
+					return { ok: false, output: 'Device name must be 128 characters or fewer' };
+			}
+
+			let fwmark = '';
+			if (args.fwmark != null && args.fwmark != '') {
+				if (has_control_chars(args.fwmark))
+					return { ok: false, output: 'fwmark contains invalid characters' };
+				fwmark = trim(args.fwmark);
+				if (fwmark != '' && !is_valid_fwmark(fwmark))
+					return { ok: false, output: 'Invalid fwmark (use 0, off, none, decimal, or 0x... hex)' };
+			}
+
+			if (args.force != null && type(args.force) != 'bool')
+				return { ok: false, output: 'Invalid force parameter' };
+
+			let tokfile = make_secret_file(token);
+			if (!tokfile)
+				return { ok: false, output: 'Failed to create temporary token file' };
+
+			let st = read_status();
+			let was_running = (type(st) == 'object' && !st.error && st.running === true);
+			if (was_running) {
+				let stop_res = stop_and_wait();
+				if (!stop_res.stopped) {
+					unlink(tokfile);
+					return { ok: false, output: 'Timed out waiting for Warren service to stop before enrollment.' };
+				}
+			}
+
+			let cmd = sprintf('%s up --server %s --token-stdin', shellquote(WARREN_BIN), shellquote(server));
+			if (name != '')
+				cmd += ' --name ' + shellquote(name);
+			if (fwmark != '')
+				cmd += ' --fwmark ' + shellquote(fwmark);
+			if (args.force === true)
+				cmd += ' --force';
+			cmd += ' < ' + shellquote(tokfile) + ' 2>&1';
+
+			let res = null;
+			let run_err = null;
+			try {
+				res = run_cmd(cmd);
+			} catch (e) {
+				run_err = sprintf('Enrollment error: %s', e);
+			}
+			unlink(tokfile);
+
+			if (run_err != null || !res.ok) {
+				if (was_running && access(INIT_SCRIPT, 'x'))
+					run_cmd(sprintf('%s start 2>&1', shellquote(INIT_SCRIPT)));
+				return { ok: false, output: run_err ?? (res.output || 'Enrollment failed') };
+			}
+
+			let outputs = [];
+			if (res.output != '')
+				push(outputs, res.output);
+
+			if (access(INIT_SCRIPT, 'x')) {
+				let en = run_cmd(sprintf('%s enable 2>&1', shellquote(INIT_SCRIPT)));
+				if (en.output != '')
+					push(outputs, en.output);
+				let rs = run_cmd(sprintf('%s restart 2>&1', shellquote(INIT_SCRIPT)));
+				if (rs.output != '')
+					push(outputs, rs.output);
+				if (!en.ok || !rs.ok) {
+					return {
+						ok: false,
+						output: join('\n', outputs) || 'Enrolled, but failed to enable or start warren service'
+					};
+				}
+			}
+
+			return {
+				ok: true,
+				output: join('\n', outputs)
+			};
+		}
+	},
+
+	disconnect: {
+		args: {
+			forget: true
+		},
+		call: function(req) {
+			let args = req.args || {};
+			if (args.forget != null && type(args.forget) != 'bool')
+				return { ok: false, output: 'Invalid forget parameter' };
+			if (!access(WARREN_BIN, 'x'))
+				return { ok: false, output: 'Warren binary not found at /usr/bin/warren' };
+
+			let forget = args.forget === true;
+			let outputs = [];
+
+			let stop_res = stop_and_wait();
+			if (stop_res.output != '')
+				push(outputs, stop_res.output);
+			if (!stop_res.stopped) {
+				push(outputs, 'Timed out waiting for Warren service to stop.');
+				return { ok: false, output: join('\n', outputs) };
+			}
+
+			if (forget && access(INIT_SCRIPT, 'x')) {
+				let dis_res = run_cmd(sprintf('%s disable 2>&1', shellquote(INIT_SCRIPT)));
+				if (dis_res.output != '')
+					push(outputs, dis_res.output);
+			}
+
+			let cmd = sprintf('%s down%s 2>&1', shellquote(WARREN_BIN), forget ? ' --forget' : '');
+			let res = run_cmd(cmd);
+			if (res.output != '')
+				push(outputs, res.output);
+
+			return {
+				ok: res.ok,
+				output: join('\n', outputs)
+			};
+		}
+	},
+
+	set_settings: {
+		args: {
+			gateway: true,
+			accept_routes: true,
+			manage_firewall: true,
+			fwmark: 'string',
+			accept_dns: true,
+			dns_manage_os: true,
+			dns_listen: 'string'
+		},
+		call: function(req) {
+			let args = req.args || {};
+			if (!access(WARREN_BIN, 'x'))
+				return { ok: false, output: 'Warren binary not found at /usr/bin/warren' };
+
+			let route_flags = [];
+			if (args.gateway != null) {
+				if (type(args.gateway) != 'bool')
+					return { ok: false, output: 'Invalid gateway value' };
+				push(route_flags, '--gateway ' + (args.gateway ? 'on' : 'off'));
+			}
+			if (args.accept_routes != null) {
+				if (type(args.accept_routes) != 'bool')
+					return { ok: false, output: 'Invalid accept_routes value' };
+				push(route_flags, '--accept ' + (args.accept_routes ? 'on' : 'off'));
+			}
+			if (args.manage_firewall != null) {
+				if (type(args.manage_firewall) != 'bool')
+					return { ok: false, output: 'Invalid manage_firewall value' };
+				push(route_flags, '--manage-firewall ' + (args.manage_firewall ? 'on' : 'off'));
+			}
+			if (args.fwmark != null) {
+				if (has_control_chars(args.fwmark))
+					return { ok: false, output: 'fwmark contains invalid characters' };
+				let fw = trim(args.fwmark);
+				if (fw == '')
+					fw = 'off';
+				else if (!is_valid_fwmark(fw))
+					return { ok: false, output: 'Invalid fwmark (use 0, off, none, decimal, or 0x... hex)' };
+				push(route_flags, '--fwmark ' + shellquote(fw));
+			}
+
+			let dns_flags = [];
+			if (args.accept_dns != null) {
+				if (type(args.accept_dns) != 'bool')
+					return { ok: false, output: 'Invalid accept_dns value' };
+				push(dns_flags, '--accept ' + (args.accept_dns ? 'on' : 'off'));
+			}
+			if (args.dns_manage_os != null) {
+				if (type(args.dns_manage_os) != 'bool')
+					return { ok: false, output: 'Invalid dns_manage_os value' };
+				push(dns_flags, '--manage-os ' + (args.dns_manage_os ? 'on' : 'off'));
+			}
+			if (args.dns_listen != null) {
+				if (has_control_chars(args.dns_listen))
+					return { ok: false, output: 'DNS listen address contains invalid characters' };
+				let listen = trim(args.dns_listen);
+				if (listen == '')
+					listen = 'auto';
+				else if (!is_valid_dns_listen(listen))
+					return { ok: false, output: 'Invalid DNS listen address (expected auto or 127.x.x.x:port)' };
+				push(dns_flags, '--listen ' + shellquote(listen));
+			}
+
+			if (length(route_flags) == 0 && length(dns_flags) == 0)
+				return { ok: false, output: 'No settings specified' };
+
+			let outputs = [];
+			if (length(route_flags) > 0) {
+				let rcmd = sprintf('%s routes %s 2>&1', shellquote(WARREN_BIN), join(' ', route_flags));
+				let rres = run_cmd(rcmd);
+				if (rres.output != '')
+					push(outputs, rres.output);
+				if (!rres.ok)
+					return { ok: false, output: join('\n', outputs) || 'Failed to update routing settings' };
+			}
+
+			if (length(dns_flags) > 0) {
+				let dcmd = sprintf('%s dns %s 2>&1', shellquote(WARREN_BIN), join(' ', dns_flags));
+				let dres = run_cmd(dcmd);
+				if (dres.output != '')
+					push(outputs, dres.output);
+				if (!dres.ok)
+					return { ok: false, output: join('\n', outputs) || 'Failed to update DNS settings' };
+			}
+
+			return {
+				ok: true,
+				output: join('\n', outputs)
+			};
+		}
+	}
+};
+
+return { 'luci.warren': methods };

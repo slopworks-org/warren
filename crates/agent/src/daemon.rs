@@ -129,6 +129,11 @@ fn write_status(
     kv.push("reload_sighup", "1");
     kv.push("gateway", if routing_policy.gateway { "on" } else { "off" });
     kv.push("accept_routes", if routing_policy.accept_routes { "on" } else { "off" });
+    kv.push("manage_firewall", if routing_policy.manage_firewall { "on" } else { "off" });
+    kv.push(
+        "fwmark",
+        if routing_policy.fwmark == 0 { "0".to_string() } else { format!("0x{:x}", routing_policy.fwmark) },
+    );
     kv.push("last_error", &st.last_error);
     for route in &effective.gateway_routes {
         let value =
@@ -194,11 +199,12 @@ impl TunnelPolicy {
             return false;
         }
         let Ok(current) = self.compute_effective(self.server_ip) else { return false };
-        current == self.effective && self.interfaces.intact(&self.desired, &self.effective, proxy)
+        current == self.effective && self.interfaces.intact(&self.desired, &self.effective, self.routing, proxy)
     }
 
     fn apply(&mut self, key: &[u8; 32], proxy: &Proxy) -> Result<()> {
         self.applied = false;
+        proxy.set_fwmark(self.routing.fwmark)?;
         let initial_server_ip = self.interfaces.hub_ipv4(&self.desired).or(self.server_ip);
         let desired = &self.desired;
         let routing = self.routing;
@@ -216,7 +222,7 @@ impl TunnelPolicy {
                     proxy.clear()?;
                     std::collections::BTreeSet::new()
                 };
-                let mesh = interfaces.apply(desired, effective, key, &retained)?;
+                let mesh = interfaces.apply(desired, effective, key, &retained, routing.fwmark)?;
                 Ok(mesh.map(|m| {
                     let ip = match m.server.ip() {
                         IpAddr::V4(v4) => Some(v4),
@@ -248,7 +254,12 @@ impl TunnelPolicy {
         let gateway_cidrs = effective.gateway_cidrs();
         let overlay = Ipv4Cidr::parse_overlay_network(&self.desired.tunnel.address)
             .ok_or(Error::InvalidConfig("invalid tunnel address"))?;
-        self.interfaces.apply_gateway(&self.desired.interface, overlay, &gateway_cidrs)?;
+        self.interfaces.apply_gateway(
+            &self.desired.interface,
+            overlay,
+            &gateway_cidrs,
+            self.routing.manage_firewall,
+        )?;
         self.effective = effective;
         self.applied = true;
         Ok(())
@@ -448,7 +459,7 @@ fn initial_status(
 pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: Option<String>) -> Result<()> {
     let mut policy = TunnelPolicy::new(&Saved::load(&args.paths.config())?)?;
     policy.set_routing(RoutingPolicy::load(&args.paths));
-    let proxy = Proxy::start()?;
+    let proxy = Proxy::start_with_fwmark(policy.routing.fwmark)?;
     let key = state::load_key(&args.paths.key())?;
     let saved = &policy.desired;
     log!(Info, "starting", version = warren_proto::VERSION, iface = saved.interface, device = saved.tunnel.name);
@@ -484,7 +495,10 @@ fn reload_local_policies(paths: &Paths, policy: &mut TunnelPolicy, dns: &mut Dns
             "reloaded local policy",
             gateway = policy.routing.gateway,
             accept_routes = policy.routing.accept_routes,
+            manage_firewall = policy.routing.manage_firewall,
+            fwmark = policy.routing.fwmark,
             accept_dns = dns.policy().accept_dns,
+            dns_manage_os = dns.policy().manage_os,
         );
     }
     (reloaded, policy_changed, dns_changed)
@@ -701,7 +715,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let policy = RoutingPolicy { gateway: false, accept_routes: true };
+        let policy = RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 };
         let compute = |ip| routing::effective_routes(&cfg, policy, &[], ip);
 
         // Unknown initial server IP, then real applied hub IP lies inside 203.0.113.0/24 -> re-applies.

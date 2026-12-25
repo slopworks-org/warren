@@ -422,6 +422,13 @@ impl ServiceChild {
         self.child.try_wait()
     }
 
+    fn reload(&self) -> io::Result<()> {
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+            return Ok(());
+        };
+        send_reload_signal(pid)
+    }
+
     fn stop(mut self) -> io::Result<()> {
         // Closing the lifeline also releases any trial waiting for commit.
         let _ = self.channel.shutdown(std::net::Shutdown::Both);
@@ -455,6 +462,20 @@ impl ServiceChild {
         }
         Ok(())
     }
+}
+
+fn send_reload_signal(pid: libc::pid_t) -> io::Result<()> {
+    if pid <= 1 {
+        return Ok(());
+    }
+    // SAFETY: caller ensures this PID belongs to an unreaped child process.
+    if unsafe { libc::kill(pid, libc::SIGHUP) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn spawn_child(mut command: Command, role: ChildRole, acknowledge: bool) -> Result<ServiceChild> {
@@ -1113,7 +1134,13 @@ fn supervise(args: &Args, install: &Installation, registration: &File, mut coold
             }
             if let Some(worker) = &mut worker {
                 check_running(worker)?;
+                if crate::take_reload()
+                    && let Err(e) = worker.reload()
+                {
+                    log!(Warn, "cannot forward reload signal to the Warren worker", error = e);
+                }
             } else {
+                let _ = crate::take_reload();
                 worker = Some(start_worker(install, false, cooldown.take().as_deref())?);
             }
             std::thread::sleep(SERVICE_TICK);
@@ -1247,6 +1274,37 @@ mod unit_tests {
 
         let fallback = activation_failed(None).to_string();
         assert!(fallback.contains("see the service log"));
+    }
+
+    #[test]
+    fn send_reload_signal_ignores_non_positive_and_init_pids() {
+        assert!(send_reload_signal(-1).is_ok());
+        assert!(send_reload_signal(0).is_ok());
+        assert!(send_reload_signal(1).is_ok());
+    }
+
+    #[test]
+    fn service_child_reload_forwards_sighup_to_active_worker() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap 'exit 0' HUP; printf R; sleep 10 & wait $!"]);
+        let mut child = spawn_child(command, ChildRole::Worker, true).unwrap();
+        await_child(&mut child, READY, "install HUP handler").unwrap();
+
+        child.reload().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = None;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                exited = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if exited.is_none() {
+            let _ = child.stop();
+        }
+        assert!(exited.is_some_and(|status| status.success()), "worker did not exit cleanly on SIGHUP: {exited:?}");
     }
 }
 

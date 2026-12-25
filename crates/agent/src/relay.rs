@@ -66,6 +66,22 @@ fn socket(address: &str) -> io::Result<UdpSocket> {
     Ok(s)
 }
 
+#[cfg(target_os = "linux")]
+fn set_socket_fwmark(sock: &UdpSocket, mark: u32) -> io::Result<()> {
+    let len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `mark` is a valid `u32` and `len` matches `size_of::<u32>()`.
+    let ret = unsafe {
+        libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, std::ptr::from_ref(&mark).cast(), len)
+    };
+    if ret == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unnecessary_wraps, reason = "matches Linux SO_MARK helper signature")]
+fn set_socket_fwmark(_sock: &UdpSocket, _mark: u32) -> io::Result<()> {
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Direct {
     pub endpoint: SocketAddr,
@@ -152,6 +168,7 @@ impl Session {
 struct Transport {
     v4: UdpSocket,
     v6: Option<UdpSocket>,
+    fwmark: u32,
     session: Option<Session>,
     peers: BTreeMap<Ipv4Addr, Peer>,
     proof: Option<Instant>,
@@ -404,14 +421,27 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    #[cfg(test)]
     pub fn start() -> Result<Self> {
+        Self::start_with_fwmark(0)
+    }
+
+    pub fn start_with_fwmark(fwmark: u32) -> Result<Self> {
         let bind = |e| Error::io("opening peer transport")(e);
         let v4 = socket("0.0.0.0:0").map_err(bind)?;
+        let v6 = socket("[::]:0").ok();
+        if fwmark != 0 {
+            set_socket_fwmark(&v4, fwmark).map_err(Error::io("setting peer IPv4 socket fwmark"))?;
+            if let Some(ref s6) = v6 {
+                set_socket_fwmark(s6, fwmark).map_err(Error::io("setting peer IPv6 socket fwmark"))?;
+            }
+        }
         let port = v4.local_addr().map_err(bind)?.port();
         let session = warren_proto::codec::hex_encode(&state::random_bytes::<16>()?);
         let inner = Arc::new(Mutex::new(Transport {
             v4,
-            v6: socket("[::]:0").ok(),
+            v6,
+            fwmark,
             session: None,
             peers: BTreeMap::new(),
             lease: Lease::default(),
@@ -429,6 +459,22 @@ impl Proxy {
             .spawn(move || worker(&transport, &reader))
             .map_err(bind)?;
         Ok(Self { inner, wake, thread: Some(thread), session, port })
+    }
+
+    /// Updates Linux `SO_MARK` on the external underlay UDP sockets (`v4` and `v6` only;
+    /// per-peer `127.0.0.1` loopback sockets are never marked).
+    pub fn set_fwmark(&self, mark: u32) -> Result<()> {
+        let mut t = self.lock();
+        if t.fwmark == mark {
+            return Ok(());
+        }
+        set_socket_fwmark(&t.v4, mark).map_err(Error::io("updating peer IPv4 socket fwmark"))?;
+        if let Some(ref s6) = t.v6 {
+            set_socket_fwmark(s6, mark).map_err(Error::io("updating peer IPv6 socket fwmark"))?;
+        }
+        t.fwmark = mark;
+        let _ = self.wake.send(&[0]);
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Transport> {
@@ -592,6 +638,7 @@ mod tests {
         let mut transport = Transport {
             v4: socket("127.0.0.1:0").unwrap(),
             v6: None,
+            fwmark: 0,
             session: None,
             peers: BTreeMap::from([(ip, peer)]),
             proof: None,
@@ -718,5 +765,64 @@ mod tests {
         assert_eq!(set.peers[0].allowed_ips.as_ref(), Some(&gw1_ips));
         assert_eq!(set.peers[1].allowed_ips.as_ref(), Some(&gw2_ips));
         assert_eq!(p.lock().peers.keys().copied().collect::<Vec<_>>(), vec![gw1, gw2]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN for SO_MARK"]
+    fn fwmark_applies_only_to_underlay_sockets_and_updates_live() {
+        let get_mark = |sock: &UdpSocket| -> u32 {
+            let mut val: u32 = 0;
+            let mut len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap();
+            // SAFETY: `val` and `len` are valid writable buffers for getsockopt.
+            let ret = unsafe {
+                libc::getsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    std::ptr::from_mut(&mut val).cast(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(ret, 0);
+            val
+        };
+
+        let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let p = Proxy::start_with_fwmark(0x0020_0000).unwrap();
+        let peer_ip = Ipv4Addr::new(10, 77, 0, 10);
+        let targets = vec![Target {
+            ip: peer_ip,
+            public: [3; 32],
+            keepalive: 0,
+            direct: None,
+            allowed_ips: vec!["10.77.0.10/32".parse().unwrap()],
+        }];
+        p.lock()
+            .configure(
+                Ipv4Addr::new(10, 77, 0, 2),
+                wg.local_addr().unwrap().port(),
+                server.local_addr().unwrap(),
+                [7; 32],
+                &targets,
+            )
+            .unwrap();
+        {
+            let t = p.lock();
+            assert_eq!(get_mark(&t.v4), 0x0020_0000);
+            if let Some(ref v6) = t.v6 {
+                assert_eq!(get_mark(v6), 0x0020_0000);
+            }
+            assert_eq!(get_mark(&t.peers[&peer_ip].local), 0, "loopback peer socket must never be marked");
+        }
+        p.set_fwmark(0x0001_0001).unwrap();
+        {
+            let t = p.lock();
+            assert_eq!(get_mark(&t.v4), 0x0001_0001);
+            assert_eq!(get_mark(&t.peers[&peer_ip].local), 0);
+        }
+        p.set_fwmark(0).unwrap();
+        assert_eq!(get_mark(&p.lock().v4), 0);
     }
 }

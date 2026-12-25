@@ -9,10 +9,9 @@ version="${WARREN_BUILD_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.tom
 scripts/build-agent.sh aarch64 >/dev/null
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/data/usr/bin" "$work/data/etc/init.d" "$work/data/etc/uci-defaults" "$work/control"
+mkdir -p "$work/data/usr/bin" "$work/data/etc/init.d" "$work/control"
 install -m 0755 dist/out/warren-linux-aarch64 "$work/data/usr/bin/warren"
 install -m 0755 dist/openwrt/warren.init "$work/data/etc/init.d/warren"
-install -m 0755 dist/openwrt/warren.uci-defaults "$work/data/etc/uci-defaults/90-warren"
 size=$(du -sk "$work/data" | cut -f1)
 cat > "$work/control/control" <<CTRL
 Package: warren
@@ -25,16 +24,19 @@ Description: Warren agent: keeps this router connected to a Warren server over W
 CTRL
 cat > "$work/control/postinst" <<'POST'
 #!/bin/sh
-[ -n "$IPKG_INSTROOT" ] && exit 0
-[ -x /etc/uci-defaults/90-warren ] && /etc/uci-defaults/90-warren && rm -f /etc/uci-defaults/90-warren
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 /etc/init.d/warren enable
+cat <<'NOTE'
+warren: firewall and dnsmasq were left untouched.
+warren: configure warren0 in LuCI (VPN -> Warren / Network -> Firewall) or via UCI.
+NOTE
 exit 0
 POST
 cat > "$work/control/prerm" <<'PRERM'
 #!/bin/sh
-[ -n "$IPKG_INSTROOT" ] && exit 0
-/etc/init.d/warren stop
-/etc/init.d/warren disable
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+/etc/init.d/warren stop 2>/dev/null || true
+/etc/init.d/warren disable 2>/dev/null || true
 exit 0
 PRERM
 chmod 0755 "$work/control/postinst" "$work/control/prerm"
