@@ -13,185 +13,139 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.slopworks.warren.ui.WarrenUpdateChannel
 import org.slopworks.warren.ui.WarrenUpdateError
 import java.io.IOException
 
 class UpdateStateTest {
-    @Test
-    fun channelSwitchClearsStaleResultAndStartsNewCheck() = runBlocking {
+    private fun withController(
+        initialAutomatic: Boolean? = true,
+        initialNotificationsEnabled: Boolean = true,
+        onPersistChannel: (UpdateChannel) -> Unit = {},
+        loadRelease: suspend (UpdateChannel, String, Long) -> Release?,
+        block: suspend (UpdateController) -> Unit,
+    ) = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
-            var persistedChannel: UpdateChannel? = null
-            val controller = UpdateController(
-                scope = scope,
-                installedVersion = "0.4.0",
-                installedVersionCode = 100L,
-                initialChannel = UpdateChannel.RELEASE,
-                initialAutomatic = true,
-                initialNotificationsEnabled = true,
-                loadRelease = { channel, _, _ ->
-                    when (channel) {
-                        UpdateChannel.RELEASE -> Release("0.4.1", "https://example.com/0.4.1.apk")
-                        UpdateChannel.MAIN -> Release("0.4.0-main.105.g0012345", "https://example.com/main.apk")
-                    }
-                },
-                onPersistChannel = { persistedChannel = it },
+            block(
+                UpdateController(
+                    scope, "0.4.0", 100L, UpdateChannel.RELEASE,
+                    initialAutomatic, initialNotificationsEnabled, loadRelease,
+                    onPersistChannel = onPersistChannel,
+                ),
             )
-
-            controller.checkForUpdates()
-            assertEquals("0.4.1", controller.state.value.availableVersion)
-            assertEquals("https://example.com/0.4.1.apk", controller.availableDownloadUrl())
-
-            controller.selectChannel(UpdateChannel.MAIN)
-            assertEquals(UpdateChannel.MAIN, persistedChannel)
-            assertEquals(WarrenUpdateChannel.MAIN, controller.state.value.channel)
-            assertEquals("0.4.0-main.105.g0012345", controller.state.value.availableVersion)
-            assertEquals("https://example.com/main.apk", controller.availableDownloadUrl())
-            assertFalse(controller.state.value.busy)
-            assertFalse(controller.state.value.upToDate)
-            assertNull(controller.state.value.error)
         } finally {
             scope.cancel()
         }
     }
 
     @Test
-    fun staleCheckFromPreviousChannelCannotOverwriteNewChannelState() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        try {
-            val releaseGate = CompletableDeferred<Release?>()
-            val mainGate = CompletableDeferred<Release?>()
-            val controller = UpdateController(
-                scope = scope,
-                installedVersion = "0.4.0",
-                installedVersionCode = 100L,
-                initialChannel = UpdateChannel.RELEASE,
-                initialAutomatic = true,
-                initialNotificationsEnabled = true,
-                loadRelease = { channel, _, _ ->
-                    when (channel) {
-                        UpdateChannel.RELEASE -> withContext(NonCancellable) { releaseGate.await() }
-                        UpdateChannel.MAIN -> mainGate.await()
-                    }
-                },
-            )
+    fun channelSwitchClearsStaleResultAndStartsNewCheck() {
+        var persisted: UpdateChannel? = null
+        withController(
+            onPersistChannel = { persisted = it },
+            loadRelease = { ch, _, _ ->
+                if (ch == UpdateChannel.RELEASE) Release("0.4.1", "https://example.com/0.4.1.apk")
+                else Release("0.4.0-main.105.g0012345", "https://example.com/main.apk")
+            },
+        ) { c ->
+            c.checkForUpdates()
+            assertEquals("0.4.1", c.state.value.availableVersion)
+            assertEquals("https://example.com/0.4.1.apk", c.availableDownloadUrl())
 
-            controller.checkForUpdates()
-            assertTrue(controller.state.value.busy)
+            c.selectChannel(UpdateChannel.MAIN)
+            assertEquals(UpdateChannel.MAIN, persisted)
+            assertEquals(UpdateChannel.MAIN, c.state.value.channel)
+            assertEquals("0.4.0-main.105.g0012345", c.state.value.availableVersion)
+            assertEquals("https://example.com/main.apk", c.availableDownloadUrl())
+            assertFalse(c.state.value.busy)
+            assertFalse(c.state.value.upToDate)
+            assertNull(c.state.value.error)
+        }
+    }
 
-            controller.selectChannel(UpdateChannel.MAIN)
-            assertEquals(WarrenUpdateChannel.MAIN, controller.state.value.channel)
-            assertTrue(controller.state.value.busy)
-            assertNull(controller.state.value.availableVersion)
+    @Test
+    fun staleCheckFromPreviousChannelCannotOverwriteNewChannelState() {
+        val releaseGate = CompletableDeferred<Release?>()
+        val mainGate = CompletableDeferred<Release?>()
+        withController(
+            loadRelease = { ch, _, _ ->
+                if (ch == UpdateChannel.RELEASE) withContext(NonCancellable) { releaseGate.await() }
+                else mainGate.await()
+            },
+        ) { c ->
+            c.checkForUpdates()
+            assertTrue(c.state.value.busy)
 
-            // Complete the stale RELEASE check with a version after switching to MAIN.
+            c.selectChannel(UpdateChannel.MAIN)
+            assertEquals(UpdateChannel.MAIN, c.state.value.channel)
+            assertTrue(c.state.value.busy)
+            assertNull(c.state.value.availableVersion)
+
             releaseGate.complete(Release("0.9.9", "https://example.com/stale.apk"))
-            assertEquals(WarrenUpdateChannel.MAIN, controller.state.value.channel)
-            assertTrue(controller.state.value.busy)
-            assertNull(controller.state.value.availableVersion)
-            assertNull(controller.availableDownloadUrl())
+            assertEquals(UpdateChannel.MAIN, c.state.value.channel)
+            assertTrue(c.state.value.busy)
+            assertNull(c.state.value.availableVersion)
+            assertNull(c.availableDownloadUrl())
 
             mainGate.complete(Release("0.4.0-main.105.g0012345", "https://example.com/main.apk"))
-            assertFalse(controller.state.value.busy)
-            assertEquals("0.4.0-main.105.g0012345", controller.state.value.availableVersion)
-            assertEquals("https://example.com/main.apk", controller.availableDownloadUrl())
-        } finally {
-            scope.cancel()
+            assertFalse(c.state.value.busy)
+            assertEquals("0.4.0-main.105.g0012345", c.state.value.availableVersion)
+            assertEquals("https://example.com/main.apk", c.availableDownloadUrl())
         }
     }
 
     @Test
-    fun recheckErrorPreservesPreviouslyFoundRelease() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        try {
-            var shouldFail = false
-            val controller = UpdateController(
-                scope = scope,
-                installedVersion = "0.4.0",
-                installedVersionCode = 100L,
-                initialChannel = UpdateChannel.RELEASE,
-                initialAutomatic = false,
-                initialNotificationsEnabled = true,
-                loadRelease = { _, _, _ ->
-                    if (shouldFail) throw IOException("offline")
-                    Release("0.4.1", "https://example.com/0.4.1.apk")
-                },
-            )
-
-            controller.checkForUpdates()
-            assertEquals("0.4.1", controller.state.value.availableVersion)
-            assertNull(controller.state.value.error)
+    fun recheckErrorPreservesPreviouslyFoundRelease() {
+        var shouldFail = false
+        withController(
+            initialAutomatic = false,
+            loadRelease = { _, _, _ ->
+                if (shouldFail) throw IOException("offline")
+                Release("0.4.1", "https://example.com/0.4.1.apk")
+            },
+        ) { c ->
+            c.checkForUpdates()
+            assertEquals("0.4.1", c.state.value.availableVersion)
+            assertNull(c.state.value.error)
 
             shouldFail = true
-            controller.checkForUpdates()
-            assertFalse(controller.state.value.busy)
-            assertFalse(controller.state.value.upToDate)
-            assertEquals(WarrenUpdateError.CHECK_FAILED, controller.state.value.error)
-            assertEquals("0.4.1", controller.state.value.availableVersion)
-            assertEquals("https://example.com/0.4.1.apk", controller.availableDownloadUrl())
-        } finally {
-            scope.cancel()
+            c.checkForUpdates()
+            assertFalse(c.state.value.busy)
+            assertFalse(c.state.value.upToDate)
+            assertEquals(WarrenUpdateError.CHECK_FAILED, c.state.value.error)
+            assertEquals("0.4.1", c.state.value.availableVersion)
+            assertEquals("https://example.com/0.4.1.apk", c.availableDownloadUrl())
         }
     }
 
     @Test
-    fun nullReleaseMarksUpToDateAndClearsAvailableVersion() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        try {
-            var release: Release? = Release("0.4.1", "https://example.com/0.4.1.apk")
-            val controller = UpdateController(
-                scope = scope,
-                installedVersion = "0.4.0",
-                installedVersionCode = 100L,
-                initialChannel = UpdateChannel.RELEASE,
-                initialAutomatic = null,
-                initialNotificationsEnabled = false,
-                loadRelease = { _, _, _ -> release },
-            )
-
-            controller.checkForUpdates()
-            assertEquals("0.4.1", controller.state.value.availableVersion)
-            assertFalse(controller.state.value.upToDate)
+    fun nullReleaseMarksUpToDateAndClearsAvailableVersion() {
+        var release: Release? = Release("0.4.1", "https://example.com/0.4.1.apk")
+        withController(initialAutomatic = null, initialNotificationsEnabled = false, loadRelease = { _, _, _ -> release }) { c ->
+            c.checkForUpdates()
+            assertEquals("0.4.1", c.state.value.availableVersion)
+            assertFalse(c.state.value.upToDate)
 
             release = null
-            controller.checkForUpdates()
-            assertFalse(controller.state.value.busy)
-            assertTrue(controller.state.value.upToDate)
-            assertNull(controller.state.value.availableVersion)
-            assertNull(controller.availableDownloadUrl())
-            assertNull(controller.state.value.error)
-        } finally {
-            scope.cancel()
+            c.checkForUpdates()
+            assertFalse(c.state.value.busy)
+            assertTrue(c.state.value.upToDate)
+            assertNull(c.state.value.availableVersion)
+            assertNull(c.availableDownloadUrl())
+            assertNull(c.state.value.error)
         }
     }
 
     @Test
-    fun duplicateCheckWhileBusyIsIgnored() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        try {
-            var calls = 0
-            val gate = CompletableDeferred<Release?>()
-            val controller = UpdateController(
-                scope = scope,
-                installedVersion = "0.4.0",
-                installedVersionCode = 100L,
-                initialChannel = UpdateChannel.RELEASE,
-                initialAutomatic = true,
-                initialNotificationsEnabled = true,
-                loadRelease = { _, _, _ ->
-                    calls++
-                    gate.await()
-                },
-            )
-
-            controller.checkForUpdates()
-            controller.checkForUpdates()
+    fun duplicateCheckWhileBusyIsIgnored() {
+        var calls = 0
+        val gate = CompletableDeferred<Release?>()
+        withController(loadRelease = { _, _, _ -> calls++; gate.await() }) { c ->
+            c.checkForUpdates()
+            c.checkForUpdates()
             assertEquals(1, calls)
             gate.complete(null)
-            assertTrue(controller.state.value.upToDate)
-        } finally {
-            scope.cancel()
+            assertTrue(c.state.value.upToDate)
         }
     }
 }

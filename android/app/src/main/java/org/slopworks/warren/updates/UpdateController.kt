@@ -7,19 +7,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.slopworks.warren.ui.WarrenUpdateChannel
 import org.slopworks.warren.ui.WarrenUpdateError
 import org.slopworks.warren.ui.WarrenUpdates
-
-internal fun UpdateChannel.toUi(): WarrenUpdateChannel = when (this) {
-    UpdateChannel.RELEASE -> WarrenUpdateChannel.RELEASE
-    UpdateChannel.MAIN -> WarrenUpdateChannel.MAIN
-}
-
-internal fun WarrenUpdateChannel.toDomain(): UpdateChannel = when (this) {
-    WarrenUpdateChannel.RELEASE -> UpdateChannel.RELEASE
-    WarrenUpdateChannel.MAIN -> UpdateChannel.MAIN
-}
 
 internal class UpdateController(
     private val scope: CoroutineScope,
@@ -35,15 +24,10 @@ internal class UpdateController(
     private var channel: UpdateChannel = initialChannel
     private var availableRelease: Release? = null
     private var checkJob: Job? = null
-    private var checkGeneration: Long = 0L
+    private var checkGeneration = 0L
 
     private val _state = MutableStateFlow(
-        WarrenUpdates(
-            installedVersion = installedVersion,
-            channel = initialChannel.toUi(),
-            automatic = initialAutomatic,
-            notificationsEnabled = initialNotificationsEnabled,
-        ),
+        WarrenUpdates(installedVersion, initialChannel, initialAutomatic, initialNotificationsEnabled),
     )
     val state: StateFlow<WarrenUpdates> = _state.asStateFlow()
 
@@ -63,9 +47,7 @@ internal class UpdateController(
     }
 
     fun clearErrorIf(error: WarrenUpdateError) {
-        if (_state.value.error == error) {
-            _state.value = _state.value.copy(error = null)
-        }
+        if (_state.value.error == error) setError(null)
     }
 
     fun selectChannel(next: UpdateChannel) {
@@ -76,13 +58,7 @@ internal class UpdateController(
         checkJob?.cancel()
         checkJob = null
         availableRelease = null
-        _state.value = _state.value.copy(
-            channel = next.toUi(),
-            busy = false,
-            availableVersion = null,
-            upToDate = false,
-            error = null,
-        )
+        _state.value = _state.value.copy(channel = next, busy = false, availableVersion = null, upToDate = false, error = null)
         checkForUpdates()
     }
 
@@ -90,31 +66,18 @@ internal class UpdateController(
         if (_state.value.busy) return
         val targetChannel = channel
         val generation = ++checkGeneration
-        _state.value = _state.value.copy(
-            busy = true,
-            upToDate = false,
-            error = null,
-        )
+        _state.value = _state.value.copy(busy = true, upToDate = false, error = null)
         checkJob = scope.launch {
             try {
                 val release = loadRelease(targetChannel, installedVersion, installedVersionCode)
                 if (generation != checkGeneration || channel != targetChannel) return@launch
                 availableRelease = release
-                _state.value = _state.value.copy(
-                    busy = false,
-                    availableVersion = release?.version,
-                    upToDate = release == null,
-                    error = null,
-                )
+                _state.value = _state.value.copy(busy = false, availableVersion = release?.version, upToDate = release == null, error = null)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 if (generation != checkGeneration || channel != targetChannel) return@launch
-                _state.value = _state.value.copy(
-                    busy = false,
-                    upToDate = false,
-                    error = WarrenUpdateError.CHECK_FAILED,
-                )
+                _state.value = _state.value.copy(busy = false, upToDate = false, error = WarrenUpdateError.CHECK_FAILED)
             }
         }
     }

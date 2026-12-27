@@ -29,14 +29,7 @@ fn canonical_cidrs(cidrs: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
 
 #[cfg(any(target_os = "linux", test))]
 fn format_cidr_set(cidrs: &[Ipv4Cidr]) -> String {
-    let mut out = String::new();
-    for (i, cidr) in cidrs.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "{cidr}");
-    }
-    out
+    cidrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -52,12 +45,9 @@ pub fn nft_ruleset(iface: &str, overlay: Ipv4Cidr, cidrs: &[Ipv4Cidr]) -> Result
         return Err(Error::InvalidConfig("gateway ruleset requires at least one subnet"));
     }
     let set = format_cidr_set(&cidrs);
-    // Creating the table before deleting makes the atomic replacement idempotent on first run.
     // Match `ip saddr` in postrouting because Linux kernels < 5.5 lack `indev` in NF_INET_POST_ROUTING.
     Ok(format!(
-        "table inet warren_gw\n\
-         delete table inet warren_gw\n\
-         table inet warren_gw {{\n  \
+        "table inet warren_gw\ndelete table inet warren_gw\ntable inet warren_gw {{\n  \
            chain forward {{\n    \
              type filter hook forward priority filter - 1; policy accept;\n    \
              iifname \"{iface}\" ip daddr {{ {set} }} ct state new,established,related accept\n    \
@@ -73,22 +63,8 @@ pub fn nft_ruleset(iface: &str, overlay: Ipv4Cidr, cidrs: &[Ipv4Cidr]) -> Result
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn iptables_nat_args(iface: &str, overlay: Ipv4Cidr, dest: Ipv4Cidr) -> [String; 13] {
-    [
-        "-t".into(),
-        "nat".into(),
-        "-A".into(),
-        IPT_NAT_CHAIN.into(),
-        "-s".into(),
-        overlay.to_string(),
-        "!".into(),
-        "-o".into(),
-        iface.into(),
-        "-d".into(),
-        dest.to_string(),
-        "-j".into(),
-        "MASQUERADE".into(),
-    ]
+fn iptables_nat_args<'a>(iface: &'a str, overlay: &'a str, dest: &'a str) -> [&'a str; 13] {
+    ["-t", "nat", "-A", IPT_NAT_CHAIN, "-s", overlay, "!", "-o", iface, "-d", dest, "-j", "MASQUERADE"]
 }
 
 /// Extracts rule handles tagged with `comment "warren-gw"` from `nft -a list chain ...` output.
@@ -96,12 +72,18 @@ fn iptables_nat_args(iface: &str, overlay: Ipv4Cidr, dest: Ipv4Cidr) -> [String;
 pub fn parse_fw4_handles(output: &str) -> Vec<u64> {
     output
         .lines()
-        .filter(|line| line.contains("comment \"warren-gw\""))
-        .filter_map(|line| {
-            let (_, tail) = line.rsplit_once("# handle ")?;
-            tail.split_whitespace().next()?.parse::<u64>().ok()
-        })
+        .filter(|l| l.contains("comment \"warren-gw\""))
+        .filter_map(|l| l.rsplit_once("# handle ")?.1.split_whitespace().next()?.parse().ok())
         .collect()
+}
+
+/// Renders an nftables script deleting `old_handles` from `inet fw4 forward`.
+#[cfg(any(target_os = "linux", test))]
+pub fn fw4_clear_script(old_handles: &[u64]) -> String {
+    old_handles.iter().fold(String::new(), |mut s, h| {
+        let _ = writeln!(s, "delete rule inet fw4 forward handle {h}");
+        s
+    })
 }
 
 /// Renders an nftables script that deletes stale `warren-gw` rules in `inet fw4 forward`
@@ -115,24 +97,11 @@ pub fn fw4_update_script(iface: &str, cidrs: &[Ipv4Cidr], old_handles: &[u64]) -
         let set = format_cidr_set(&cidrs);
         let _ = writeln!(
             script,
-            "insert rule inet fw4 forward iifname \"{iface}\" ip daddr {{ {set} }} ct state new,established,related accept comment \"warren-gw\""
-        );
-        let _ = writeln!(
-            script,
-            "insert rule inet fw4 forward oifname \"{iface}\" ct state established,related accept comment \"warren-gw\""
+            "insert rule inet fw4 forward iifname \"{iface}\" ip daddr {{ {set} }} ct state new,established,related accept comment \"warren-gw\"\n\
+             insert rule inet fw4 forward oifname \"{iface}\" ct state established,related accept comment \"warren-gw\""
         );
     }
     Ok(script)
-}
-
-/// Renders an nftables script deleting `old_handles` from `inet fw4 forward`.
-#[cfg(any(target_os = "linux", test))]
-pub fn fw4_clear_script(old_handles: &[u64]) -> String {
-    let mut script = String::new();
-    for handle in old_handles {
-        let _ = writeln!(script, "delete rule inet fw4 forward handle {handle}");
-    }
-    script
 }
 
 #[cfg(target_os = "linux")]
@@ -158,13 +127,18 @@ mod sys {
         Iptables,
     }
 
-    fn nft_available() -> bool {
-        Command::new("nft")
-            .arg("--version")
+    fn cmd_ok(prog: &str, args: &[&str]) -> bool {
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+    }
+
+    fn nft_available() -> bool {
+        cmd_ok("nft", &["--version"])
     }
 
     fn run_nft_script(script: &str) -> Result<()> {
@@ -185,8 +159,7 @@ mod sys {
         if out.status.success() {
             Ok(())
         } else {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(Error::io("applying nft gateway rules")(io::Error::other(msg)))
+            Err(Error::io("applying nft gateway rules")(io::Error::other(String::from_utf8_lossy(&out.stderr).trim())))
         }
     }
 
@@ -200,19 +173,11 @@ mod sys {
     }
 
     fn clear_nft() {
-        let _ = Command::new("nft")
-            .args(["delete", "table", "inet", "warren_gw"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if let Some(output) = list_fw4_forward() {
-            let handles = parse_fw4_handles(&output);
-            if !handles.is_empty()
-                && let Err(e) = run_nft_script(&fw4_clear_script(&handles))
-            {
-                log!(Warn, "cannot clear OpenWrt fw4 gateway rules", error = e);
-            }
+        let _ = cmd_ok("nft", &["delete", "table", "inet", "warren_gw"]);
+        if let Some(handles) = list_fw4_forward().map(|o| parse_fw4_handles(&o)).filter(|h| !h.is_empty())
+            && let Err(e) = run_nft_script(&fw4_clear_script(&handles))
+        {
+            log!(Warn, "cannot clear OpenWrt fw4 gateway rules", error = e);
         }
     }
 
@@ -226,8 +191,9 @@ mod sys {
         if out.status.success() {
             Ok(())
         } else {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(Error::io(format!("iptables {}", args.join(" ")))(io::Error::other(msg)))
+            Err(Error::io(format!("iptables {}", args.join(" ")))(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim(),
+            )))
         }
     }
 
@@ -280,10 +246,10 @@ mod sys {
 
         let _ = iptables_ok(&["-t", "nat", "-N", IPT_NAT_CHAIN]);
         run_iptables(&["-t", "nat", "-F", IPT_NAT_CHAIN])?;
+        let overlay_s = overlay.to_string();
         for cidr in cidrs {
-            let args = iptables_nat_args(iface, overlay, *cidr);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_iptables(&refs)?;
+            let dest = cidr.to_string();
+            run_iptables(&iptables_nat_args(iface, &overlay_s, &dest))?;
         }
         while iptables_ok(&["-t", "nat", "-D", "POSTROUTING", "-j", IPT_NAT_CHAIN]) {}
         run_iptables(&["-t", "nat", "-I", "POSTROUTING", "1", "-j", IPT_NAT_CHAIN])?;
@@ -291,12 +257,25 @@ mod sys {
     }
 
     fn clear_iptables() {
-        while iptables_ok(&["-D", "FORWARD", "-j", IPT_FWD_CHAIN]) {}
-        let _ = iptables_ok(&["-F", IPT_FWD_CHAIN]);
-        let _ = iptables_ok(&["-X", IPT_FWD_CHAIN]);
-        while iptables_ok(&["-t", "nat", "-D", "POSTROUTING", "-j", IPT_NAT_CHAIN]) {}
-        let _ = iptables_ok(&["-t", "nat", "-F", IPT_NAT_CHAIN]);
-        let _ = iptables_ok(&["-t", "nat", "-X", IPT_NAT_CHAIN]);
+        for (tbl, hook, chain) in [(None, "FORWARD", IPT_FWD_CHAIN), (Some("nat"), "POSTROUTING", IPT_NAT_CHAIN)] {
+            let mut prefix: Vec<&str> = tbl.map_or_else(Vec::new, |t| vec!["-t", t]);
+            let base_len = prefix.len();
+            prefix.extend(["-D", hook, "-j", chain]);
+            while iptables_ok(&prefix) {}
+            for op in ["-F", "-X"] {
+                prefix.truncate(base_len);
+                prefix.extend([op, chain]);
+                let _ = iptables_ok(&prefix);
+            }
+        }
+    }
+
+    fn clear_backend(backend: Option<FirewallBackend>) {
+        match backend {
+            Some(FirewallBackend::Nft) => clear_nft(),
+            Some(FirewallBackend::Iptables) => clear_iptables(),
+            None => {}
+        }
     }
 
     fn disable_iface_forwarding(iface: &str) {
@@ -336,13 +315,11 @@ mod sys {
                 return Ok(());
             }
             validate_iface(iface)?;
-
-            if let Some(old_iface) = self.applied_iface.as_deref()
-                && old_iface != iface
+            if let Some(old) = self.applied_iface.as_deref()
+                && old != iface
             {
-                disable_iface_forwarding(old_iface);
+                disable_iface_forwarding(old);
             }
-
             if let Err(e) = wg::set_forwarding(iface, true) {
                 self.clear(Some(iface));
                 return Err(e.into());
@@ -355,66 +332,34 @@ mod sys {
                 }
                 self.enabled_global_ip_forward = true;
             }
-
             if !manage_firewall {
-                match self.backend.take() {
-                    Some(FirewallBackend::Nft) => clear_nft(),
-                    Some(FirewallBackend::Iptables) => clear_iptables(),
-                    None => {}
-                }
+                clear_backend(self.backend.take());
                 self.applied_iface = Some(iface.to_string());
                 self.applied_overlay = Some(overlay);
                 self.applied_cidrs = cidrs;
                 return Ok(());
             }
 
-            let use_nft = nft_available();
-            let attempted_backend = if use_nft { FirewallBackend::Nft } else { FirewallBackend::Iptables };
-            let firewall_result = if use_nft {
-                if self.backend == Some(FirewallBackend::Iptables) {
-                    clear_iptables();
-                }
-                nft_ruleset(iface, overlay, &cidrs).and_then(|script| {
+            let attempted = if nft_available() { FirewallBackend::Nft } else { FirewallBackend::Iptables };
+            if self.backend != Some(attempted) {
+                clear_backend(self.backend.take());
+            }
+            let firewall_result = match attempted {
+                FirewallBackend::Nft => nft_ruleset(iface, overlay, &cidrs).and_then(|script| {
                     run_nft_script(&script)?;
                     if let Some(output) = list_fw4_forward() {
-                        let old_handles = parse_fw4_handles(&output);
-                        let fw4 = fw4_update_script(iface, &cidrs, &old_handles)?;
-                        run_nft_script(&fw4)?;
+                        run_nft_script(&fw4_update_script(iface, &cidrs, &parse_fw4_handles(&output))?)?;
                     }
                     Ok(())
-                })
-            } else {
-                if self.backend == Some(FirewallBackend::Nft) {
-                    clear_nft();
-                }
-                apply_iptables(iface, overlay, &cidrs)
+                }),
+                FirewallBackend::Iptables => apply_iptables(iface, overlay, &cidrs),
             };
-
+            self.backend = Some(attempted);
             if let Err(e) = firewall_result {
-                // Never leave partial firewall rules or forwarding enabled on apply failure.
-                match attempted_backend {
-                    FirewallBackend::Nft => clear_nft(),
-                    FirewallBackend::Iptables => clear_iptables(),
-                }
-                if let Some(old_iface) = self.applied_iface.take()
-                    && old_iface != iface
-                {
-                    disable_iface_forwarding(&old_iface);
-                }
-                disable_iface_forwarding(iface);
-                if self.enabled_global_ip_forward {
-                    if let Err(err) = fs::write(IP_FORWARD_PATH, b"0\n") {
-                        log!(Warn, "cannot restore global IPv4 forwarding", error = err);
-                    }
-                    self.enabled_global_ip_forward = false;
-                }
-                self.applied_overlay = None;
-                self.applied_cidrs.clear();
-                self.backend = None;
+                // Roll back attempted firewall rules and forwarding changes cleanly.
+                self.clear(Some(iface));
                 return Err(e);
             }
-
-            self.backend = Some(attempted_backend);
             self.applied_iface = Some(iface.to_string());
             self.applied_overlay = Some(overlay);
             self.applied_cidrs = cidrs;
@@ -434,10 +379,8 @@ mod sys {
             if self.applied_iface.as_deref() != Some(iface)
                 || self.applied_overlay != Some(overlay)
                 || self.applied_cidrs != cidrs
-            {
-                return false;
-            }
-            if !sysctl_is_one(IP_FORWARD_PATH) || !sysctl_is_one(&format!("/proc/sys/net/ipv4/conf/{iface}/forwarding"))
+                || !sysctl_is_one(IP_FORWARD_PATH)
+                || !sysctl_is_one(&format!("/proc/sys/net/ipv4/conf/{iface}/forwarding"))
             {
                 return false;
             }
@@ -453,20 +396,12 @@ mod sys {
                         .ok()
                         .filter(|o| o.status.success())
                         .is_some_and(|o| {
-                            let text = String::from_utf8_lossy(&o.stdout);
-                            text.contains("chain forward")
-                                && text.contains("chain postrouting")
-                                && text.contains("ip saddr")
-                                && text.contains("masquerade")
-                                && text.contains("drop")
+                            let t = String::from_utf8_lossy(&o.stdout);
+                            ["chain forward", "chain postrouting", "ip saddr", "masquerade", "drop"]
+                                .into_iter()
+                                .all(|s| t.contains(s))
                         });
-                    if !ok {
-                        return false;
-                    }
-                    if let Some(fw4) = list_fw4_forward() {
-                        return parse_fw4_handles(&fw4).len() >= 2;
-                    }
-                    true
+                    ok && list_fw4_forward().is_none_or(|fw4| parse_fw4_handles(&fw4).len() >= 2)
                 }
                 Some(FirewallBackend::Iptables) => {
                     iptables_ok(&["-C", "FORWARD", "-j", IPT_FWD_CHAIN])
@@ -490,11 +425,7 @@ mod sys {
             if !had_state {
                 return;
             }
-            match prev_backend {
-                Some(FirewallBackend::Nft) => clear_nft(),
-                Some(FirewallBackend::Iptables) => clear_iptables(),
-                None => {}
-            }
+            clear_backend(prev_backend);
             if let Some(old) = prev_iface.as_deref() {
                 disable_iface_forwarding(old);
             }
@@ -540,29 +471,17 @@ mod sys {
 
     impl GatewayState {
         #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "matches Linux GatewayState API")]
-        pub fn apply(
-            &mut self,
-            _iface: &str,
-            _overlay: Ipv4Cidr,
-            _active_cidrs: &[Ipv4Cidr],
-            _manage_firewall: bool,
-        ) -> Result<()> {
+        pub fn apply(&mut self, _: &str, _: Ipv4Cidr, _: &[Ipv4Cidr], _: bool) -> Result<()> {
             Ok(())
         }
 
         #[expect(clippy::unused_self, reason = "matches Linux GatewayState API")]
-        pub fn intact(
-            &self,
-            _iface: &str,
-            _overlay: Ipv4Cidr,
-            active_cidrs: &[Ipv4Cidr],
-            _manage_firewall: bool,
-        ) -> bool {
+        pub fn intact(&self, _: &str, _: Ipv4Cidr, active_cidrs: &[Ipv4Cidr], _: bool) -> bool {
             active_cidrs.is_empty()
         }
 
         #[expect(clippy::unused_self, reason = "matches Linux GatewayState API")]
-        pub fn clear(&mut self, _iface: Option<&str>) {}
+        pub fn clear(&mut self, _: Option<&str>) {}
     }
 
     pub fn cleanup_residual() {}
@@ -575,43 +494,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_interface_names() {
+    fn validates_interface_names_and_renders_firewall_rules() {
         for ok in ["warren0", "wg_gw-1.2", "a", "0123456789abcde"] {
             assert!(validate_iface(ok).is_ok(), "{ok}");
         }
         for bad in ["", "0123456789abcdef", "warren0\"", "warren 0", "warren;drop", "eth0\n"] {
             assert!(validate_iface(bad).is_err(), "{bad:?}");
         }
-    }
 
-    #[test]
-    fn renders_nft_ruleset_with_multiple_cidrs_drop_and_masquerade() {
         let overlay = Ipv4Cidr::parse_overlay_network("10.77.0.5/16").unwrap();
         let cidrs = vec!["192.168.10.0/24".parse().unwrap(), "172.16.0.0/20".parse().unwrap()];
         let script = nft_ruleset("warren0", overlay, &cidrs).unwrap();
-        assert!(script.starts_with("table inet warren_gw\ndelete table inet warren_gw\n"));
-        assert!(script.contains("type filter hook forward priority filter - 1; policy accept;"));
-        assert!(script.contains(
-            "iifname \"warren0\" ip daddr { 172.16.0.0/20, 192.168.10.0/24 } ct state new,established,related accept"
-        ));
-        assert!(script.contains("oifname \"warren0\" ct state established,related accept"));
-        assert!(script.contains("iifname \"warren0\" drop"));
-        assert!(script.contains("type nat hook postrouting priority srcnat; policy accept;"));
+        for needle in [
+            "table inet warren_gw\ndelete table inet warren_gw\n",
+            "type filter hook forward priority filter - 1; policy accept;",
+            "iifname \"warren0\" ip daddr { 172.16.0.0/20, 192.168.10.0/24 } ct state new,established,related accept",
+            "oifname \"warren0\" ct state established,related accept",
+            "iifname \"warren0\" drop",
+            "type nat hook postrouting priority srcnat; policy accept;",
+        ] {
+            assert!(script.contains(needle), "missing {needle}");
+        }
         let postrouting = script.split("chain postrouting").nth(1).unwrap();
         assert!(postrouting.contains(
             "ip saddr 10.77.0.0/16 oifname != \"warren0\" ip daddr { 172.16.0.0/20, 192.168.10.0/24 } masquerade"
         ));
         assert!(!postrouting.contains("iifname"));
+        assert!(nft_ruleset("warren0", overlay, &[]).is_err() && nft_ruleset("bad\"iface", overlay, &cidrs).is_err());
 
-        assert!(nft_ruleset("warren0", overlay, &[]).is_err());
-        assert!(nft_ruleset("bad\"iface", overlay, &cidrs).is_err());
-    }
-
-    #[test]
-    fn iptables_nat_args_match_overlay_source_without_input_iface() {
-        let overlay = Ipv4Cidr::parse_overlay_network("10.77.0.5/16").unwrap();
-        let dest: Ipv4Cidr = "192.168.10.0/24".parse().unwrap();
-        let args = iptables_nat_args("warren0", overlay, dest);
+        let args = iptables_nat_args("warren0", "10.77.0.0/16", "192.168.10.0/24");
         assert_eq!(
             args,
             [
@@ -627,40 +538,30 @@ mod tests {
                 "-d",
                 "192.168.10.0/24",
                 "-j",
-                "MASQUERADE",
+                "MASQUERADE"
             ]
         );
-        assert!(!args.iter().any(|arg| arg == "-i"));
-    }
+        assert!(!args.contains(&"-i"));
 
-    #[test]
-    fn parses_openwrt_fw4_handles_and_builds_update_script() {
-        let sample = "\
-table inet fw4 {
-\tchain forward { # handle 3
-\t\ttype filter hook forward priority filter; policy drop;
-\t\tiifname \"warren0\" ip daddr { 192.168.10.0/24 } ct state established,related,new accept comment \"warren-gw\" # handle 42
-\t\toifname \"warren0\" ct state established,related accept comment \"warren-gw\" # handle 43
-\t\tct state established,related accept # handle 14
-\t\tiifname \"warren0\" jump forward_warren comment \"!fw4: Handle warren\" # handle 25
-\t}
-}
-";
+        let sample = "table inet fw4 {\n\tchain forward { # handle 3\n\
+            \t\tiifname \"warren0\" ip daddr { 192.168.10.0/24 } ct state established,related,new accept comment \"warren-gw\" # handle 42\n\
+            \t\toifname \"warren0\" ct state established,related accept comment \"warren-gw\" # handle 43\n\
+            \t\tct state established,related accept # handle 14\n\
+            \t\tiifname \"warren0\" jump forward_warren comment \"!fw4: Handle warren\" # handle 25\n\t}\n}\n";
         let handles = parse_fw4_handles(sample);
-        assert_eq!(handles, vec![42, 43]);
-
-        let cidrs = vec!["192.168.10.0/24".parse().unwrap()];
-        let update = fw4_update_script("warren0", &cidrs, &handles).unwrap();
-        assert!(update.contains("delete rule inet fw4 forward handle 42\n"));
-        assert!(update.contains("delete rule inet fw4 forward handle 43\n"));
-        assert!(update.contains(
-            "insert rule inet fw4 forward iifname \"warren0\" ip daddr { 192.168.10.0/24 } ct state new,established,related accept comment \"warren-gw\"\n"
-        ));
-        assert!(update.contains(
-            "insert rule inet fw4 forward oifname \"warren0\" ct state established,related accept comment \"warren-gw\"\n"
-        ));
-
-        let clear = fw4_clear_script(&handles);
-        assert_eq!(clear, "delete rule inet fw4 forward handle 42\ndelete rule inet fw4 forward handle 43\n");
+        assert_eq!(handles, [42, 43]);
+        let update = fw4_update_script("warren0", &["192.168.10.0/24".parse().unwrap()], &handles).unwrap();
+        for needle in [
+            "delete rule inet fw4 forward handle 42\n",
+            "delete rule inet fw4 forward handle 43\n",
+            "insert rule inet fw4 forward iifname \"warren0\" ip daddr { 192.168.10.0/24 } ct state new,established,related accept comment \"warren-gw\"\n",
+            "insert rule inet fw4 forward oifname \"warren0\" ct state established,related accept comment \"warren-gw\"\n",
+        ] {
+            assert!(update.contains(needle));
+        }
+        assert_eq!(
+            fw4_clear_script(&handles),
+            "delete rule inet fw4 forward handle 42\ndelete rule inet fw4 forward handle 43\n"
+        );
     }
 }

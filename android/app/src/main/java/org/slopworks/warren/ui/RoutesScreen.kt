@@ -55,6 +55,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
+import org.slopworks.warren.vpn.DnsRuleStatus
+import org.slopworks.warren.vpn.ExternalRouteStatus
+import org.slopworks.warren.vpn.PeerPath
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -71,11 +74,12 @@ internal fun RoutesScreen(
     val peers = ready?.peers.orEmpty()
     val externalRoutes = ready?.externalRoutes.orEmpty()
     val dns = ready?.dns?.takeIf { it.hasContent }
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val activeTile = colors.primary.copy(alpha = if (dark) 0.18f else 0.14f)
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(routes) {
-        if (routes != WarrenRoutes.Loading && peers.none { it.id == expandedId && it.path != WarrenPath.UNAVAILABLE }) {
-            expandedId = null
-        }
+        if (routes != WarrenRoutes.Loading && peers.none { it.id == expandedId }) expandedId = null
     }
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         BackBar(onBack)
@@ -92,66 +96,89 @@ internal fun RoutesScreen(
             }
             item {
                 PreferenceToggleCard(
-                    title = stringResource(R.string.warren_ui_accept_external_routes),
-                    description = stringResource(R.string.warren_ui_accept_external_routes_detail),
-                    checked = acceptExternalRoutes,
-                    onCheckedChange = { enabled ->
-                        onAction(if (enabled) WarrenAction.ENABLE_EXTERNAL_ROUTES else WarrenAction.DISABLE_EXTERNAL_ROUTES)
-                    },
-                )
+                    stringResource(R.string.warren_ui_accept_external_routes),
+                    stringResource(R.string.warren_ui_accept_external_routes_detail),
+                    acceptExternalRoutes,
+                ) { onAction(if (it) WarrenAction.ENABLE_EXTERNAL_ROUTES else WarrenAction.DISABLE_EXTERNAL_ROUTES) }
             }
             item {
                 PreferenceToggleCard(
-                    title = stringResource(R.string.warren_ui_accept_dns),
-                    description = stringResource(R.string.warren_ui_accept_dns_detail),
-                    checked = acceptDns,
-                    onCheckedChange = { enabled ->
-                        onAction(if (enabled) WarrenAction.ENABLE_DNS else WarrenAction.DISABLE_DNS)
-                    },
-                )
+                    stringResource(R.string.warren_ui_accept_dns),
+                    stringResource(R.string.warren_ui_accept_dns_detail),
+                    acceptDns,
+                ) { onAction(if (it) WarrenAction.ENABLE_DNS else WarrenAction.DISABLE_DNS) }
             }
             if (dns != null) {
-                item {
-                    SectionHeading(stringResource(R.string.warren_ui_private_dns))
-                }
+                item { SectionHeading(stringResource(R.string.warren_ui_private_dns)) }
                 val hasDomain = dns.domain != null
-                val totalDnsItems = (if (hasDomain) 1 else 0) + dns.rules.size
+                val lastDnsIndex = (if (hasDomain) 1 else 0) + dns.rules.size - 1
                 if (hasDomain) {
                     item(key = "dns:domain") {
-                        val top = 26.dp
-                        val bottom = if (totalDnsItems == 1) 26.dp else 7.dp
-                        DnsDomainCard(
-                            domain = dns.domain,
-                            active = dns.active,
-                            shape = RoundedCornerShape(top, top, bottom, bottom),
+                        RouteItemCard(
+                            icon = R.drawable.warren_ui_internet,
+                            tileColor = if (dns.active) activeTile else colors.surfaceContainerHigh,
+                            iconTint = if (dns.active) colors.primary else colors.onSurfaceVariant,
+                            title = dns.domain,
+                            subtitle = stringResource(R.string.warren_ui_dns_internal_domain),
+                            statusText = stringResource(if (dns.active) R.string.warren_ui_route_active else R.string.warren_ui_route_opted_out),
+                            statusColor = if (dns.active) colors.primary else colors.onSurfaceVariant,
+                            shape = groupedShape(0, lastDnsIndex),
                         )
                     }
                 }
-                itemsIndexed(dns.rules, key = { _, rule -> "dns:${rule.id}" }) { index, rule ->
-                    val globalIndex = index + if (hasDomain) 1 else 0
-                    val top = if (globalIndex == 0) 26.dp else 7.dp
-                    val bottom = if (globalIndex == totalDnsItems - 1) 26.dp else 7.dp
-                    DnsRuleCard(rule, RoundedCornerShape(top, top, bottom, bottom))
+                itemsIndexed(dns.rules, key = { _, rule -> "dns:${rule.domain}" }) { index, rule ->
+                    val active = rule.status == DnsRuleStatus.ACTIVE
+                    val ns = rule.nameservers.joinToString(", ")
+                    RouteItemCard(
+                        icon = R.drawable.warren_ui_internet,
+                        tileColor = if (active) activeTile else colors.surfaceContainerHigh,
+                        iconTint = if (active) colors.primary else colors.onSurfaceVariant,
+                        title = rule.label ?: rule.domain,
+                        subtitle = if (rule.label != null) stringResource(R.string.warren_ui_route_detail, rule.domain, ns) else ns,
+                        statusText = stringResource(if (active) R.string.warren_ui_route_active else R.string.warren_ui_route_opted_out),
+                        statusColor = if (active) colors.primary else colors.onSurfaceVariant,
+                        shape = groupedShape(index + if (hasDomain) 1 else 0, lastDnsIndex),
+                    )
                 }
                 if (dns.active) {
                     item(key = "dns:strict-note") {
                         Text(
                             stringResource(R.string.warren_ui_dns_private_dns_note),
-                            Modifier.padding(start = 5.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+                            color = colors.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
             }
             if (externalRoutes.isNotEmpty()) {
-                item {
-                    SectionHeading(stringResource(R.string.warren_ui_external_routes))
-                }
-                itemsIndexed(externalRoutes, key = { _, route -> "ext:${route.id}" }) { index, route ->
-                    val top = if (index == 0) 26.dp else 7.dp
-                    val bottom = if (index == externalRoutes.lastIndex) 26.dp else 7.dp
-                    ExternalRouteCard(route, RoundedCornerShape(top, top, bottom, bottom))
+                item { SectionHeading(stringResource(R.string.warren_ui_external_routes)) }
+                itemsIndexed(externalRoutes, key = { _, route -> "ext:${route.gatewayIp}/${route.cidr}" }) { index, route ->
+                    val (tileColor, iconTint, statusColor) = when (route.status) {
+                        ExternalRouteStatus.ACTIVE -> Triple(activeTile, colors.primary, colors.primary)
+                        ExternalRouteStatus.OPTED_OUT -> Triple(colors.surfaceContainerHigh, colors.onSurfaceVariant, colors.onSurfaceVariant)
+                        ExternalRouteStatus.LOCAL_CONFLICT -> Triple(colors.errorContainer, colors.onErrorContainer, colors.error)
+                    }
+                    val gw = route.gatewayName?.let { stringResource(R.string.warren_ui_external_route_gateway_named, it, route.gatewayIp) } ?: route.gatewayIp
+                    val via = stringResource(R.string.warren_ui_external_route_via, gw)
+                    val statusText = when (route.status) {
+                        ExternalRouteStatus.ACTIVE -> {
+                            val e2ee = stringResource(R.string.warren_ui_e2ee_path, stringResource(pathLabelRes(route.direct, route.wifi, encrypted = true)))
+                            stringResource(R.string.warren_ui_route_detail, stringResource(R.string.warren_ui_route_active), e2ee)
+                        }
+                        ExternalRouteStatus.OPTED_OUT -> stringResource(R.string.warren_ui_route_opted_out)
+                        ExternalRouteStatus.LOCAL_CONFLICT -> stringResource(R.string.warren_ui_external_route_conflict)
+                    }
+                    RouteItemCard(
+                        icon = R.drawable.warren_ui_lan,
+                        tileColor = tileColor,
+                        iconTint = iconTint,
+                        title = route.label ?: route.cidr,
+                        subtitle = if (route.label != null) stringResource(R.string.warren_ui_route_detail, route.cidr, via) else via,
+                        statusText = statusText,
+                        statusColor = statusColor,
+                        shape = groupedShape(index, externalRoutes.lastIndex),
+                    )
                 }
             }
             if (peers.isEmpty() && externalRoutes.isEmpty() && dns == null) {
@@ -164,27 +191,28 @@ internal fun RoutesScreen(
                     Text(
                         stringResource(message),
                         Modifier.padding(start = 5.dp, end = 5.dp, top = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
                     )
                 }
             } else if (peers.isNotEmpty() && (externalRoutes.isNotEmpty() || dns != null)) {
-                item {
-                    SectionHeading(stringResource(R.string.warren_ui_devices))
-                }
+                item { SectionHeading(stringResource(R.string.warren_ui_devices)) }
             }
             itemsIndexed(peers, key = { _, peer -> peer.id }) { index, peer ->
-                val top = if (index == 0) 26.dp else 7.dp
-                val bottom = if (index == peers.lastIndex) 26.dp else 7.dp
-                val expanded = peer.id == expandedId && peer.path != WarrenPath.UNAVAILABLE
-                PeerCard(peer, expanded, RoundedCornerShape(top, top, bottom, bottom)) {
+                val expanded = peer.id == expandedId
+                PeerCard(peer, expanded, groupedShape(index, peers.lastIndex)) {
                     expandedId = if (expanded) null else peer.id
                 }
             }
-            item {
-                Box(Modifier.height(16.dp))
-            }
+            item { Box(Modifier.height(16.dp)) }
         }
     }
+}
+
+private fun pathLabelRes(direct: Boolean, wifi: Boolean, encrypted: Boolean): Int = when {
+    direct && wifi -> R.string.warren_ui_direct_wifi
+    direct -> R.string.warren_ui_direct
+    encrypted -> R.string.warren_ui_blind_relay
+    else -> R.string.warren_ui_relay
 }
 
 @Composable
@@ -207,9 +235,7 @@ private fun PreferenceToggleCard(
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(24.dp)
     Surface(
-        modifier = Modifier.fillMaxWidth()
-            .padding(bottom = 6.dp)
-            .clip(shape)
+        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp).clip(shape)
             .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
         shape = shape,
         color = colors.surfaceContainer,
@@ -222,149 +248,34 @@ private fun PreferenceToggleCard(
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    description,
-                    color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Text(description, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
-            Switch(
-                checked = checked,
-                onCheckedChange = null,
-                modifier = Modifier.clearAndSetSemantics {},
-            )
+            Switch(checked = checked, onCheckedChange = null, modifier = Modifier.clearAndSetSemantics {})
         }
     }
 }
 
 @Composable
-private fun DnsDomainCard(domain: String, active: Boolean, shape: Shape) {
+private fun RouteItemCard(
+    icon: Int,
+    tileColor: Color,
+    iconTint: Color,
+    title: String,
+    subtitle: String,
+    statusText: String,
+    statusColor: Color,
+    shape: Shape,
+) {
     val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
-    val (tileColor, iconTint) = if (active) {
-        colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) to colors.primary
-    } else {
-        colors.surfaceContainerHigh to colors.onSurfaceVariant
-    }
-    val statusText = stringResource(if (active) R.string.warren_ui_dns_active else R.string.warren_ui_dns_opted_out)
-    val statusColor = if (active) colors.primary else colors.onSurfaceVariant
     Surface(shape = shape, color = colors.surfaceContainer, contentColor = colors.onSurface) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Surface(shape = RoundedCornerShape(13.dp), color = tileColor, contentColor = iconTint) {
-                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
-                    WarrenIcon(R.drawable.warren_ui_internet, Modifier.size(21.dp))
-                }
-            }
+            IconTile(icon, tileColor, iconTint)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(domain, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    stringResource(R.string.warren_ui_dns_internal_domain),
-                    color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DnsRuleCard(rule: WarrenDnsRule, shape: Shape) {
-    val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
-    val active = rule.status == WarrenDnsStatus.ACTIVE
-    val (tileColor, iconTint) = if (active) {
-        colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) to colors.primary
-    } else {
-        colors.surfaceContainerHigh to colors.onSurfaceVariant
-    }
-    val subtitle = if (rule.label != null) {
-        stringResource(R.string.warren_ui_route_detail, rule.domain, rule.nameservers)
-    } else {
-        rule.nameservers
-    }
-    val statusText = stringResource(if (active) R.string.warren_ui_dns_active else R.string.warren_ui_dns_opted_out)
-    val statusColor = if (active) colors.primary else colors.onSurfaceVariant
-    Surface(shape = shape, color = colors.surfaceContainer, contentColor = colors.onSurface) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Surface(shape = RoundedCornerShape(13.dp), color = tileColor, contentColor = iconTint) {
-                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
-                    WarrenIcon(R.drawable.warren_ui_internet, Modifier.size(21.dp))
-                }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(rule.label ?: rule.domain, style = MaterialTheme.typography.titleMedium)
-                Text(subtitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExternalRouteCard(route: WarrenExternalRoute, shape: Shape) {
-    val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
-    val (tileColor, iconTint) = when (route.status) {
-        WarrenExternalRouteStatus.ACTIVE ->
-            colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) to colors.primary
-        WarrenExternalRouteStatus.OPTED_OUT ->
-            colors.surfaceContainerHigh to colors.onSurfaceVariant
-        WarrenExternalRouteStatus.LOCAL_CONFLICT ->
-            colors.errorContainer to colors.onErrorContainer
-    }
-    val gatewayDisplay = if (route.gatewayName != null) {
-        stringResource(R.string.warren_ui_external_route_gateway_named, route.gatewayName, route.gatewayAddress)
-    } else {
-        route.gatewayAddress
-    }
-    val viaGateway = stringResource(R.string.warren_ui_external_route_via, gatewayDisplay)
-    val subtitle = if (route.label != null) {
-        stringResource(R.string.warren_ui_route_detail, route.cidr, viaGateway)
-    } else {
-        viaGateway
-    }
-    val pathRes = when (route.path) {
-        WarrenPath.DIRECT -> R.string.warren_ui_direct
-        WarrenPath.DIRECT_WIFI -> R.string.warren_ui_direct_wifi
-        WarrenPath.RELAY -> R.string.warren_ui_blind_relay
-        WarrenPath.UNAVAILABLE -> R.string.warren_ui_path_unavailable
-    }
-    val statusText = when (route.status) {
-        WarrenExternalRouteStatus.ACTIVE -> {
-            val e2eePath = stringResource(R.string.warren_ui_e2ee_path, stringResource(pathRes))
-            stringResource(R.string.warren_ui_route_detail, stringResource(R.string.warren_ui_external_route_active), e2eePath)
-        }
-        WarrenExternalRouteStatus.OPTED_OUT -> stringResource(R.string.warren_ui_external_route_opted_out)
-        WarrenExternalRouteStatus.LOCAL_CONFLICT -> stringResource(R.string.warren_ui_external_route_conflict)
-    }
-    val statusColor = when (route.status) {
-        WarrenExternalRouteStatus.ACTIVE -> colors.primary
-        WarrenExternalRouteStatus.OPTED_OUT -> colors.onSurfaceVariant
-        WarrenExternalRouteStatus.LOCAL_CONFLICT -> colors.error
-    }
-
-    Surface(shape = shape, color = colors.surfaceContainer, contentColor = colors.onSurface) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Surface(shape = RoundedCornerShape(13.dp), color = tileColor, contentColor = iconTint) {
-                Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
-                    WarrenIcon(R.drawable.warren_ui_lan, Modifier.size(21.dp))
-                }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(route.label ?: route.cidr, style = MaterialTheme.typography.titleMedium)
+                Text(title, style = MaterialTheme.typography.titleMedium)
                 Text(subtitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall)
             }
@@ -376,30 +287,46 @@ internal fun expandedPeerFill(colors: ColorScheme, dark: Boolean): Color =
     lerp(colors.surfaceContainerHigh, colors.primary, if (dark) 0.08f else 0.06f)
 
 @Composable
-private fun PeerCard(peer: WarrenPeer, expanded: Boolean, shape: Shape, onToggle: () -> Unit) {
+private fun PeerCard(peer: PeerPath, expanded: Boolean, shape: Shape, onToggle: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val dark = isSystemInDarkTheme()
     val fill = if (expanded) expandedPeerFill(colors, dark) else colors.surfaceContainer
     val border = if (expanded) BorderStroke(1.dp, colors.primary.copy(alpha = if (dark) 0.28f else 0.24f)) else null
-    val canExpand = peer.path != WarrenPath.UNAVAILABLE
+    val description = stringResource(if (expanded) R.string.warren_ui_expanded else R.string.warren_ui_collapsed)
     Surface(shape = shape, color = fill, contentColor = colors.onSurface, border = border) {
         Column {
-            if (canExpand) {
-                val description = stringResource(if (expanded) R.string.warren_ui_expanded else R.string.warren_ui_collapsed)
-                Surface(
-                    onClick = onToggle,
-                    modifier = Modifier.semantics { stateDescription = description },
-                    color = Color.Transparent,
-                    contentColor = colors.onSurface,
+            Surface(
+                onClick = onToggle,
+                modifier = Modifier.semantics { stateDescription = description },
+                color = Color.Transparent,
+                contentColor = colors.onSurface,
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    PeerHeader(peer, expanded)
+                    val tile = if (expanded) colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) else colors.surfaceContainerHigh
+                    IconTile(R.drawable.warren_ui_storage, tile, if (expanded) colors.primary else colors.onSurfaceVariant)
+                    Column(Modifier.weight(1f)) {
+                        Text(peer.name ?: peer.address, style = MaterialTheme.typography.titleMedium)
+                        peer.hostname?.let { Text(it, color = colors.primary, style = MaterialTheme.typography.bodySmall) }
+                        val base = stringResource(pathLabelRes(peer.direct, peer.wifi, peer.encrypted))
+                        val path = if (peer.encrypted) stringResource(R.string.warren_ui_e2ee_path, base) else base
+                        val detail = if (peer.name == null) path else stringResource(R.string.warren_ui_route_detail, peer.address, path)
+                        Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    }
+                    val angle by animateFloatAsState(if (expanded) 180f else 0f, label = "Route chevron")
+                    WarrenIcon(
+                        R.drawable.warren_ui_expand,
+                        Modifier.size(22.dp).rotate(angle),
+                        tint = if (expanded) colors.primary else colors.onSurfaceVariant,
+                    )
                 }
-            } else {
-                PeerHeader(peer, expanded = false)
             }
             if (expanded) {
                 Box(Modifier.fillMaxWidth().padding(bottom = 12.dp), contentAlignment = Alignment.Center) {
-                    PathDiagram(peer.path)
+                    PathDiagram(relay = !peer.direct)
                 }
             }
         }
@@ -407,49 +334,7 @@ private fun PeerCard(peer: WarrenPeer, expanded: Boolean, shape: Shape, onToggle
 }
 
 @Composable
-private fun PeerHeader(peer: WarrenPeer, expanded: Boolean) {
-    val colors = MaterialTheme.colorScheme
-    val dark = isSystemInDarkTheme()
-    val subtitle = when (peer.path) {
-        WarrenPath.DIRECT -> R.string.warren_ui_direct
-        WarrenPath.DIRECT_WIFI -> R.string.warren_ui_direct_wifi
-        WarrenPath.RELAY -> if (peer.encrypted) R.string.warren_ui_blind_relay else R.string.warren_ui_relay
-        WarrenPath.UNAVAILABLE -> R.string.warren_ui_path_unavailable
-    }
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        val tile = if (expanded) colors.primary.copy(alpha = if (dark) 0.18f else 0.14f) else colors.surfaceContainerHigh
-        Surface(shape = RoundedCornerShape(13.dp), color = tile, contentColor = if (expanded) colors.primary else colors.onSurfaceVariant) {
-            Box(Modifier.size(37.dp), contentAlignment = Alignment.Center) {
-                WarrenIcon(R.drawable.warren_ui_storage, Modifier.size(21.dp))
-            }
-        }
-        Column(Modifier.weight(1f)) {
-            Text(peer.name ?: peer.address, style = MaterialTheme.typography.titleMedium)
-            if (peer.hostname != null) {
-                Text(peer.hostname, color = colors.primary, style = MaterialTheme.typography.bodySmall)
-            }
-            val path = if (peer.encrypted) stringResource(R.string.warren_ui_e2ee_path, stringResource(subtitle)) else stringResource(subtitle)
-            val detail = if (peer.name == null) path else stringResource(R.string.warren_ui_route_detail, peer.address, path)
-            Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-        }
-        if (peer.path != WarrenPath.UNAVAILABLE) {
-            val angle by animateFloatAsState(if (expanded) 180f else 0f, label = "Route chevron")
-            WarrenIcon(
-                R.drawable.warren_ui_expand,
-                Modifier.size(22.dp).rotate(angle),
-                tint = if (expanded) colors.primary else colors.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun PathDiagram(path: WarrenPath) {
-    val relay = path == WarrenPath.RELAY
+private fun PathDiagram(relay: Boolean) {
     val colors = MaterialTheme.colorScheme
     val live = colors.primary
     val dark = isSystemInDarkTheme()
@@ -480,18 +365,12 @@ private fun PathDiagram(path: WarrenPath) {
             drawCircle(colors.primary, 5.1.dp.toPx(), dot)
             drawCircle(packet, 3.8.dp.toPx(), dot)
         }
-        RouteNode(
-            R.drawable.warren_ui_cloud, active = relay, shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.align(Alignment.TopCenter).offset(y = 8.dp).size(36.dp), small = true,
-        )
-        RouteNode(
-            R.drawable.warren_ui_phone, active = true, shape = RoundedCornerShape(15.dp),
-            modifier = Modifier.diagramEndpoint(0.15f).offset(y = 98.dp).size(43.dp),
-        )
-        RouteNode(
-            R.drawable.warren_ui_storage, active = true, shape = PeerNodeShape,
-            modifier = Modifier.diagramEndpoint(0.85f).offset(y = 98.dp).size(43.dp),
-        )
+        RouteNode(R.drawable.warren_ui_cloud, active = relay, RoundedCornerShape(12.dp),
+            Modifier.align(Alignment.TopCenter).offset(y = 8.dp).size(36.dp), small = true)
+        RouteNode(R.drawable.warren_ui_phone, active = true, RoundedCornerShape(15.dp),
+            Modifier.diagramEndpoint(0.15f).offset(y = 98.dp).size(43.dp))
+        RouteNode(R.drawable.warren_ui_storage, active = true, PeerNodeShape,
+            Modifier.diagramEndpoint(0.85f).offset(y = 98.dp).size(43.dp))
     }
 }
 
@@ -503,7 +382,6 @@ private fun Modifier.diagramEndpoint(fraction: Float) = layout { measurable, con
 }
 
 private val PeerNodeShape = GenericShape { size, _ ->
-    // A rounded eight-lobed node distinguishes the peer from the phone and the relay.
     repeat(48) { step ->
         val angle = step * 2 * PI / 48
         val radius = 0.455 + 0.043 * cos(8 * angle)

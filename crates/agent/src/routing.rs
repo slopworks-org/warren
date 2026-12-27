@@ -78,66 +78,25 @@ pub fn parse_fwmark(s: &str) -> Result<u32> {
 
 #[cfg(any(target_os = "linux", test))]
 fn encode_fwmark(mark: u32) -> String {
-    if mark == 0 { "0\n".to_string() } else { format!("0x{mark:x}\n") }
-}
-
-fn parse_flag(text: &str) -> Option<bool> {
-    match text.strip_suffix('\n').unwrap_or(text) {
-        "on" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn encode_flag(enabled: bool) -> &'static [u8] {
-    if enabled { b"on\n" } else { b"off\n" }
-}
-
-fn read_flag_at(dir: &File, name: &CStr, require_root: bool) -> Option<bool> {
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = state::open_at(dir, name, flags, 0).ok()?;
-    if require_root {
-        check_root_file(&file).ok()?;
-    } else if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(9).read_to_string(&mut text).ok()?;
-    parse_flag(&text)
+    if mark == 0 { "0\n".into() } else { format!("0x{mark:x}\n") }
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn read_fwmark_at(dir: &File, require_root: bool) -> Option<u32> {
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = state::open_at(dir, FWMARK_NAME, flags, 0).ok()?;
-    if require_root {
-        check_root_file(&file).ok()?;
-    } else if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(33).read_to_string(&mut text).ok()?;
-    if text.len() > 32 {
-        return None;
-    }
-    parse_fwmark(&text).ok()
+    state::read_policy_at(dir, FWMARK_NAME, 32, require_root).and_then(|s| parse_fwmark(&s).ok())
 }
 
 fn read_policy_at(dir: &File, require_root: bool, is_openwrt: bool) -> RoutingPolicy {
     let defaults = RoutingPolicy::defaults(is_openwrt);
-    let accept_routes = read_flag_at(dir, ACCEPT_ROUTES_NAME, require_root).unwrap_or(defaults.accept_routes);
+    let accept_routes = state::read_flag_at(dir, ACCEPT_ROUTES_NAME, require_root).unwrap_or(defaults.accept_routes);
     #[cfg(target_os = "linux")]
-    let gateway = read_flag_at(dir, GATEWAY_NAME, require_root).unwrap_or(defaults.gateway);
+    let (gateway, manage_firewall, fwmark) = (
+        state::read_flag_at(dir, GATEWAY_NAME, require_root).unwrap_or(defaults.gateway),
+        state::read_flag_at(dir, MANAGE_FIREWALL_NAME, require_root).unwrap_or(defaults.manage_firewall),
+        read_fwmark_at(dir, require_root).unwrap_or(defaults.fwmark),
+    );
     #[cfg(not(target_os = "linux"))]
-    let gateway = false;
-    #[cfg(target_os = "linux")]
-    let manage_firewall = read_flag_at(dir, MANAGE_FIREWALL_NAME, require_root).unwrap_or(defaults.manage_firewall);
-    #[cfg(not(target_os = "linux"))]
-    let manage_firewall = false;
-    #[cfg(target_os = "linux")]
-    let fwmark = read_fwmark_at(dir, require_root).unwrap_or(defaults.fwmark);
-    #[cfg(not(target_os = "linux"))]
-    let fwmark = 0;
+    let (gateway, manage_firewall, fwmark) = (false, false, 0);
     RoutingPolicy { gateway, accept_routes, manage_firewall, fwmark }
 }
 
@@ -183,14 +142,14 @@ pub fn store(
     let dir = open_policy_dir(paths, true)?;
     let _guard = lock(&policy_lock_path(&dir)?)?;
     if let Some(enabled) = gateway {
-        state::write_at(&dir, GATEWAY_NAME, encode_flag(enabled), 0o644)?;
+        state::write_at(&dir, GATEWAY_NAME, state::flag_bytes(enabled), 0o644)?;
     }
     if let Some(enabled) = accept_routes {
-        state::write_at(&dir, ACCEPT_ROUTES_NAME, encode_flag(enabled), 0o644)?;
+        state::write_at(&dir, ACCEPT_ROUTES_NAME, state::flag_bytes(enabled), 0o644)?;
     }
     #[cfg(target_os = "linux")]
     if let Some(enabled) = manage_firewall {
-        state::write_at(&dir, MANAGE_FIREWALL_NAME, encode_flag(enabled), 0o644)?;
+        state::write_at(&dir, MANAGE_FIREWALL_NAME, state::flag_bytes(enabled), 0o644)?;
     }
     #[cfg(target_os = "linux")]
     if let Some(mark) = fwmark {
@@ -472,35 +431,37 @@ fn print_policy(policy: RoutingPolicy) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
     use crate::update_files::open_dir;
     use std::fs;
     use warren_proto::{PeerConfig, PeerRoute, RelayConfig, codec};
 
     #[test]
     fn parse_and_encode_fwmark_values() {
-        assert_eq!(parse_fwmark("0").unwrap(), 0);
-        assert_eq!(parse_fwmark("off").unwrap(), 0);
-        assert_eq!(parse_fwmark("OFF").unwrap(), 0);
-        assert_eq!(parse_fwmark("none").unwrap(), 0);
-        assert_eq!(parse_fwmark("None").unwrap(), 0);
-        assert_eq!(parse_fwmark("42").unwrap(), 42);
-        assert_eq!(parse_fwmark("2097152").unwrap(), 0x0020_0000);
-        assert_eq!(parse_fwmark("0x200000").unwrap(), 0x0020_0000);
-        assert_eq!(parse_fwmark("0X200000").unwrap(), 0x0020_0000);
-        assert_eq!(parse_fwmark("0x0").unwrap(), 0);
-        assert_eq!(parse_fwmark("0xffffffff").unwrap(), u32::MAX);
-        assert_eq!(parse_fwmark(" 0x10 \n").unwrap(), 16);
-
-        assert_eq!(encode_fwmark(0), "0\n");
-        assert_eq!(encode_fwmark(0x0020_0000), "0x200000\n");
-
+        for (raw, want) in [
+            ("0", 0),
+            ("off", 0),
+            ("OFF", 0),
+            ("none", 0),
+            ("None", 0),
+            ("42", 42),
+            ("2097152", 0x0020_0000),
+            ("0x200000", 0x0020_0000),
+            ("0X200000", 0x0020_0000),
+            ("0x0", 0),
+            ("0xffffffff", u32::MAX),
+            (" 0x10 \n", 16),
+        ] {
+            assert_eq!(parse_fwmark(raw).unwrap(), want);
+        }
+        assert_eq!((encode_fwmark(0), encode_fwmark(0x0020_0000)), ("0\n".into(), "0x200000\n".into()));
         for invalid in ["", " ", "0x", "0X", "-1", "+1", "0x+1", "0x100000000", "4294967296", "xyz", "on"] {
             assert!(parse_fwmark(invalid).is_err(), "expected error for {invalid:?}");
         }
     }
 
     #[test]
-    fn defaults_distinguish_desktop_and_openwrt() {
+    fn defaults_and_policy_flag_files() {
         assert_eq!(
             RoutingPolicy::defaults_for(true, false),
             RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: true, fwmark: 0 }
@@ -513,143 +474,110 @@ mod tests {
             RoutingPolicy::defaults_for(false, false),
             RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 }
         );
-    }
 
-    #[test]
-    fn parse_and_read_policy_flags_and_defaults() {
-        let suffix = codec::hex_encode(&state::random_bytes::<6>().unwrap());
-        let dir_path = std::env::temp_dir().join(format!("warren-routing-test-{suffix}"));
-        fs::create_dir(&dir_path).unwrap();
-        let dir = open_dir(&dir_path).unwrap();
+        let tmp = TempDir::new("routing");
+        let dir = open_dir(tmp.path()).unwrap();
+        assert_eq!(
+            (read_policy_at(&dir, false, false), read_policy_at(&dir, false, true)),
+            (RoutingPolicy::defaults(false), RoutingPolicy::defaults(true))
+        );
 
-        assert_eq!(read_policy_at(&dir, false, false), RoutingPolicy::defaults(false));
-        assert_eq!(read_policy_at(&dir, false, true), RoutingPolicy::defaults(true));
-        assert!(read_policy_at(&dir, false, false).accept_routes);
-        assert!(!read_policy_at(&dir, false, true).accept_routes);
-        assert_eq!(read_policy_at(&dir, false, false).manage_firewall, cfg!(target_os = "linux"));
-        assert!(!read_policy_at(&dir, false, true).manage_firewall);
-
-        state::write_at(&dir, GATEWAY_NAME, encode_flag(true), 0o644).unwrap();
-        state::write_at(&dir, ACCEPT_ROUTES_NAME, encode_flag(false), 0o644).unwrap();
-        state::write_at(&dir, MANAGE_FIREWALL_NAME, encode_flag(true), 0o644).unwrap();
+        state::write_at(&dir, GATEWAY_NAME, state::flag_bytes(true), 0o644).unwrap();
+        state::write_at(&dir, ACCEPT_ROUTES_NAME, state::flag_bytes(false), 0o644).unwrap();
+        state::write_at(&dir, MANAGE_FIREWALL_NAME, state::flag_bytes(true), 0o644).unwrap();
         state::write_at(&dir, FWMARK_NAME, encode_fwmark(0x0020_0000).as_bytes(), 0o644).unwrap();
         assert_eq!(read_fwmark_at(&dir, false), Some(0x0020_0000));
         let loaded = read_policy_at(&dir, false, true);
-        assert_eq!(loaded.gateway, cfg!(target_os = "linux"));
-        assert!(!loaded.accept_routes);
-        assert_eq!(loaded.manage_firewall, cfg!(target_os = "linux"));
-        assert_eq!(loaded.fwmark, if cfg!(target_os = "linux") { 0x0020_0000 } else { 0 });
+        assert_eq!(
+            loaded,
+            RoutingPolicy {
+                gateway: cfg!(target_os = "linux"),
+                accept_routes: false,
+                manage_firewall: cfg!(target_os = "linux"),
+                fwmark: if cfg!(target_os = "linux") { 0x0020_0000 } else { 0 },
+            }
+        );
 
-        // Malformed values fall back to safe defaults.
-        state::write_at(&dir, GATEWAY_NAME, b"yes\n", 0o644).unwrap();
-        state::write_at(&dir, ACCEPT_ROUTES_NAME, b"invalid\n", 0o644).unwrap();
-        state::write_at(&dir, MANAGE_FIREWALL_NAME, b"invalid\n", 0o644).unwrap();
-        state::write_at(&dir, FWMARK_NAME, b"not-a-mark\n", 0o644).unwrap();
-        assert_eq!(read_policy_at(&dir, false, false), RoutingPolicy::defaults(false));
-        assert_eq!(read_policy_at(&dir, false, true), RoutingPolicy::defaults(true));
+        for (name, bad) in [
+            (GATEWAY_NAME, b"yes\n".as_slice()),
+            (ACCEPT_ROUTES_NAME, b"invalid\n"),
+            (MANAGE_FIREWALL_NAME, b"invalid\n"),
+            (FWMARK_NAME, b"not-a-mark\n"),
+        ] {
+            state::write_at(&dir, name, bad, 0o644).unwrap();
+        }
+        assert_eq!(
+            (read_policy_at(&dir, false, false), read_policy_at(&dir, false, true)),
+            (RoutingPolicy::defaults(false), RoutingPolicy::defaults(true))
+        );
 
-        // Symlinks are rejected (O_NOFOLLOW) and fall back to defaults.
-        let outside = dir_path.join("outside");
+        let outside = tmp.join("outside");
         fs::write(&outside, b"off\n").unwrap();
-        fs::remove_file(dir_path.join("accept-routes")).unwrap();
-        std::os::unix::fs::symlink(&outside, dir_path.join("accept-routes")).unwrap();
+        fs::remove_file(tmp.join("accept-routes")).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.join("accept-routes")).unwrap();
         assert!(read_policy_at(&dir, false, false).accept_routes);
-
-        fs::remove_dir_all(dir_path).unwrap();
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_rejects_linux_only_routing_flags() {
         let paths = Paths { config_dir: "/tmp/warren-nonexistent".into(), run_dir: "/tmp/warren-nonexistent".into() };
-        let err = store(&paths, Some(true), None, None, None).unwrap_err();
-        assert!(err.to_string().contains(GATEWAY_UNSUPPORTED), "unexpected error: {err}");
-        let err = store(&paths, None, None, Some(false), None).unwrap_err();
-        assert!(err.to_string().contains(MANAGE_FIREWALL_UNSUPPORTED), "unexpected error: {err}");
-        let err = store(&paths, None, None, Some(true), None).unwrap_err();
-        assert!(err.to_string().contains(MANAGE_FIREWALL_UNSUPPORTED), "unexpected error: {err}");
-        let err = store(&paths, None, None, None, Some(0x20_0000)).unwrap_err();
-        assert!(err.to_string().contains(FWMARK_UNSUPPORTED), "unexpected error: {err}");
+        assert!(store(&paths, Some(true), None, None, None).unwrap_err().to_string().contains(GATEWAY_UNSUPPORTED));
+        assert!(
+            store(&paths, None, None, Some(false), None).unwrap_err().to_string().contains(MANAGE_FIREWALL_UNSUPPORTED)
+        );
+        assert!(
+            store(&paths, None, None, Some(true), None).unwrap_err().to_string().contains(MANAGE_FIREWALL_UNSUPPORTED)
+        );
+        assert!(store(&paths, None, None, None, Some(0x20_0000)).unwrap_err().to_string().contains(FWMARK_UNSUPPORTED));
     }
 
     #[test]
-    fn reload_target_pid_requires_current_boot_flag_and_valid_pid() {
+    fn reload_target_pid_and_notify_safety() {
         let boot = state::boot_id().unwrap();
-        let other_pid: libc::pid_t = if std::process::id() == 4242 { 4243 } else { 4242 };
-        let mut kv = Kv::new();
-        kv.push("boot_id", &boot);
-        kv.push("reload_sighup", "1");
-        kv.push("pid", other_pid.to_string());
-        assert_eq!(reload_target_pid(&kv), Some(other_pid));
+        let other: libc::pid_t = if std::process::id() == 4242 { 4243 } else { 4242 };
+        let own = libc::pid_t::try_from(std::process::id()).unwrap();
+        let make = |b: &str, flag: Option<&str>, pid: &str| {
+            let mut kv = Kv::new();
+            kv.push("boot_id", b);
+            if let Some(f) = flag {
+                kv.push("reload_sighup", f);
+            }
+            kv.push("pid", pid);
+            kv
+        };
+        assert_eq!(reload_target_pid(&make(&boot, Some("1"), &other.to_string())), Some(other));
+        assert_eq!(reload_target_pid(&make(&boot, None, &other.to_string())), None);
+        assert_eq!(reload_target_pid(&make(&boot, Some("1"), "1")), None);
+        assert_eq!(reload_target_pid(&make(&boot, Some("1"), &own.to_string())), None);
+        assert_eq!(
+            reload_target_pid(&make("00000000-0000-0000-0000-000000000000", Some("1"), &other.to_string())),
+            None
+        );
+        assert!(!target_matches_daemon(own) && !target_matches_daemon(1));
 
-        let mut no_flag = Kv::new();
-        no_flag.push("boot_id", &boot);
-        no_flag.push("pid", other_pid.to_string());
-        assert_eq!(reload_target_pid(&no_flag), None);
-
-        let mut bad_pid = Kv::new();
-        bad_pid.push("boot_id", &boot);
-        bad_pid.push("reload_sighup", "1");
-        bad_pid.push("pid", "1");
-        assert_eq!(reload_target_pid(&bad_pid), None);
-
-        let mut own_pid = Kv::new();
-        own_pid.push("boot_id", &boot);
-        own_pid.push("reload_sighup", "1");
-        own_pid.push("pid", std::process::id().to_string());
-        assert_eq!(reload_target_pid(&own_pid), None);
-
-        let mut stale = Kv::new();
-        stale.push("boot_id", "00000000-0000-0000-0000-000000000000");
-        stale.push("reload_sighup", "1");
-        stale.push("pid", other_pid.to_string());
-        assert_eq!(reload_target_pid(&stale), None);
-    }
-
-    #[test]
-    fn notify_daemon_refuses_to_signal_own_pid() {
-        let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        assert!(!target_matches_daemon(own_pid));
-        assert!(!target_matches_daemon(1));
-
-        let suffix = codec::hex_encode(&state::random_bytes::<6>().unwrap());
-        let dir_path = std::env::temp_dir().join(format!("warren-notify-test-{suffix}"));
-        fs::create_dir(&dir_path).unwrap();
-        let boot = state::boot_id().unwrap();
-        let mut kv = Kv::new();
-        kv.push("boot_id", &boot);
-        kv.push("reload_sighup", "1");
-        kv.push("pid", own_pid.to_string());
-        fs::write(dir_path.join("status"), kv.encode()).unwrap();
-
-        let paths = Paths { config_dir: dir_path.clone(), run_dir: dir_path.clone() };
-        notify_daemon(&paths);
-
-        fs::remove_dir_all(dir_path).unwrap();
+        let tmp = TempDir::new("notify");
+        fs::write(tmp.join("status"), make(&boot, Some("1"), &own.to_string()).encode()).unwrap();
+        notify_daemon(&tmp.paths());
     }
 
     #[test]
     fn effective_routes_filters_opt_out_local_conflicts_and_server_ip() {
-        let gw1 = Ipv4Addr::new(10, 77, 0, 10);
-        let gw2 = Ipv4Addr::new(10, 77, 0, 11);
+        let (gw1, gw2) = (Ipv4Addr::new(10, 77, 0, 10), Ipv4Addr::new(10, 77, 0, 11));
+        let peer = |k, ips: &[&str]| PeerConfig {
+            public_key: codec::encode_key(&[k; 32]),
+            endpoint: String::new(),
+            allowed_ips: ips.iter().map(|s| (*s).into()).collect(),
+            keepalive: 0,
+        };
         let cfg = AgentConfig {
             gateway_routes: vec![SubnetRoute { cidr: "192.168.50.0/24".parse().unwrap(), label: "Home".into() }],
             relay: Some(RelayConfig {
                 port: 51821,
                 secret: [1; 32],
                 peers: vec![
-                    PeerConfig {
-                        public_key: codec::encode_key(&[2; 32]),
-                        endpoint: String::new(),
-                        allowed_ips: vec!["10.77.0.10/32".into(), "192.168.10.0/24".into(), "192.168.1.0/24".into()],
-                        keepalive: 0,
-                    },
-                    PeerConfig {
-                        public_key: codec::encode_key(&[3; 32]),
-                        endpoint: String::new(),
-                        allowed_ips: vec!["10.77.0.11/32".into(), "198.51.100.0/24".into(), "172.16.0.0/20".into()],
-                        keepalive: 0,
-                    },
+                    peer(2, &["10.77.0.10/32", "192.168.10.0/24", "192.168.1.0/24"]),
+                    peer(3, &["10.77.0.11/32", "198.51.100.0/24", "172.16.0.0/20"]),
                 ],
                 routes: vec![
                     PeerRoute { gateway: gw1, cidr: "192.168.10.0/24".parse().unwrap(), label: "Office".into() },
@@ -659,63 +587,57 @@ mod tests {
             }),
             ..Default::default()
         };
-
-        let local_subnets = vec!["192.168.1.0/24".parse().unwrap()];
+        let local = vec!["192.168.1.0/24".parse().unwrap()];
         let server_ip = Some(Ipv4Addr::new(198, 51, 100, 42));
-
-        // Accepting routes: active routes installed, local LAN and server IP subnets skipped.
         let eff = effective_routes(
             &cfg,
             RoutingPolicy { gateway: true, accept_routes: true, manage_firewall: true, fwmark: 0 },
-            &local_subnets,
+            &local,
             server_ip,
         )
         .unwrap();
         assert_eq!(eff.gateway_routes.len(), usize::from(cfg!(target_os = "linux")));
-        assert_eq!(eff.peer_subnets[&gw1], vec!["192.168.10.0/24".parse().unwrap()]);
-        assert_eq!(eff.peer_subnets[&gw2], vec!["172.16.0.0/20".parse().unwrap()]);
+        assert_eq!(eff.peer_subnets[&gw1], ["192.168.10.0/24".parse().unwrap()]);
+        assert_eq!(eff.peer_subnets[&gw2], ["172.16.0.0/20".parse().unwrap()]);
         assert_eq!(
             eff.external_routes,
-            vec![
+            [
                 ExternalRoute {
                     gateway: gw1,
                     cidr: "192.168.10.0/24".parse().unwrap(),
                     label: "Office".into(),
-                    state: ExternalRouteState::Active,
+                    state: ExternalRouteState::Active
                 },
                 ExternalRoute {
                     gateway: gw1,
                     cidr: "192.168.1.0/24".parse().unwrap(),
                     label: "Local LAN".into(),
-                    state: ExternalRouteState::LocalConflict,
+                    state: ExternalRouteState::LocalConflict
                 },
                 ExternalRoute {
                     gateway: gw2,
                     cidr: "198.51.100.0/24".parse().unwrap(),
                     label: "Server net".into(),
-                    state: ExternalRouteState::LocalConflict,
+                    state: ExternalRouteState::LocalConflict
                 },
                 ExternalRoute {
                     gateway: gw2,
                     cidr: "172.16.0.0/20".parse().unwrap(),
                     label: String::new(),
-                    state: ExternalRouteState::Active,
+                    state: ExternalRouteState::Active
                 },
             ]
         );
-
-        // Opted out: no external subnets active, all marked OptedOut.
         let opted_out = effective_routes(
             &cfg,
             RoutingPolicy { gateway: false, accept_routes: false, manage_firewall: false, fwmark: 0 },
-            &local_subnets,
+            &local,
             server_ip,
         )
         .unwrap();
-        assert_eq!(opted_out.gateway_routes, Vec::new());
-        assert!(opted_out.peer_subnets.is_empty());
+        assert!(opted_out.gateway_routes.is_empty() && opted_out.peer_subnets.is_empty());
         assert!(opted_out.external_routes.iter().all(|r| r.state == ExternalRouteState::OptedOut));
-        assert_eq!(opted_out.allowed_ips_for(gw1), vec![AllowedIp { addr: IpAddr::V4(gw1), cidr: 32 }]);
+        assert_eq!(opted_out.allowed_ips_for(gw1), [AllowedIp { addr: IpAddr::V4(gw1), cidr: 32 }]);
     }
 
     #[cfg(target_os = "linux")]
@@ -736,10 +658,8 @@ mod tests {
         );
         assert_eq!(RoutingPolicy::load(&paths), updated);
         for name in ["gateway", "accept-routes", "manage-firewall", "fwmark"] {
-            let meta = fs::metadata(paths.config_dir.join(name)).unwrap();
-            assert_eq!(meta.mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(paths.config_dir.join(name)).unwrap().mode() & 0o777, 0o644);
         }
-
         crate::selfupdate::Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
         for name in ["gateway", "accept-routes", "manage-firewall", "fwmark"] {
             assert!(!paths.config_dir.join(name).exists());

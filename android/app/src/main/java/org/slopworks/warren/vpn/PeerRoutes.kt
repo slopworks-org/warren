@@ -1,5 +1,6 @@
 package org.slopworks.warren.vpn
 
+import androidx.compose.runtime.Immutable
 import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.ExternalRoute
 import org.slopworks.warren.agent.Ipv4
@@ -7,6 +8,7 @@ import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.RoutePeer
 
+@Immutable
 internal data class PeerPath(
     val id: String,
     val address: String,
@@ -17,17 +19,11 @@ internal data class PeerPath(
     val hostname: String? = null,
 )
 
-internal enum class ExternalRouteStatus {
-    ACTIVE,
-    OPTED_OUT,
-    LOCAL_CONFLICT,
-}
+internal enum class ExternalRouteStatus { ACTIVE, OPTED_OUT, LOCAL_CONFLICT }
 
-internal data class ResolvedExternalRoute(
-    val route: ExternalRoute,
-    val status: ExternalRouteStatus,
-)
+internal data class ResolvedExternalRoute(val route: ExternalRoute, val status: ExternalRouteStatus)
 
+@Immutable
 internal data class ExternalRoutePath(
     val cidr: String,
     val label: String?,
@@ -58,9 +54,6 @@ internal fun AgentConfig.resolveExternalRoutes(
 internal fun List<ResolvedExternalRoute>.activeSubnets(): Set<Prefix> =
     filter { it.status == ExternalRouteStatus.ACTIVE }.mapTo(linkedSetOf()) { it.route.cidr }
 
-internal fun needsOsRouteRebuild(installedSubnets: Set<Prefix>, nextActiveSubnets: Set<Prefix>): Boolean =
-    installedSubnets != nextActiveSubnets
-
 internal class PeerRoutes(
     config: AgentConfig,
     eligibleLan: List<Peer>,
@@ -70,8 +63,6 @@ internal class PeerRoutes(
 ) {
     private val eligible = eligibleLan.mapTo(mutableSetOf()) { it.allowed.single().ip }
     private val encrypted = config.relay?.peers.orEmpty().mapTo(mutableSetOf()) { it.address }
-    // Older servers only supply LAN candidates. Use the current eligible
-    // candidates as a fallback and require live proof for them too.
     private val peers = directory ?: (eligibleLan.map { RoutePeer(it.key, it.allowed.single().ip, null) } +
         config.relay?.peers.orEmpty().map { RoutePeer(it.key, it.address, null) })
     private val peerNames = peers.associate { it.address to it.name }
@@ -79,30 +70,14 @@ internal class PeerRoutes(
     fun paths(proven: Set<String>, wifi: Boolean): List<PeerPath> = peers.map { peer ->
         val address = peer.address.toString()
         val direct = (peer.address in eligible || peer.address in encrypted) && address in proven
-        PeerPath(
-            id = peer.id,
-            address = address,
-            name = peer.name,
-            direct = direct,
-            wifi = direct && wifi,
-            encrypted = peer.address in encrypted,
-            hostname = dns?.hostnamesByIp?.get(address),
-        )
+        PeerPath(peer.id, address, peer.name, direct, direct && wifi, peer.address in encrypted, dns?.hostnamesByIp?.get(address))
     }
 
     fun externalPaths(proven: Set<String>, wifi: Boolean): List<ExternalRoutePath> = resolvedExternalRoutes.map { resolved ->
         val gw = resolved.route.gatewayIp
         val gwAddress = gw.toString()
         val direct = gw in encrypted && gwAddress in proven
-        ExternalRoutePath(
-            cidr = resolved.route.cidr.toString(),
-            label = resolved.route.label,
-            gatewayIp = gwAddress,
-            gatewayName = peerNames[gw],
-            direct = direct,
-            wifi = direct && wifi,
-            status = resolved.status,
-        )
+        ExternalRoutePath(resolved.route.cidr.toString(), resolved.route.label, gwAddress, peerNames[gw], direct, direct && wifi, resolved.status)
     }
 }
 

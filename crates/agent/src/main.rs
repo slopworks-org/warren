@@ -21,6 +21,8 @@ mod selfupdate;
 mod service;
 mod state;
 mod status;
+#[cfg(test)]
+mod test_util;
 mod tunnel;
 mod up;
 mod update_files;

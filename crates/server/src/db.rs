@@ -84,154 +84,70 @@ fn conflict(e: rusqlite::Error) -> DbError {
     }
 }
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS roles (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    permissions TEXT NOT NULL
-);
-INSERT OR IGNORE INTO roles (id, name, permissions) VALUES ('admin', 'Administrator', '["*"]');
+const SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, permissions TEXT NOT NULL);
+INSERT OR IGNORE INTO roles (id, name, permissions) VALUES ('admin', 'Administrator', '[\"*\"]');
 INSERT OR IGNORE INTO roles (id, name, permissions) VALUES ('user', 'User', '[]');
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY,
-    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    role_id TEXT NOT NULL REFERENCES roles(id),
-    disabled INTEGER NOT NULL DEFAULT 0,
-    totp_secret TEXT,
-    totp_enabled INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
+    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
+    role_id TEXT NOT NULL REFERENCES roles(id), disabled INTEGER NOT NULL DEFAULT 0,
+    totp_secret TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    csrf TEXT NOT NULL,
-    mfa_passed INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    last_seen_at INTEGER NOT NULL,
-    ip TEXT NOT NULL,
-    user_agent TEXT NOT NULL
-);
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf TEXT NOT NULL,
+    mfa_passed INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL, ip TEXT NOT NULL, user_agent TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 CREATE TABLE IF NOT EXISTS api_tokens (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    created_at INTEGER NOT NULL,
-    last_used_at INTEGER
-);
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_used_at INTEGER);
 CREATE TABLE IF NOT EXISTS devices (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    public_key TEXT NOT NULL UNIQUE,
-    address TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    hostname TEXT NOT NULL DEFAULT '',
-    os TEXT NOT NULL DEFAULT '',
-    agent_version TEXT NOT NULL DEFAULT '',
-    last_seen_at INTEGER,
-    gateway_enabled INTEGER NOT NULL DEFAULT 0,
-    dns_name TEXT NOT NULL DEFAULT ''
-);
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE, address TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, hostname TEXT NOT NULL DEFAULT '',
+    os TEXT NOT NULL DEFAULT '', agent_version TEXT NOT NULL DEFAULT '', last_seen_at INTEGER,
+    gateway_enabled INTEGER NOT NULL DEFAULT 0, dns_name TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS dns_rules (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    domain TEXT NOT NULL UNIQUE,
-    nameservers TEXT NOT NULL,
-    label TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL
-);
+    id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL UNIQUE, nameservers TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS device_routes (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    cidr        TEXT    NOT NULL,
-    label       TEXT    NOT NULL DEFAULT '',
-    enabled     INTEGER NOT NULL DEFAULT 1,
-    created_at  INTEGER NOT NULL,
-    UNIQUE(device_id, cidr)
-);
+    id INTEGER PRIMARY KEY AUTOINCREMENT, device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    cidr TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL, UNIQUE(device_id, cidr));
 CREATE INDEX IF NOT EXISTS device_routes_device ON device_routes(device_id);
 CREATE TABLE IF NOT EXISTS device_updates (
     device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
-    allowed INTEGER NOT NULL,
-    target TEXT,
-    generation TEXT,
-    channel TEXT NOT NULL DEFAULT 'release'
-);
+    allowed INTEGER NOT NULL, target TEXT, generation TEXT, channel TEXT NOT NULL DEFAULT 'release');
 CREATE TABLE IF NOT EXISTS device_groups (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    is_default INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    UNIQUE(user_id, name COLLATE NOCASE)
-);
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+    UNIQUE(user_id, name COLLATE NOCASE));
 CREATE INDEX IF NOT EXISTS device_groups_user ON device_groups(user_id);
-CREATE UNIQUE INDEX IF NOT EXISTS device_groups_user_default
-    ON device_groups(user_id) WHERE is_default = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS device_groups_user_default ON device_groups(user_id) WHERE is_default = 1;
 CREATE TABLE IF NOT EXISTS device_group_members (
     group_id INTEGER NOT NULL REFERENCES device_groups(id) ON DELETE CASCADE,
-    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    PRIMARY KEY (group_id, device_id)
-);
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE, PRIMARY KEY (group_id, device_id));
 CREATE INDEX IF NOT EXISTS device_group_members_device ON device_group_members(device_id);
 CREATE TABLE IF NOT EXISTS reg_tokens (
-    id TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    secret BLOB NOT NULL,
-    name TEXT NOT NULL DEFAULT '',
-    group_ids TEXT,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    used_at INTEGER
-);
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, secret BLOB NOT NULL,
+    name TEXT NOT NULL DEFAULT '', group_ids TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    used_at INTEGER);
 CREATE TABLE IF NOT EXISTS reg_receipts (
     token_id TEXT PRIMARY KEY REFERENCES reg_tokens(id) ON DELETE CASCADE,
-    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    request_hash TEXT NOT NULL,
-    reply TEXT NOT NULL
-);
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE, request_hash TEXT NOT NULL, reply TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS acl_rules (
-    id INTEGER PRIMARY KEY,
-    src TEXT NOT NULL,
-    dst TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL
-);
+    id INTEGER PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
-    id INTEGER PRIMARY KEY,
-    ts INTEGER NOT NULL,
-    actor_id INTEGER,
-    actor TEXT NOT NULL,
-    ip TEXT NOT NULL,
-    action TEXT NOT NULL,
-    target TEXT NOT NULL,
-    details TEXT NOT NULL
-);
+    id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, actor_id INTEGER, actor TEXT NOT NULL,
+    ip TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, details TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS audit_actor ON audit(actor_id);
 CREATE TABLE IF NOT EXISTS invites (
-    id TEXT PRIMARY KEY,
-    role_id TEXT NOT NULL REFERENCES roles(id),
-    created_by INTEGER,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    used_by INTEGER,
-    used_at INTEGER
-);
+    id TEXT PRIMARY KEY, role_id TEXT NOT NULL REFERENCES roles(id), created_by INTEGER,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_by INTEGER, used_at INTEGER);
 CREATE TABLE IF NOT EXISTS identity_sequences (
-    kind TEXT PRIMARY KEY,
-    last_id INTEGER NOT NULL CHECK(typeof(last_id) = 'integer')
-);
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"#;
+    kind TEXT PRIMARY KEY, last_id INTEGER NOT NULL CHECK(typeof(last_id) = 'integer'));
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
 
 /// Handle to the database.
 pub struct Db {
@@ -370,17 +286,11 @@ pub struct Device {
 /// the first time.
 #[must_use]
 pub fn is_gateway_eligible_os(os: &str) -> bool {
-    let os = os.trim();
-    if os.is_empty() {
-        return true;
-    }
-    let lower = os.to_ascii_lowercase();
-    lower == "linux"
-        || lower.starts_with("linux-")
-        || lower.starts_with("linux/")
-        || lower == "openwrt"
-        || lower.starts_with("openwrt-")
-        || lower.starts_with("openwrt/")
+    let lower = os.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || ["linux", "openwrt"]
+            .iter()
+            .any(|p| lower == *p || lower.strip_prefix(p).is_some_and(|r| r.starts_with(['-', '/'])))
 }
 
 /// Whether `device` is an agent running on a gateway-eligible OS.
@@ -406,12 +316,8 @@ pub struct DeviceRoute {
     pub created_at: i64,
 }
 
-fn serialize_nameservers<S>(addrs: &[SocketAddrV4], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let formatted: Vec<String> = addrs.iter().map(|&addr| format_nameserver(addr)).collect();
-    formatted.serialize(serializer)
+fn serialize_nameservers<S: serde::Serializer>(addrs: &[SocketAddrV4], s: S) -> Result<S::Ok, S::Error> {
+    addrs.iter().map(|&a| format_nameserver(a)).collect::<Vec<_>>().serialize(s)
 }
 
 /// A split DNS forwarding rule stored in the database.
@@ -466,13 +372,12 @@ pub struct RegTokenRow {
     pub used_at: Option<i64>,
 }
 
-pub(crate) struct ReceiptSigner<'a> {
+/// Callback used to sign and persist an idempotent registration receipt inside the registration transaction.
+pub struct ReceiptSigner<'a> {
+    /// SHA-256 hex digest of the canonical registration request.
     pub request_hash: &'a str,
+    /// Produces the signed registration response for the newly created device.
     pub sign: &'a dyn Fn(&Device) -> String,
-}
-
-fn enum_from<T: for<'de> Deserialize<'de>>(s: &str, col: &'static str) -> DbResult<T> {
-    serde_json::from_value(serde_json::Value::String(s.to_string())).map_err(|_| DbError::Corrupt(col))
 }
 
 /// A symmetric administrator ACL rule.
@@ -585,24 +490,25 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
 
 const SESSION_COLS: &str = "id, user_id, csrf, mfa_passed, created_at, expires_at, last_seen_at, ip, user_agent";
 
-const DEVICE_COLS: &str =
-    "id, user_id, name, public_key, address, kind, enabled, created_at, hostname, os, agent_version, last_seen_at,
-     gateway_enabled, dns_name,
-     (SELECT allowed FROM device_updates WHERE device_id = devices.id),
-     (SELECT target FROM device_updates WHERE device_id = devices.id),
-     (SELECT generation FROM device_updates WHERE device_id = devices.id),
-     (SELECT channel FROM device_updates WHERE device_id = devices.id)";
+const DEVICE_SELECT: &str = "SELECT d.id, d.user_id, d.name, d.public_key, d.address, d.kind, d.enabled, d.created_at, \
+     d.hostname, d.os, d.agent_version, d.last_seen_at, d.gateway_enabled, d.dns_name, \
+     u.allowed, u.target, u.generation, u.channel \
+     FROM devices d LEFT JOIN device_updates u ON u.device_id = d.id";
 
 fn device_row(r: &Row<'_>) -> DbResult<Device> {
     let address: String = r.get(4)?;
-    let kind: String = r.get(5)?;
+    let kind = match r.get::<_, String>(5)?.as_str() {
+        "agent" => DeviceKind::Agent,
+        "manual" => DeviceKind::Manual,
+        _ => return Err(DbError::Corrupt("devices.kind")),
+    };
     Ok(Device {
         id: r.get(0)?,
         user_id: r.get(1)?,
         name: r.get(2)?,
         public_key: r.get(3)?,
         address: address.parse().map_err(|_| DbError::Corrupt("devices.address"))?,
-        kind: enum_from(&kind, "devices.kind")?,
+        kind,
         enabled: r.get(6)?,
         created_at: r.get(7)?,
         hostname: r.get(8)?,
@@ -619,8 +525,35 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
 }
 
 fn read_device(conn: &Connection, id: i64) -> DbResult<Option<Device>> {
-    let mut stmt = conn.prepare(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"))?;
-    stmt.query_and_then([id], device_row)?.next().transpose()
+    conn.prepare(&format!("{DEVICE_SELECT} WHERE d.id = ?1"))?.query_and_then([id], device_row)?.next().transpose()
+}
+
+const ROUTE_COLS: &str = "id, device_id, cidr, label, enabled, created_at";
+
+fn route_row(r: &Row<'_>) -> rusqlite::Result<DeviceRoute> {
+    let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
+    Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
+}
+
+const DNS_RULE_COLS: &str = "id, domain, nameservers, label, enabled, created_at";
+
+fn dns_rule_row(r: &Row<'_>) -> DbResult<DnsRuleRecord> {
+    let ns_raw: String = r.get(2)?;
+    Ok(DnsRuleRecord {
+        id: r.get(0)?,
+        domain: r.get(1)?,
+        nameservers: Db::parse_stored_nameservers(&ns_raw)?,
+        label: r.get(3)?,
+        enabled: r.get(4)?,
+        created_at: r.get(5)?,
+    })
+}
+
+fn read_dns_rule(conn: &Connection, id: i64) -> DbResult<Option<DnsRuleRecord>> {
+    conn.prepare(&format!("SELECT {DNS_RULE_COLS} FROM dns_rules WHERE id = ?1"))?
+        .query_and_then([id], dns_rule_row)?
+        .next()
+        .transpose()
 }
 
 const GROUP_COLS: &str = "id, user_id, name, is_default, created_at";
@@ -784,30 +717,20 @@ fn check_active_route_overlap(
     exclude_route_id: Option<i64>,
     exclude_device_id: Option<i64>,
 ) -> DbResult<()> {
-    let mut stmt = tx.prepare(
-        "SELECT r.id, r.cidr, d.id, d.user_id, d.name
-         FROM device_routes r
-         JOIN devices d ON d.id = r.device_id
-         WHERE r.enabled = 1 AND d.enabled = 1
-         ORDER BY r.id",
+    let rows = collect(
+        tx,
+        "SELECT r.id, r.cidr, d.id, d.user_id, d.name FROM device_routes r
+         JOIN devices d ON d.id = r.device_id WHERE r.enabled = 1 AND d.enabled = 1 ORDER BY r.id",
+        [],
+        |r| Ok::<(i64, String, i64, i64, String), DbError>(r.try_into()?),
     )?;
-    let rows = stmt.query_and_then([], |r| {
-        Ok::<_, rusqlite::Error>((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    })?;
-    for row in rows {
-        let (route_id, cidr_str, device_id, device_user_id, device_name) = row?;
+    for (route_id, cidr, device_id, device_user_id, device_name) in rows {
         if exclude_route_id == Some(route_id) || exclude_device_id == Some(device_id) {
             continue;
         }
-        let existing = Ipv4Cidr::parse_subnet(&cidr_str).map_err(|_| DbError::Corrupt("device_routes.cidr"))?;
+        let existing = Ipv4Cidr::parse_subnet(&cidr).map_err(|_| DbError::Corrupt("device_routes.cidr"))?;
         if candidate.overlaps(existing) {
-            return Err(DbError::RouteOverlap { cidr: cidr_str, device_id, device_user_id, device_name });
+            return Err(DbError::RouteOverlap { cidr, device_id, device_user_id, device_name });
         }
     }
     Ok(())
@@ -1008,20 +931,20 @@ impl Db {
         self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn transaction<T>(&self, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+    fn with_tx<T>(&self, behavior: TransactionBehavior, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
         let mut conn = self.c();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(behavior)?;
         let result = body(&tx)?;
         tx.commit()?;
         Ok(result)
     }
 
+    fn transaction<T>(&self, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+        self.with_tx(TransactionBehavior::Deferred, body)
+    }
+
     fn immediate_transaction<T>(&self, body: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
-        let mut conn = self.c();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = body(&tx)?;
-        tx.commit()?;
-        Ok(result)
+        self.with_tx(TransactionBehavior::Immediate, body)
     }
 
     // ---- roles and users ----
@@ -1273,7 +1196,7 @@ impl Db {
     // ---- devices ----
 
     fn read_devices(c: &Connection) -> DbResult<Vec<Device>> {
-        collect(c, &format!("SELECT {DEVICE_COLS} FROM devices ORDER BY id"), [], device_row)
+        collect(c, &format!("{DEVICE_SELECT} ORDER BY d.id"), [], device_row)
     }
 
     /// A device by id.
@@ -1289,60 +1212,21 @@ impl Db {
     /// # Errors
     /// [`DbError::Conflict`] if the key or address is taken.
     pub fn create_device(&self, user: i64, name: &str, public_key: &str, address: Ipv4Addr) -> DbResult<i64> {
-        self.create_device_in_groups(user, name, public_key, address, None)
-    }
-
-    /// Creates an agent device in `group_ids` (or the owner's default group when `None`).
-    ///
-    /// # Errors
-    /// [`DbError::Conflict`] if the key or address is taken, or [`DbError::Invalid`]
-    /// if a group does not belong to `user`.
-    pub fn create_device_in_groups(
-        &self,
-        user: i64,
-        name: &str,
-        public_key: &str,
-        address: Ipv4Addr,
-        group_ids: Option<&[i64]>,
-    ) -> DbResult<i64> {
         self.immediate_transaction(|tx| {
-            if let Some(ids) = group_ids {
-                check_user_groups(tx, user, ids)?;
-            }
             let id = insert_device(tx, user, name, public_key, address, now())?;
-            attach_device_groups(tx, user, id, group_ids)?;
+            attach_device_groups(tx, user, id, None)?;
             Ok(id)
         })
     }
 
-    /// Renames and/or enables/disables a device.
+    /// Atomically updates any combination of a device's name, DNS label, enabled state,
+    /// and group memberships.
     ///
     /// # Errors
-    /// [`DbError::RouteOverlap`] if enabling would conflict with an active route,
-    /// [`DbError::Invalid`] if attempting to enable a legacy manual device, or on database failure.
-    pub fn update_device(&self, id: i64, name: Option<&str>, enabled: Option<bool>) -> DbResult<()> {
-        self.edit_device(id, name, None, enabled, None, None)
-    }
-
-    /// Updates a device's internal DNS hostname label.
-    ///
-    /// # Errors
-    /// [`DbError::Invalid`] if the label is not a valid RFC-1123 DNS label,
-    /// [`DbError::DnsNameConflict`] if another device already uses that name, or on database failure.
-    pub fn set_device_dns_name(&self, id: i64, dns_name: &str) -> DbResult<()> {
-        self.edit_device(id, None, Some(dns_name), None, None, None)
-    }
-
-    /// Enables or disables a device, checking enabled routes against `overlay` and active routes.
-    ///
-    /// # Errors
-    /// [`DbError::RouteOverlap`] or [`DbError::OverlayConflict`] if enabling would conflict
-    /// with an active route or the overlay network, or on database failure.
-    pub fn set_device_enabled(&self, id: i64, enabled: bool, overlay: Ipv4Cidr) -> DbResult<()> {
-        self.edit_device(id, None, None, Some(enabled), None, Some(overlay))
-    }
-
-    pub(crate) fn edit_device(
+    /// [`DbError::Invalid`] on invalid DNS label, unknown group, or enabling a legacy manual device;
+    /// [`DbError::DnsNameConflict`] if another device already uses `dns_name`;
+    /// [`DbError::RouteOverlap`] or [`DbError::OverlayConflict`] if enabling conflicts with active routes or `overlay`.
+    pub fn edit_device(
         &self,
         id: i64,
         name: Option<&str>,
@@ -1354,7 +1238,7 @@ impl Db {
         let normalized_dns_name = dns_name
             .map(|raw| {
                 normalize_dns_label(raw).ok_or(DbError::Invalid(
-                    "DNS name must be 1-63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
+                    "DNS name must be 1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
                 ))
             })
             .transpose()?;
@@ -1510,15 +1394,7 @@ impl Db {
     // ---- device subnet routes ----
 
     fn read_all_device_routes(c: &Connection) -> DbResult<Vec<DeviceRoute>> {
-        collect(
-            c,
-            "SELECT id, device_id, cidr, label, enabled, created_at FROM device_routes ORDER BY device_id, id",
-            [],
-            |r| {
-                let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
-                Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
-            },
-        )
+        collect(c, &format!("SELECT {ROUTE_COLS} FROM device_routes ORDER BY device_id, id"), [], |r| Ok(route_row(r)?))
     }
 
     /// All configured subnet routes for one device, sorted canonically by CIDR then id.
@@ -1528,12 +1404,9 @@ impl Db {
     pub fn device_routes(&self, device_id: i64) -> DbResult<Vec<DeviceRoute>> {
         let mut routes = collect(
             &self.c(),
-            "SELECT id, device_id, cidr, label, enabled, created_at FROM device_routes WHERE device_id = ?1 ORDER BY id",
+            &format!("SELECT {ROUTE_COLS} FROM device_routes WHERE device_id = ?1 ORDER BY id"),
             [device_id],
-            |r| {
-                let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
-                Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
-            },
+            |r| Ok(route_row(r)?),
         )?;
         routes.sort_by_key(|r| (r.cidr.parse::<Ipv4Cidr>().ok(), r.id));
         Ok(routes)
@@ -1547,12 +1420,9 @@ impl Db {
         Ok(self
             .c()
             .query_row(
-                "SELECT id, device_id, cidr, label, enabled, created_at FROM device_routes WHERE id = ?1 AND device_id = ?2",
+                &format!("SELECT {ROUTE_COLS} FROM device_routes WHERE id = ?1 AND device_id = ?2"),
                 params![route_id, device_id],
-                |r| {
-                    let (id, device_id, cidr, label, enabled, created_at) = r.try_into()?;
-                    Ok(DeviceRoute { id, device_id, cidr, label, enabled, created_at })
-                },
+                route_row,
             )
             .optional()?)
     }
@@ -1624,23 +1494,10 @@ impl Db {
             let existing: Option<(DeviceRoute, bool)> = tx
                 .query_row(
                     "SELECT r.id, r.device_id, r.cidr, r.label, r.enabled, r.created_at, d.enabled
-                     FROM device_routes r
-                     JOIN devices d ON d.id = r.device_id
+                     FROM device_routes r JOIN devices d ON d.id = r.device_id
                      WHERE r.id = ?1 AND r.device_id = ?2",
                     params![route_id, device_id],
-                    |r| {
-                        Ok((
-                            DeviceRoute {
-                                id: r.get(0)?,
-                                device_id: r.get(1)?,
-                                cidr: r.get(2)?,
-                                label: r.get(3)?,
-                                enabled: r.get(4)?,
-                                created_at: r.get(5)?,
-                            },
-                            r.get(6)?,
-                        ))
-                    },
+                    |r| Ok((route_row(r)?, r.get(6)?)),
                 )
                 .optional()?;
             let Some((mut route, device_enabled)) = existing else {
@@ -1707,27 +1564,25 @@ impl Db {
     /// On database failure.
     pub(crate) fn request_agent_update(&self, device: &Device, target: &str) -> DbResult<UpdateRequest> {
         let id = device.id;
-        let mut conn = self.c();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let queued = tx
-            .query_row(
-                "SELECT u.target FROM device_updates u JOIN devices d ON d.id = u.device_id
-                 WHERE d.id = ?1 AND d.enabled AND d.kind = 'agent' AND d.agent_version = ?2 AND u.allowed
-                 AND u.generation IS ?3 AND u.channel = ?4",
-                params![id, device.agent_version, device.update_generation, device.update_channel.as_str()],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?;
-        let outcome = match queued {
-            Some(existing) if existing.as_deref() == Some(target) => UpdateRequest::AlreadyQueued,
-            Some(_) => {
-                tx.execute("UPDATE device_updates SET target = ?2 WHERE device_id = ?1", params![id, target])?;
-                UpdateRequest::Queued
-            }
-            None => UpdateRequest::DeviceChanged,
-        };
-        tx.commit()?;
-        Ok(outcome)
+        self.immediate_transaction(|tx| {
+            let queued = tx
+                .query_row(
+                    "SELECT u.target FROM device_updates u JOIN devices d ON d.id = u.device_id
+                     WHERE d.id = ?1 AND d.enabled AND d.kind = 'agent' AND d.agent_version = ?2 AND u.allowed
+                     AND u.generation IS ?3 AND u.channel = ?4",
+                    params![id, device.agent_version, device.update_generation, device.update_channel.as_str()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(match queued {
+                Some(existing) if existing.as_deref() == Some(target) => UpdateRequest::AlreadyQueued,
+                Some(_) => {
+                    tx.execute("UPDATE device_updates SET target = ?2 WHERE device_id = ?1", params![id, target])?;
+                    UpdateRequest::Queued
+                }
+                None => UpdateRequest::DeviceChanged,
+            })
+        })
     }
 
     /// Records a sighting (handshake).
@@ -1823,36 +1678,34 @@ impl Db {
         is_default: Option<bool>,
         device_ids: Option<&[i64]>,
     ) -> DbResult<Option<DeviceGroup>> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        let Some(existing) = tx
-            .query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        if let Some(ids) = device_ids {
-            check_user_devices(&tx, existing.user_id, ids)?;
-        }
-        if let Some(n) = name {
-            tx.execute("UPDATE device_groups SET name = ?1 WHERE id = ?2", params![n, id]).map_err(conflict)?;
-        }
-        if let Some(def) = is_default {
-            if def {
-                tx.execute(
-                    "UPDATE device_groups SET is_default = 0 WHERE user_id = ?1 AND is_default = 1 AND id != ?2",
-                    params![existing.user_id, id],
-                )?;
+        self.transaction(|tx| {
+            let Some(existing) = tx
+                .query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if let Some(ids) = device_ids {
+                check_user_devices(tx, existing.user_id, ids)?;
             }
-            tx.execute("UPDATE device_groups SET is_default = ?1 WHERE id = ?2", params![def, id])?;
-        }
-        if let Some(ids) = device_ids {
-            tx.execute("DELETE FROM device_group_members WHERE group_id = ?1", [id])?;
-            add_group_members(&tx, id, ids)?;
-        }
-        let group = tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?;
-        tx.commit()?;
-        Ok(Some(group))
+            if let Some(n) = name {
+                tx.execute("UPDATE device_groups SET name = ?1 WHERE id = ?2", params![n, id]).map_err(conflict)?;
+            }
+            if let Some(def) = is_default {
+                if def {
+                    tx.execute(
+                        "UPDATE device_groups SET is_default = 0 WHERE user_id = ?1 AND is_default = 1 AND id != ?2",
+                        params![existing.user_id, id],
+                    )?;
+                }
+                tx.execute("UPDATE device_groups SET is_default = ?1 WHERE id = ?2", params![def, id])?;
+            }
+            if let Some(ids) = device_ids {
+                tx.execute("DELETE FROM device_group_members WHERE group_id = ?1", [id])?;
+                add_group_members(tx, id, ids)?;
+            }
+            Ok(Some(tx.query_row(&format!("SELECT {GROUP_COLS} FROM device_groups WHERE id = ?1"), [id], group_row)?))
+        })
     }
 
     /// Deletes a device group.
@@ -1861,14 +1714,6 @@ impl Db {
     /// On database failure.
     pub fn delete_device_group(&self, id: i64) -> DbResult<bool> {
         Ok(self.c().execute("DELETE FROM device_groups WHERE id = ?1", [id])? > 0)
-    }
-
-    /// Replaces the groups a device belongs to.
-    ///
-    /// # Errors
-    /// [`DbError::Invalid`] if any group does not belong to `user_id`.
-    pub fn set_device_groups(&self, device_id: i64, user_id: i64, group_ids: &[i64]) -> DbResult<()> {
-        self.edit_device(device_id, None, None, None, Some((user_id, group_ids)), None)
     }
 
     // ---- registration tokens ----
@@ -1910,8 +1755,8 @@ impl Db {
         .transpose()
     }
 
-    /// Consumes a token and creates its device atomically. Returns `None`
-    /// if the token was already used or has expired.
+    /// Consumes a token and creates its device atomically, optionally recording a
+    /// signed idempotent receipt. Returns `None` if the token was already used or expired.
     ///
     /// # Errors
     /// [`DbError::Conflict`] if the key or address is taken.
@@ -1921,46 +1766,33 @@ impl Db {
         name: &str,
         public_key: &str,
         address: Ipv4Addr,
-    ) -> DbResult<Option<i64>> {
-        self.register_device_inner(token_id, name, public_key, address, None)
-    }
-
-    pub(crate) fn register_device_inner(
-        &self,
-        token_id: &str,
-        name: &str,
-        public_key: &str,
-        address: Ipv4Addr,
         receipt: Option<ReceiptSigner<'_>>,
     ) -> DbResult<Option<i64>> {
-        let mut c = self.c();
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let time = now();
-        let token: Option<(i64, Option<String>)> = tx
-            .query_row(
-                "UPDATE reg_tokens SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL AND expires_at > ?1
-                 AND (NOT ?3 OR EXISTS (SELECT 1 FROM users WHERE id = user_id AND NOT disabled))
-                 RETURNING user_id, group_ids",
-                params![time, token_id, receipt.is_some()],
-                |r| r.try_into(),
-            )
-            .optional()?;
-        let Some((user, group_ids)) = token else { return Ok(None) };
-        let group_ids = parse_group_ids(group_ids)?;
-        let id = insert_device(&tx, user, name, public_key, address, time)?;
-        attach_device_groups(&tx, user, id, group_ids.as_deref())?;
-        if let Some(receipt) = receipt {
-            let device = read_device(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            tx.execute(
-                "INSERT INTO reg_receipts (token_id, device_id, request_hash, reply) VALUES (?1, ?2, ?3, ?4)",
-                params![token_id, id, receipt.request_hash, (receipt.sign)(&device)],
-            )?;
-            // The receipt is already signed. Keep only the transcript hash
-            // needed to recognize an exact retransmission.
-            tx.execute("UPDATE reg_tokens SET secret = X'' WHERE id = ?1", [token_id])?;
-        }
-        tx.commit()?;
-        Ok(Some(id))
+        self.immediate_transaction(|tx| {
+            let time = now();
+            let token: Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "UPDATE reg_tokens SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL AND expires_at > ?1
+                     AND (NOT ?3 OR EXISTS (SELECT 1 FROM users WHERE id = user_id AND NOT disabled))
+                     RETURNING user_id, group_ids",
+                    params![time, token_id, receipt.is_some()],
+                    |r| r.try_into(),
+                )
+                .optional()?;
+            let Some((user, group_ids)) = token else { return Ok(None) };
+            let group_ids = parse_group_ids(group_ids)?;
+            let id = insert_device(tx, user, name, public_key, address, time)?;
+            attach_device_groups(tx, user, id, group_ids.as_deref())?;
+            if let Some(receipt) = receipt {
+                let device = read_device(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                tx.execute(
+                    "INSERT INTO reg_receipts (token_id, device_id, request_hash, reply) VALUES (?1, ?2, ?3, ?4)",
+                    params![token_id, id, receipt.request_hash, (receipt.sign)(&device)],
+                )?;
+                tx.execute("UPDATE reg_tokens SET secret = X'' WHERE id = ?1", [token_id])?;
+            }
+            Ok(Some(id))
+        })
     }
 
     pub(crate) fn registration_receipt(&self, token_id: &str, request_hash: &str) -> DbResult<Option<(i64, String)>> {
@@ -2110,32 +1942,30 @@ impl Db {
     /// # Errors
     /// [`DbError::Conflict`] if the user name is taken.
     pub fn register_with_invite(&self, hash: &str, username: &str, password_hash: &str) -> DbResult<Option<User>> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        let role: Option<String> = tx
-            .query_row(
-                "SELECT role_id FROM invites WHERE id = ?1 AND used_at IS NULL AND expires_at > ?2",
-                params![hash, now()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(role) = role else { return Ok(None) };
-        let t = now();
-        let id = insert_user(&tx, username, password_hash, &role, t)?;
-        tx.execute("UPDATE invites SET used_by = ?1, used_at = ?2 WHERE id = ?3", params![id, t, hash])?;
-        let user = tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?;
-        tx.commit()?;
-        Ok(Some(user))
+        self.transaction(|tx| {
+            let role: Option<String> = tx
+                .query_row(
+                    "SELECT role_id FROM invites WHERE id = ?1 AND used_at IS NULL AND expires_at > ?2",
+                    params![hash, now()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(role) = role else { return Ok(None) };
+            let t = now();
+            let id = insert_user(tx, username, password_hash, &role, t)?;
+            tx.execute("UPDATE invites SET used_by = ?1, used_at = ?2 WHERE id = ?3", params![id, t, hash])?;
+            Ok(Some(tx.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row)?))
+        })
     }
 
     // ---- split DNS rules ----
 
     fn parse_stored_nameservers(raw: &str) -> DbResult<Vec<SocketAddrV4>> {
-        let mut addrs = Vec::new();
-        for part in raw.split(',').filter(|s| !s.is_empty()) {
-            let addr = parse_nameserver(part).ok_or(DbError::Corrupt("dns_rules.nameservers"))?;
-            addrs.push(addr);
-        }
+        let addrs: Vec<SocketAddrV4> = raw
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|part| parse_nameserver(part).ok_or(DbError::Corrupt("dns_rules.nameservers")))
+            .collect::<DbResult<_>>()?;
         if addrs.is_empty() || addrs.len() > MAX_DNS_NAMESERVERS {
             return Err(DbError::Corrupt("dns_rules.nameservers"));
         }
@@ -2165,33 +1995,8 @@ impl Db {
         Ok(())
     }
 
-    fn dns_rule_row(r: &Row<'_>) -> DbResult<DnsRuleRecord> {
-        let ns_raw: String = r.get(2)?;
-        Ok(DnsRuleRecord {
-            id: r.get(0)?,
-            domain: r.get(1)?,
-            nameservers: Self::parse_stored_nameservers(&ns_raw)?,
-            label: r.get(3)?,
-            enabled: r.get(4)?,
-            created_at: r.get(5)?,
-        })
-    }
-
     fn read_dns_rules(c: &Connection) -> DbResult<Vec<DnsRuleRecord>> {
-        collect(
-            c,
-            "SELECT id, domain, nameservers, label, enabled, created_at FROM dns_rules ORDER BY domain ASC, id ASC",
-            [],
-            Self::dns_rule_row,
-        )
-    }
-
-    /// All configured split DNS rules, ordered canonically by domain.
-    ///
-    /// # Errors
-    /// On database failure or corrupt stored data.
-    pub fn list_dns_rules(&self) -> DbResult<Vec<DnsRuleRecord>> {
-        self.dns_rules()
+        collect(c, &format!("SELECT {DNS_RULE_COLS} FROM dns_rules ORDER BY domain ASC, id ASC"), [], dns_rule_row)
     }
 
     /// One split DNS rule by id.
@@ -2199,10 +2004,15 @@ impl Db {
     /// # Errors
     /// On database failure or corrupt stored data.
     pub fn dns_rule(&self, id: i64) -> DbResult<Option<DnsRuleRecord>> {
-        let conn = self.c();
-        let mut stmt =
-            conn.prepare("SELECT id, domain, nameservers, label, enabled, created_at FROM dns_rules WHERE id = ?1")?;
-        stmt.query_and_then([id], Self::dns_rule_row)?.next().transpose()
+        read_dns_rule(&self.c(), id)
+    }
+
+    fn check_dns_rule_domain(tx: &Connection, domain: &str) -> DbResult<()> {
+        let internal = Self::read_settings(tx)?.dns_domain;
+        if !internal.is_empty() && domain_matches_or_is_subdomain(domain, &internal) {
+            return Err(DbError::DnsRuleMatchesInternalDomain);
+        }
+        Ok(())
     }
 
     /// Creates a split DNS rule inside an `IMMEDIATE` transaction.
@@ -2224,14 +2034,10 @@ impl Db {
         let clean_label = sanitize_route_label(label).map_err(DbError::Invalid)?;
         let encoded_ns = Self::encode_nameservers(nameservers);
         self.immediate_transaction(|tx| {
-            let settings = Self::read_settings(tx)?;
-            if !settings.dns_domain.is_empty() && domain_matches_or_is_subdomain(&domain, &settings.dns_domain) {
-                return Err(DbError::DnsRuleMatchesInternalDomain);
-            }
+            Self::check_dns_rule_domain(tx, &domain)?;
             let created_at = now();
             tx.execute(
-                "INSERT INTO dns_rules (domain, nameservers, label, enabled, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO dns_rules (domain, nameservers, label, enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![&domain, &encoded_ns, &clean_label, enabled, created_at],
             )
             .map_err(conflict)?;
@@ -2263,20 +2069,9 @@ impl Db {
         }
         let clean_label = label.map(sanitize_route_label).transpose().map_err(DbError::Invalid)?;
         self.immediate_transaction(|tx| {
-            let existing = {
-                let mut stmt = tx.prepare(
-                    "SELECT id, domain, nameservers, label, enabled, created_at FROM dns_rules WHERE id = ?1",
-                )?;
-                stmt.query_and_then([id], Self::dns_rule_row)?.next().transpose()?
-            };
-            let Some(mut rule) = existing else {
-                return Ok(None);
-            };
+            let Some(mut rule) = read_dns_rule(tx, id)? else { return Ok(None) };
             if let Some(d) = new_domain {
-                let settings = Self::read_settings(tx)?;
-                if !settings.dns_domain.is_empty() && domain_matches_or_is_subdomain(&d, &settings.dns_domain) {
-                    return Err(DbError::DnsRuleMatchesInternalDomain);
-                }
+                Self::check_dns_rule_domain(tx, &d)?;
                 rule.domain = d;
             }
             if let Some(ns) = nameservers {
@@ -2288,10 +2083,9 @@ impl Db {
             if let Some(e) = enabled {
                 rule.enabled = e;
             }
-            let encoded_ns = Self::encode_nameservers(&rule.nameservers);
             tx.execute(
                 "UPDATE dns_rules SET domain = ?1, nameservers = ?2, label = ?3, enabled = ?4 WHERE id = ?5",
-                params![&rule.domain, &encoded_ns, &rule.label, rule.enabled, id],
+                params![&rule.domain, Self::encode_nameservers(&rule.nameservers), &rule.label, rule.enabled, id],
             )
             .map_err(conflict)?;
             Ok(Some(rule))
@@ -2323,13 +2117,13 @@ impl Db {
         Ok(settings)
     }
 
-    /// Replaces the settings.
+    /// Replaces the settings and returns the normalized stored value.
     ///
     /// # Errors
     /// [`DbError::Invalid`] if `dns_domain` is non-empty and invalid,
     /// [`DbError::DnsDomainConflict`] if `dns_domain` conflicts with a split DNS rule,
     /// or on database failure.
-    pub fn set_settings(&self, s: &Settings) -> DbResult<()> {
+    pub fn set_settings(&self, s: &Settings) -> DbResult<Settings> {
         let mut normalized = s.clone();
         let trimmed = normalized.dns_domain.trim();
         normalized.dns_domain = if trimmed.is_empty() {
@@ -2351,15 +2145,13 @@ impl Db {
                     return Err(DbError::DnsDomainConflict);
                 }
             }
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('settings', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
-                [&json],
-            )?;
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('dns_domain', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
-                [&normalized.dns_domain],
-            )?;
-            Ok(())
+            for (k, v) in [("settings", &json), ("dns_domain", &normalized.dns_domain)] {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+                    params![k, v],
+                )?;
+            }
+            Ok(normalized)
         })
     }
 
@@ -2397,21 +2189,49 @@ mod tests {
         (db, u)
     }
 
+    fn ip(h: u8) -> Ipv4Addr {
+        Ipv4Addr::new(10, 77, 0, h)
+    }
+
+    fn reopen(db: Db) -> Db {
+        Db::init(db.conn.into_inner().unwrap()).unwrap()
+    }
+
+    fn table_exists(db: &Db, name: &str) -> bool {
+        db.c()
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [name], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    fn tok(id: &str, user_id: i64, expires_at: i64) -> RegTokenRow {
+        RegTokenRow {
+            id: id.into(),
+            user_id,
+            secret: vec![1; 18],
+            name: String::new(),
+            group_ids: None,
+            expires_at,
+            used_at: None,
+        }
+    }
+
     #[test]
     fn failed_account_changes_restore_all_fields() {
         let (db, user) = db_with_user();
-        let conn = db.c();
-        conn.execute("INSERT INTO sessions VALUES ('s', ?1, '', 1, 0, 0, 0, '', '')", [user.id]).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER stop_cleanup BEFORE DELETE ON sessions
-                            BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
-        )
-        .unwrap();
-        drop(conn);
+        {
+            let conn = db.c();
+            conn.execute("INSERT INTO sessions VALUES ('s', ?1, '', 1, 0, 0, 0, '', '')", [user.id]).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER stop_cleanup BEFORE DELETE ON sessions
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
+            .unwrap();
+        }
         assert!(db.update_user(user.id, Some("admin"), Some(true)).is_err());
         let stored = db.user(user.id).unwrap().unwrap();
-        assert_eq!(stored.role, user.role);
-        assert_eq!(stored.disabled, user.disabled);
+        assert_eq!((stored.role, stored.disabled), (user.role, user.disabled));
         assert!(db.set_password(user.id, "new").is_err());
         assert_eq!(db.user(user.id).unwrap().unwrap().password_hash, user.password_hash);
     }
@@ -2420,12 +2240,11 @@ mod tests {
     fn retired_entities_keep_their_ids_across_reopen() {
         let (db, user) = db_with_user();
         let group = db.device_groups().unwrap()[0].id;
-        let ip = Ipv4Addr::LOCALHOST;
-        let device = db.create_device(user.id, "old", "old-key", ip).unwrap();
+        let device = db.create_device(user.id, "old", "old-key", Ipv4Addr::LOCALHOST).unwrap();
         db.delete_user(user.id).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        let db = reopen(db);
         let replacement = db.create_user("new", "h", "user").unwrap();
-        let new_device = db.create_device(replacement.id, "new", "new-key", ip).unwrap();
+        let new_device = db.create_device(replacement.id, "new", "new-key", Ipv4Addr::LOCALHOST).unwrap();
         assert_ne!(replacement.id, user.id);
         assert_ne!(db.device_groups().unwrap()[0].id, group);
         assert_ne!(new_device, device);
@@ -2434,17 +2253,16 @@ mod tests {
     #[test]
     fn migrating_existing_update_requests_preserves_release_consent() {
         let (db, user) = db_with_user();
-        let id = db.create_device(user.id, "router", "key", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let id = db.create_device(user.id, "router", "key", ip(2)).unwrap();
         db.device_report(id, "router", "linux", "0.3.0", Some((true, Some("epoch:1"))), None, false).unwrap();
         db.request_agent_update(&db.device(id).unwrap().unwrap(), "0.4.0").unwrap();
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute("ALTER TABLE device_updates DROP COLUMN channel", []).unwrap();
-        let db = Db::init(conn).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
-        let device = db.device(id).unwrap().unwrap();
-        assert_eq!(device.update_channel, UpdateChannel::Release);
-        assert_eq!(device.update_generation.as_deref(), Some("epoch:1"));
-        assert_eq!(device.update_target.as_deref(), Some("0.4.0"));
+        db.c().execute("ALTER TABLE device_updates DROP COLUMN channel", []).unwrap();
+        let db = reopen(reopen(db));
+        let d = db.device(id).unwrap().unwrap();
+        assert_eq!(
+            (d.update_channel, d.update_generation.as_deref(), d.update_target.as_deref()),
+            (UpdateChannel::Release, Some("epoch:1"), Some("0.4.0"))
+        );
     }
 
     #[test]
@@ -2458,75 +2276,39 @@ mod tests {
     #[test]
     fn registration_tokens_are_single_use() {
         let (db, u) = db_with_user();
-        let t = RegTokenRow {
-            id: "abc".into(),
-            user_id: u.id,
-            secret: vec![1; 18],
-            name: String::new(),
-            group_ids: None,
-            expires_at: now() + 60,
-            used_at: None,
-        };
-        db.create_reg_token(&t).unwrap();
-        let ip = Ipv4Addr::new(10, 77, 0, 2);
-        let id = db.register_device("abc", "box", "key1", ip).unwrap();
+        db.create_reg_token(&tok("abc", u.id, now() + 60)).unwrap();
+        let id = db.register_device("abc", "box", "key1", ip(2), None).unwrap();
         assert!(id.is_some());
-        assert_eq!(db.register_device("abc", "box", "key2", Ipv4Addr::new(10, 77, 0, 3)).unwrap(), None);
+        assert_eq!(db.register_device("abc", "box", "key2", ip(3), None).unwrap(), None);
         let d = db.device(id.unwrap()).unwrap().unwrap();
-        assert_eq!((d.address, d.kind, d.user_id), (ip, DeviceKind::Agent, u.id));
+        assert_eq!((d.address, d.kind, d.user_id), (ip(2), DeviceKind::Agent, u.id));
     }
 
     #[test]
     fn expired_tokens_are_rejected() {
         let (db, u) = db_with_user();
-        let t = RegTokenRow {
-            id: "old".into(),
-            user_id: u.id,
-            secret: vec![],
-            name: String::new(),
-            group_ids: None,
-            expires_at: now() - 1,
-            used_at: None,
-        };
-        db.create_reg_token(&t).unwrap();
-        assert_eq!(db.register_device("old", "x", "k", Ipv4Addr::new(10, 77, 0, 2)).unwrap(), None);
+        db.create_reg_token(&tok("old", u.id, now() - 1)).unwrap();
+        assert_eq!(db.register_device("old", "x", "k", ip(2), None).unwrap(), None);
     }
 
     #[test]
     fn receipt_requires_an_active_owner_and_unexpired_token() {
         let (db, user) = db_with_user();
-        let token = RegTokenRow {
-            id: "receipt".into(),
-            user_id: user.id,
-            secret: vec![1; 18],
-            name: String::new(),
-            group_ids: None,
-            expires_at: now() + 60,
-            used_at: None,
-        };
-        db.create_reg_token(&token).unwrap();
-        let id = db
-            .register_device_inner(
-                &token.id,
-                "phone",
-                "key",
-                Ipv4Addr::new(10, 77, 0, 2),
-                Some(ReceiptSigner { request_hash: "hash", sign: &|_| "signed reply".into() }),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(db.registration_receipt(&token.id, "hash").unwrap(), Some((id, "signed reply".into())));
+        db.create_reg_token(&tok("receipt", user.id, now() + 60)).unwrap();
+        let signer = ReceiptSigner { request_hash: "hash", sign: &|_| "signed reply".into() };
+        let id = db.register_device("receipt", "phone", "key", ip(2), Some(signer)).unwrap().unwrap();
+        assert_eq!(db.registration_receipt("receipt", "hash").unwrap(), Some((id, "signed reply".into())));
         db.update_user(user.id, None, Some(true)).unwrap();
-        assert_eq!(db.registration_receipt(&token.id, "hash").unwrap(), None);
+        assert_eq!(db.registration_receipt("receipt", "hash").unwrap(), None);
         db.update_user(user.id, None, Some(false)).unwrap();
-        db.c().execute("UPDATE reg_tokens SET expires_at = ?1 WHERE id = ?2", params![now(), token.id]).unwrap();
-        assert_eq!(db.registration_receipt(&token.id, "hash").unwrap(), None);
+        db.c().execute("UPDATE reg_tokens SET expires_at = ?1 WHERE id = 'receipt'", [now()]).unwrap();
+        assert_eq!(db.registration_receipt("receipt", "hash").unwrap(), None);
     }
 
     #[test]
     fn deleting_a_user_cascades() {
         let (db, u) = db_with_user();
-        db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        db.create_device(u.id, "box", "k", ip(2)).unwrap();
         assert_eq!(db.devices().unwrap().len(), 1);
         assert!(db.delete_user(u.id).unwrap());
         assert!(db.devices().unwrap().is_empty());
@@ -2535,61 +2317,37 @@ mod tests {
     #[test]
     fn migrating_legacy_db_drops_resources_and_stale_role_perms() {
         let (db, u) = db_with_user();
-        let device_id = db.create_device(u.id, "box", "k", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
+        let device_id = db.create_device(u.id, "box", "k", ip(2)).unwrap();
         let acl_id = db.create_acl_rule(Subject::Any, Subject::User(u.id), "allow http").unwrap();
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE resources (
-                 id INTEGER PRIMARY KEY,
-                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                 host TEXT NOT NULL UNIQUE,
-                 device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-                 target_port INTEGER NOT NULL,
-                 target_scheme TEXT NOT NULL,
-                 access TEXT NOT NULL,
-                 basic_user TEXT NOT NULL DEFAULT '',
-                 secret_hash TEXT NOT NULL DEFAULT '',
-                 enabled INTEGER NOT NULL DEFAULT 1,
-                 created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );
-             CREATE TABLE resource_grants (
-                 resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
-                 subject TEXT NOT NULL,
-                 PRIMARY KEY (resource_id, subject)
-             );
-             INSERT INTO roles (id, name, permissions)
-                 VALUES ('operator', 'Operator', '[\"devices.all\",\"resources.all\"]');",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO resources (id, user_id, host, device_id, target_port, target_scheme, access, created_at, updated_at)
-             VALUES (1, ?1, 'app.example.com', ?2, 80, 'http', 'users', 1, 1)",
-            params![u.id, device_id],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO resource_grants (resource_id, subject) VALUES (1, 'all')", []).unwrap();
-
-        let db = Db::init(conn).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
-        let conn = db.c();
-        for table in ["resources", "resource_grants"] {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                    [table],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert!(!exists, "{table} should be dropped");
+        {
+            let conn = db.c();
+            conn.execute_batch(
+                "CREATE TABLE resources (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     host TEXT NOT NULL UNIQUE, device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                     target_port INTEGER NOT NULL, target_scheme TEXT NOT NULL, access TEXT NOT NULL,
+                     basic_user TEXT NOT NULL DEFAULT '', secret_hash TEXT NOT NULL DEFAULT '',
+                     enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE resource_grants (resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+                     subject TEXT NOT NULL, PRIMARY KEY (resource_id, subject));
+                 INSERT INTO roles (id, name, permissions) VALUES ('operator', 'Operator', '[\"devices.all\",\"resources.all\"]');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resources (id, user_id, host, device_id, target_port, target_scheme, access, created_at, updated_at)
+                 VALUES (1, ?1, 'app.example.com', ?2, 80, 'http', 'users', 1, 1)",
+                params![u.id, device_id],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO resource_grants (resource_id, subject) VALUES (1, 'all')", []).unwrap();
         }
-        drop(conn);
-
+        let db = reopen(reopen(db));
+        for table in ["resources", "resource_grants"] {
+            assert!(!table_exists(&db, table), "{table} should be dropped");
+        }
         assert_eq!(db.user(u.id).unwrap().unwrap().username, "alice");
         assert_eq!(db.device(device_id).unwrap().unwrap().name, "box");
         let acls = db.acl_rules().unwrap();
-        assert_eq!(acls.len(), 1);
-        assert_eq!(acls[0].id, acl_id);
+        assert_eq!((acls.len(), acls[0].id), (1, acl_id));
         let operator = db.roles().unwrap().into_iter().find(|r| r.id == "operator").unwrap();
         assert_eq!(operator.permissions, vec!["devices.all"]);
     }
@@ -2597,94 +2355,73 @@ mod tests {
     #[test]
     fn migrating_legacy_acl_rules_fails_closed_and_deduplicates() {
         let (db, u) = db_with_user();
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute_batch(
-            "DROP TABLE acl_rules;
-             CREATE TABLE acl_rules (id INTEGER PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
-                 ports TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
-             INSERT INTO acl_rules (id, src, dst, ports, description, created_at) VALUES
-                 (1, 'user:1', 'user:2', 'tcp:80', '', 1), (2, 'user:2', 'user:1', 'tcp:80', '', 1),
-                 (3, 'user:1', 'device:5', '', '', 1), (4, 'user:1', 'device:6', '', '', 1),
-                 (5, 'device:6', 'user:1', 'tcp:443', '', 1), (6, 'user:2', 'device:7', '', 'a', 1),
-                 (7, 'device:7', 'user:2', '', 'b', 1), (8, 'any', 'any', '', 'self', 1);",
-        )
-        .unwrap();
-
-        let db = Db::init(conn).unwrap();
+        db.c()
+            .execute_batch(
+                "DROP TABLE acl_rules;
+                 CREATE TABLE acl_rules (id INTEGER PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL,
+                     ports TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 INSERT INTO acl_rules (id, src, dst, ports, description, created_at) VALUES
+                     (1, 'user:1', 'user:2', 'tcp:80', '', 1), (2, 'user:2', 'user:1', 'tcp:80', '', 1),
+                     (3, 'user:1', 'device:5', '', '', 1), (4, 'user:1', 'device:6', '', '', 1),
+                     (5, 'device:6', 'user:1', 'tcp:443', '', 1), (6, 'user:2', 'device:7', '', 'a', 1),
+                     (7, 'device:7', 'user:2', '', 'b', 1), (8, 'any', 'any', '', 'self', 1);",
+            )
+            .unwrap();
+        let db = reopen(db);
         let has_ports: Option<i32> = db
             .c()
             .query_row("SELECT 1 FROM pragma_table_info('acl_rules') WHERE name = 'ports'", [], |r| r.get(0))
             .optional()
             .unwrap();
         assert!(has_ports.is_none(), "ports column should be dropped");
-
         let acls = db.acl_rules().unwrap();
         assert_eq!(acls.len(), 2);
         assert_eq!((acls[0].id, &acls[0].src, &acls[0].dst), (6, &Subject::User(2), &Subject::Device(7)));
         assert_eq!((acls[1].id, &acls[1].src, &acls[1].dst), (8, &Subject::Any, &Subject::Any));
 
-        // New single-row symmetric rules survive subsequent restarts untouched.
         let new_id = db.create_acl_rule(Subject::User(u.id), Subject::Any, "symmetric").unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        let db = reopen(db);
         let acls = db.acl_rules().unwrap();
-        assert_eq!(acls.len(), 3);
-        assert_eq!(acls[2].id, new_id);
+        assert_eq!((acls.len(), acls[2].id), (3, new_id));
     }
 
     #[test]
     fn migrating_legacy_manual_devices_and_e2ee_table() {
         let (db, u) = db_with_user();
-        let agent_id = db.create_device(u.id, "agent", "k-agent", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE device_e2ee (
-                 device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
-             );",
-        )
-        .unwrap();
-        conn.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [agent_id]).unwrap();
-        conn.execute(
-            "INSERT INTO devices (user_id, name, public_key, address, kind, enabled, created_at)
-             VALUES (?1, 'legacy-manual', 'k-manual', '10.77.0.3', 'manual', 1, 1)",
-            [u.id],
-        )
-        .unwrap();
-        let manual_id = conn.last_insert_rowid();
-
-        let db = Db::init(conn).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
-
-        let exists: bool = db
-            .c()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'device_e2ee')",
-                [],
-                |r| r.get(0),
+        let agent_id = db.create_device(u.id, "agent", "k-agent", ip(2)).unwrap();
+        let manual_id = {
+            let conn = db.c();
+            conn.execute_batch(
+                "CREATE TABLE device_e2ee (device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE);",
             )
             .unwrap();
-        assert!(!exists, "device_e2ee should be dropped");
-
+            conn.execute("INSERT INTO device_e2ee (device_id) VALUES (?1)", [agent_id]).unwrap();
+            conn.execute(
+                "INSERT INTO devices (user_id, name, public_key, address, kind, enabled, created_at)
+                 VALUES (?1, 'legacy-manual', 'k-manual', '10.77.0.3', 'manual', 1, 1)",
+                [u.id],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let db = reopen(reopen(db));
+        assert!(!table_exists(&db, "device_e2ee"), "device_e2ee should be dropped");
         let agent = db.device(agent_id).unwrap().unwrap();
-        assert!(agent.enabled);
-        assert_eq!(agent.kind, DeviceKind::Agent);
-
+        assert_eq!((agent.enabled, agent.kind), (true, DeviceKind::Agent));
         let manual = db.device(manual_id).unwrap().unwrap();
-        assert!(!manual.enabled);
-        assert_eq!(manual.kind, DeviceKind::Manual);
-        assert!(matches!(db.update_device(manual_id, None, Some(true)), Err(DbError::Invalid(_))));
+        assert_eq!((manual.enabled, manual.kind), (false, DeviceKind::Manual));
+        assert!(matches!(db.edit_device(manual_id, None, None, Some(true), None, None), Err(DbError::Invalid(_))));
     }
 
     #[test]
     fn settings_roundtrip() {
         let db = Db::memory().unwrap();
-        assert_eq!(db.settings().unwrap(), Settings::default());
-        assert_eq!(db.server_update_channel().unwrap(), None);
+        assert_eq!((db.settings().unwrap(), db.server_update_channel().unwrap()), (Settings::default(), None));
         let s = Settings { require_2fa: true, registration: Registration::Invite, ..Settings::default() };
         db.set_settings(&s).unwrap();
         assert_eq!(db.settings().unwrap(), s);
         db.set_server_update_channel(UpdateChannel::Main).unwrap();
         assert_eq!(db.server_update_channel().unwrap(), Some(UpdateChannel::Main));
-        // Updating general settings preserves the server update channel override.
         db.set_settings(&Settings::default()).unwrap();
         assert_eq!(db.server_update_channel().unwrap(), Some(UpdateChannel::Main));
         db.set_server_update_channel(UpdateChannel::Release).unwrap();
@@ -2699,10 +2436,9 @@ mod tests {
         assert_eq!(u.role, "user");
         assert!(db.register_with_invite("h", "carol", "x").unwrap().is_none());
         let groups = db.device_groups().unwrap();
-        assert_eq!(groups.len(), 1);
         assert_eq!(
-            (groups[0].user_id, groups[0].name.as_str(), groups[0].is_default),
-            (u.id, DEFAULT_GROUP_NAME, true)
+            (groups.len(), groups[0].user_id, groups[0].name.as_str(), groups[0].is_default),
+            (1, u.id, DEFAULT_GROUP_NAME, true)
         );
     }
 
@@ -2712,38 +2448,30 @@ mod tests {
         let def = db.device_groups().unwrap().into_iter().find(|g| g.user_id == u.id).unwrap();
         assert!(def.is_default && def.name == DEFAULT_GROUP_NAME);
 
-        let a = db.create_device(u.id, "A", "k1", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
-        let b = db.create_device_in_groups(u.id, "B", "k2", Ipv4Addr::new(10, 77, 0, 3), Some(&[])).unwrap();
-        assert!(db.device_group_members().unwrap().contains(&(def.id, a)));
-        assert!(!db.device_group_members().unwrap().contains(&(def.id, b)));
-        assert!(matches!(
-            db.create_device_in_groups(u.id, "C", "k3", Ipv4Addr::new(10, 77, 0, 4), Some(&[999])),
-            Err(DbError::Invalid(_))
-        ));
+        let a = db.create_device(u.id, "A", "k1", ip(2)).unwrap();
+        let b = db.create_device(u.id, "B", "k2", ip(3)).unwrap();
+        db.edit_device(b, None, None, None, Some((u.id, &[])), None).unwrap();
+        let m = db.device_group_members().unwrap();
+        assert!(m.contains(&(def.id, a)) && !m.contains(&(def.id, b)));
+        assert!(matches!(db.edit_device(b, None, None, None, Some((u.id, &[999])), None), Err(DbError::Invalid(_))));
 
-        // Removing the default group stays removed across re-init.
         db.c().execute("DELETE FROM device_groups WHERE id = ?1", [def.id]).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        let db = reopen(db);
         assert!(!db.device_groups().unwrap().iter().any(|g| g.user_id == u.id && g.is_default));
 
-        // Legacy migration creates default groups and migrates existing devices once.
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute_batch("DROP TABLE device_group_members; DROP TABLE device_groups;").unwrap();
-        let db = Db::init(conn).unwrap();
+        db.c().execute_batch("DROP TABLE device_group_members; DROP TABLE device_groups;").unwrap();
+        let db = reopen(db);
         let migrated_def = db.device_groups().unwrap().into_iter().find(|g| g.user_id == u.id && g.is_default).unwrap();
         let members = db.device_group_members().unwrap();
-        assert!(members.contains(&(migrated_def.id, a)));
-        assert!(members.contains(&(migrated_def.id, b)));
+        assert!(members.contains(&(migrated_def.id, a)) && members.contains(&(migrated_def.id, b)));
     }
 
     #[test]
     fn migrating_gateway_enabled_column_is_idempotent() {
         let (db, u) = db_with_user();
-        let dev = db.create_device(u.id, "gw", "k-gw", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute("ALTER TABLE devices DROP COLUMN gateway_enabled", []).unwrap();
-        let db = Db::init(conn).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
+        let dev = db.create_device(u.id, "gw", "k-gw", ip(2)).unwrap();
+        db.c().execute("ALTER TABLE devices DROP COLUMN gateway_enabled", []).unwrap();
+        let db = reopen(reopen(db));
         assert!(!db.device(dev).unwrap().unwrap().gateway_enabled);
         assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true).unwrap());
         assert!(!db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true).unwrap());
@@ -2756,10 +2484,9 @@ mod tests {
     fn device_routes_crud_validation_overlap_and_cascade() {
         let (db, u) = db_with_user();
         let overlay = Ipv4Cidr::parse_cidr("10.77.0.0/16").unwrap();
-        let gw1 = db.create_device(u.id, "gw1", "k1", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
-        let gw2 = db.create_device(u.id, "gw2", "k2", Ipv4Addr::new(10, 77, 0, 3)).unwrap();
+        let gw1 = db.create_device(u.id, "gw1", "k1", ip(2)).unwrap();
+        let gw2 = db.create_device(u.id, "gw2", "k2", ip(3)).unwrap();
 
-        // Validation rejects bad CIDRs, overlay overlaps, and bad labels.
         for bad in ["0.0.0.0/0", "10.0.0.0/7", "192.168.1.1/24", "127.0.0.0/8", "10.77.5.0/24", "10.0.0.0/8"] {
             assert!(matches!(db.create_device_route(gw1, bad, "", true, overlay), Err(DbError::Invalid(_))), "{bad}");
         }
@@ -2768,58 +2495,52 @@ mod tests {
             Err(DbError::Invalid(_))
         ));
 
-        // Create and sort canonically.
         let r_hi = db.create_device_route(gw1, "192.168.20.0/24", "  Lab  ", true, overlay).unwrap();
         let r_lo = db.create_device_route(gw1, "192.168.10.0/24", "Office", true, overlay).unwrap();
         assert_eq!(r_hi.label, "Lab");
-        let list = db.device_routes(gw1).unwrap();
-        assert_eq!(list.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>(), ["192.168.10.0/24", "192.168.20.0/24"]);
-
-        // Duplicate on same device -> Conflict.
+        assert_eq!(
+            db.device_routes(gw1).unwrap().iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>(),
+            ["192.168.10.0/24", "192.168.20.0/24"]
+        );
         assert!(matches!(
             db.create_device_route(gw1, "192.168.10.0/24", "Dup", false, overlay),
             Err(DbError::Conflict)
         ));
-
-        // Overlapping enabled route on another enabled device -> RouteOverlap.
         assert!(matches!(
             db.create_device_route(gw2, "192.168.10.128/25", "Sub", true, overlay),
             Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
         ));
 
-        // Disabled route staging is allowed, enabling fails until original is disabled.
         let staged = db.create_device_route(gw2, "192.168.10.0/24", "Failover", false, overlay).unwrap();
         assert!(matches!(
             db.update_device_route(gw2, staged.id, None, Some(true), overlay),
             Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
         ));
         db.update_device_route(gw1, r_lo.id, Some("Old Office"), Some(false), overlay).unwrap();
-        let promoted = db.update_device_route(gw2, staged.id, None, Some(true), overlay).unwrap().unwrap();
-        assert!(promoted.enabled);
+        assert!(db.update_device_route(gw2, staged.id, None, Some(true), overlay).unwrap().unwrap().enabled);
 
-        // Disabling gw2 frees the subnet; re-enabling gw2 conflicts once gw1 reclaims it.
-        db.set_device_enabled(gw2, false, overlay).unwrap();
+        db.edit_device(gw2, None, None, Some(false), None, Some(overlay)).unwrap();
         db.update_device_route(gw1, r_lo.id, None, Some(true), overlay).unwrap();
         assert!(matches!(
-            db.set_device_enabled(gw2, true, overlay),
+            db.edit_device(gw2, None, None, Some(true), None, Some(overlay)),
             Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
         ));
 
-        // Re-enabling a device whose enabled route overlaps a changed overlay fails with OverlayConflict.
         let new_overlay = Ipv4Cidr::parse_cidr("192.168.10.0/24").unwrap();
-        db.set_device_enabled(gw1, false, overlay).unwrap();
-        assert!(matches!(db.set_device_enabled(gw1, true, new_overlay), Err(DbError::OverlayConflict)));
+        db.edit_device(gw1, None, None, Some(false), None, Some(overlay)).unwrap();
+        assert!(matches!(
+            db.edit_device(gw1, None, None, Some(true), None, Some(new_overlay)),
+            Err(DbError::OverlayConflict)
+        ));
 
-        // Delete route & cascade on device deletion.
-        assert!(db.delete_device_route(gw1, r_hi.id).unwrap());
-        assert!(!db.delete_device_route(gw1, r_hi.id).unwrap());
+        assert!(db.delete_device_route(gw1, r_hi.id).unwrap() && !db.delete_device_route(gw1, r_hi.id).unwrap());
         assert!(db.delete_device(gw1).unwrap());
         assert_eq!(db.device_routes(gw1).unwrap(), []);
     }
 
     #[test]
     fn gateway_eligible_os_allowlist() {
-        for eligible in [
+        for ok in [
             "",
             "   ",
             "linux",
@@ -2832,9 +2553,9 @@ mod tests {
             "openwrt-mips",
             "openwrt/aarch64",
         ] {
-            assert!(is_gateway_eligible_os(eligible), "expected eligible: {eligible:?}");
+            assert!(is_gateway_eligible_os(ok), "expected eligible: {ok:?}");
         }
-        for ineligible in [
+        for bad in [
             "macos",
             "macos-aarch64",
             "macOS-x86_64",
@@ -2847,43 +2568,32 @@ mod tests {
             "linuxish",
             "openwrt2",
         ] {
-            assert!(!is_gateway_eligible_os(ineligible), "expected ineligible: {ineligible:?}");
+            assert!(!is_gateway_eligible_os(bad), "expected ineligible: {bad:?}");
         }
     }
 
     #[test]
     fn migrating_devices_dns_name_backfill_is_idempotent_and_deduplicates() {
         let (db, u) = db_with_user();
-        let d1 = db.create_device(u.id, "Laptop", "k1", Ipv4Addr::new(10, 77, 0, 2)).unwrap();
-        let d2 = db.create_device(u.id, "Laptop", "k2", Ipv4Addr::new(10, 77, 0, 3)).unwrap();
-        let d3 = db.create_device(u.id, "!!!", "k3", Ipv4Addr::new(10, 77, 0, 4)).unwrap();
-        assert_eq!(db.device(d1).unwrap().unwrap().dns_name, "laptop");
-        assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "laptop-2");
-        assert_eq!(db.device(d3).unwrap().unwrap().dns_name, "device");
+        let d1 = db.create_device(u.id, "Laptop", "k1", ip(2)).unwrap();
+        let d2 = db.create_device(u.id, "Laptop", "k2", ip(3)).unwrap();
+        let d3 = db.create_device(u.id, "!!!", "k3", ip(4)).unwrap();
+        let names = |db: &Db| [d1, d2, d3].map(|id| db.device(id).unwrap().unwrap().dns_name);
+        assert_eq!(names(&db), ["laptop", "laptop-2", "device"]);
+        db.c().execute_batch("DROP INDEX idx_devices_dns_name; ALTER TABLE devices DROP COLUMN dns_name;").unwrap();
+        let db = reopen(reopen(db));
+        assert_eq!(names(&db), ["laptop", "laptop-2", "device"]);
 
-        // Simulate legacy table lacking dns_name column and index.
-        let conn = db.conn.into_inner().unwrap();
-        conn.execute_batch("DROP INDEX idx_devices_dns_name; ALTER TABLE devices DROP COLUMN dns_name;").unwrap();
-
-        let db = Db::init(conn).unwrap();
-        let db = Db::init(db.conn.into_inner().unwrap()).unwrap();
-        assert_eq!(db.device(d1).unwrap().unwrap().dns_name, "laptop");
-        assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "laptop-2");
-        assert_eq!(db.device(d3).unwrap().unwrap().dns_name, "device");
-
-        // Renaming dns_name validates and enforces uniqueness.
-        assert!(matches!(db.set_device_dns_name(d2, "laptop"), Err(DbError::DnsNameConflict)));
-        assert!(matches!(db.set_device_dns_name(d2, "-bad"), Err(DbError::Invalid(_))));
-        db.set_device_dns_name(d2, "Work-Laptop").unwrap();
+        assert!(matches!(db.edit_device(d2, None, Some("laptop"), None, None, None), Err(DbError::DnsNameConflict)));
+        assert!(matches!(db.edit_device(d2, None, Some("-bad"), None, None, None), Err(DbError::Invalid(_))));
+        db.edit_device(d2, None, Some("Work-Laptop"), None, None, None).unwrap();
         assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "work-laptop");
     }
 
     #[test]
     fn dns_rules_crud_and_settings_dns_domain_conflicts() {
         let db = Db::memory().unwrap();
-        let server_ip = Ipv4Addr::new(10, 77, 0, 1);
-
-        // Default dns_domain is warren.internal, even when only legacy settings JSON exists.
+        let server_ip = ip(1);
         assert_eq!(db.settings().unwrap().dns_domain, DEFAULT_DNS_DOMAIN);
         db.c()
             .execute(
@@ -2893,15 +2603,11 @@ mod tests {
             .unwrap();
         assert_eq!(db.settings().unwrap().dns_domain, DEFAULT_DNS_DOMAIN);
 
-        // Explicitly disabling internal naming persists empty string across reads.
         db.set_settings(&Settings { dns_domain: String::new(), ..Settings::default() }).unwrap();
         assert_eq!(db.settings().unwrap().dns_domain, "");
-
-        // Re-enable with custom internal domain.
         db.set_settings(&Settings { dns_domain: "Mesh.Example.COM.".into(), ..Settings::default() }).unwrap();
         assert_eq!(db.settings().unwrap().dns_domain, "mesh.example.com");
 
-        // Rejects rule matching internal domain, bad server IP, and bad domain.
         let ns1 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 53), 53);
         let ns2 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 54), 5353);
         assert!(matches!(
@@ -2914,31 +2620,27 @@ mod tests {
         ));
         assert!(matches!(db.create_dns_rule("corp.example.com", &[], "", true, server_ip), Err(DbError::Invalid(_))));
 
-        // Create two rules and verify canonical ordering by domain.
         let r2 = db.create_dns_rule("Zeta.Example.", &[ns1], "  Zeta  ", true, server_ip).unwrap();
         let r1 = db.create_dns_rule("alpha.local", &[ns1, ns2], "Alpha", false, server_ip).unwrap();
-        assert_eq!(r2.domain, "zeta.example");
-        assert_eq!(r2.label, "Zeta");
-        let list = db.list_dns_rules().unwrap();
-        assert_eq!(list.iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(), ["alpha.local", "zeta.example"]);
-
-        // Duplicate domain fails with Conflict.
+        assert_eq!((r2.domain.as_str(), r2.label.as_str()), ("zeta.example", "Zeta"));
+        assert_eq!(
+            db.dns_rules().unwrap().iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(),
+            ["alpha.local", "zeta.example"]
+        );
         assert!(matches!(db.create_dns_rule("ALPHA.LOCAL", &[ns1], "", true, server_ip), Err(DbError::Conflict)));
-
-        // Setting internal dns_domain to an existing rule's domain fails with DnsDomainConflict.
         assert!(matches!(
             db.set_settings(&Settings { dns_domain: "zeta.example".into(), ..Settings::default() }),
             Err(DbError::DnsDomainConflict)
         ));
 
-        // Update and delete.
         let updated = db
             .update_dns_rule(r1.id, Some("beta.local"), Some(&[ns2]), Some("Beta"), Some(true), server_ip)
             .unwrap()
             .unwrap();
-        assert_eq!((updated.domain.as_str(), updated.label.as_str(), updated.enabled), ("beta.local", "Beta", true));
-        assert_eq!(updated.nameservers, vec![ns2]);
-        assert!(db.delete_dns_rule(r1.id).unwrap());
-        assert!(!db.delete_dns_rule(r1.id).unwrap());
+        assert_eq!(
+            (updated.domain.as_str(), updated.label.as_str(), updated.enabled, &updated.nameservers),
+            ("beta.local", "Beta", true, &vec![ns2])
+        );
+        assert!(db.delete_dns_rule(r1.id).unwrap() && !db.delete_dns_rule(r1.id).unwrap());
     }
 }

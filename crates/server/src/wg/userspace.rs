@@ -119,7 +119,7 @@ impl Userspace {
     /// Creates the TUN interface, binds the UDP port and starts the packet tasks.
     pub fn start(spec: HubSpec) -> Result<Arc<Userspace>, WgError> {
         let tun = open_tun(&spec.iface).map_err(|source| WgError::Io { what: "creating TUN device", source })?;
-        let addr = AllowedIp { addr: IpAddr::V4(spec.network.server_ip()), cidr: spec.network.prefix };
+        let addr = AllowedIp { addr: IpAddr::V4(crate::config::server_ip(spec.network)), cidr: spec.network.prefix() };
         wg::ensure_address(&spec.iface, addr, spec.mtu)?;
         // Packets the kernel would forward are not ours to route.
         wg::set_forwarding(&spec.iface, false)?;
@@ -132,7 +132,7 @@ impl Userspace {
         let public = PublicKey::from(&secret);
         let hub = Arc::new(Userspace {
             iface: spec.iface,
-            server_ip: spec.network.server_ip(),
+            server_ip: crate::config::server_ip(spec.network),
             limiter: Arc::new(RateLimiter::new(&public, HANDSHAKE_RATE)),
             secret,
             public,

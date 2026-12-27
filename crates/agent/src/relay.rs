@@ -66,19 +66,11 @@ fn socket(address: &str) -> io::Result<UdpSocket> {
     Ok(s)
 }
 
-#[cfg(target_os = "linux")]
-fn set_socket_fwmark(sock: &UdpSocket, mark: u32) -> io::Result<()> {
-    let len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
-    // SAFETY: `mark` is a valid `u32` and `len` matches `size_of::<u32>()`.
-    let ret = unsafe {
-        libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, std::ptr::from_ref(&mark).cast(), len)
-    };
-    if ret == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[expect(clippy::unnecessary_wraps, reason = "matches Linux SO_MARK helper signature")]
-fn set_socket_fwmark(_sock: &UdpSocket, _mark: u32) -> io::Result<()> {
+fn mark_underlay(v4: &UdpSocket, v6: Option<&UdpSocket>, mark: u32) -> Result<()> {
+    crate::http::set_so_mark(v4.as_raw_fd(), mark).map_err(Error::io("setting peer IPv4 socket fwmark"))?;
+    if let Some(s6) = v6 {
+        crate::http::set_so_mark(s6.as_raw_fd(), mark).map_err(Error::io("setting peer IPv6 socket fwmark"))?;
+    }
     Ok(())
 }
 
@@ -431,10 +423,7 @@ impl Proxy {
         let v4 = socket("0.0.0.0:0").map_err(bind)?;
         let v6 = socket("[::]:0").ok();
         if fwmark != 0 {
-            set_socket_fwmark(&v4, fwmark).map_err(Error::io("setting peer IPv4 socket fwmark"))?;
-            if let Some(ref s6) = v6 {
-                set_socket_fwmark(s6, fwmark).map_err(Error::io("setting peer IPv6 socket fwmark"))?;
-            }
+            mark_underlay(&v4, v6.as_ref(), fwmark)?;
         }
         let port = v4.local_addr().map_err(bind)?.port();
         let session = warren_proto::codec::hex_encode(&state::random_bytes::<16>()?);
@@ -468,10 +457,7 @@ impl Proxy {
         if t.fwmark == mark {
             return Ok(());
         }
-        set_socket_fwmark(&t.v4, mark).map_err(Error::io("updating peer IPv4 socket fwmark"))?;
-        if let Some(ref s6) = t.v6 {
-            set_socket_fwmark(s6, mark).map_err(Error::io("updating peer IPv6 socket fwmark"))?;
-        }
+        mark_underlay(&t.v4, t.v6.as_ref(), mark)?;
         t.fwmark = mark;
         let _ = self.wake.send(&[0]);
         Ok(())

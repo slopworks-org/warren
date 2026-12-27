@@ -55,7 +55,7 @@ mod tests {
             Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: Some(1) },
             Command::Dns { accept: Some(false), manage_os: None, listen: None },
             Command::Dns { accept: None, manage_os: Some(false), listen: None },
-            Command::Dns { accept: None, manage_os: None, listen: Some(crate::dns::DnsListenSetting::Auto) },
+            Command::Dns { accept: None, manage_os: None, listen: Some(crate::dns::DnsListen::Auto) },
             Command::Update { check: false, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {
             assert!(needs_root(&command));

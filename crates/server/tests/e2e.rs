@@ -21,13 +21,14 @@ mod subnet;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use warren_proto::Kv;
 
 const DOMAIN: &str = "test.warren";
 
@@ -56,21 +57,25 @@ struct Netns {
 }
 
 impl Netns {
+    fn configure_end(&self, dev_if: &str, subnet: &str) {
+        self.must(&["ip", "addr", "add", &format!("{subnet}.2/24"), "dev", dev_if]);
+        self.must(&["ip", "link", "set", dev_if, "up"]);
+        self.must(&["ip", "link", "set", "lo", "up"]);
+        self.must(&["ip", "route", "add", "default", "via", &format!("{subnet}.1")]);
+    }
+
     fn new(name: &str, subnet: &str) -> Netns {
         let _ = run(&["ip", "netns", "del", name]);
-        let host_if = format!("{name}h");
-        let dev_if = format!("{name}d");
+        let (host_if, dev_if) = (format!("{name}h"), format!("{name}d"));
         let _ = run(&["ip", "link", "del", &host_if]);
         must(&["ip", "netns", "add", name]);
         must(&["ip", "link", "add", &host_if, "type", "veth", "peer", "name", &dev_if]);
         must(&["ip", "link", "set", &dev_if, "netns", name]);
         must(&["ip", "addr", "add", &format!("{subnet}.1/24"), "dev", &host_if]);
         must(&["ip", "link", "set", &host_if, "up"]);
-        must(&["ip", "netns", "exec", name, "ip", "addr", "add", &format!("{subnet}.2/24"), "dev", &dev_if]);
-        must(&["ip", "netns", "exec", name, "ip", "link", "set", &dev_if, "up"]);
-        must(&["ip", "netns", "exec", name, "ip", "link", "set", "lo", "up"]);
-        must(&["ip", "netns", "exec", name, "ip", "route", "add", "default", "via", &format!("{subnet}.1")]);
-        Netns { name: name.to_string(), host_if }
+        let ns = Netns { name: name.to_string(), host_if };
+        ns.configure_end(&dev_if, subnet);
+        ns
     }
 
     /// A namespace behind `router`, joined to it by a veth pair. The router
@@ -85,10 +90,7 @@ impl Netns {
         router.must(&["ip", "addr", "add", &format!("{subnet}.1/24"), "dev", &router_if]);
         router.must(&["ip", "link", "set", &router_if, "up"]);
         let ns = Netns { name: name.to_string(), host_if: router_if };
-        ns.must(&["ip", "addr", "add", &format!("{subnet}.2/24"), "dev", &dev_if]);
-        ns.must(&["ip", "link", "set", &dev_if, "up"]);
-        ns.must(&["ip", "link", "set", "lo", "up"]);
-        ns.must(&["ip", "route", "add", "default", "via", &format!("{subnet}.1")]);
+        ns.configure_end(&dev_if, subnet);
         ns
     }
 
@@ -113,6 +115,21 @@ impl Netns {
             .spawn()
             .unwrap();
         Guard(Some(child))
+    }
+
+    fn disable_ipv6(&self) {
+        self.must(&["sysctl", "-qw", "net.ipv6.conf.default.disable_ipv6=1", "net.ipv6.conf.all.disable_ipv6=1"]);
+    }
+
+    fn masquerade(&self, table: &str, out_if: &str) {
+        self.must(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
+        self.must(&[
+            "nft",
+            &format!(
+                "add table ip {table}; add chain ip {table} post {{ type nat hook postrouting priority 100; }}; \
+                 add rule ip {table} post oifname \"{out_if}\" masquerade"
+            ),
+        ]);
     }
 
     /// Serves HTTP on `port` inside the namespace.
@@ -300,90 +317,241 @@ struct Scenario {
     wg_port: u16,
 }
 
-fn scenario(s: &Scenario) {
-    // SAFETY: getuid has no preconditions.
-    assert_eq!(unsafe { libc::getuid() }, 0, "the end-to-end test needs root; run scripts/e2e.sh");
-    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_warren-server"));
-    let agent_bin = server_bin.with_file_name("warren");
-    assert!(agent_bin.exists(), "build the agent first (cargo build --workspace)");
-    let server_bin = server_bin.to_str().unwrap();
+fn http_get(ns: &Netns, ip: &str, path: &str, max_time: &str, expect: &str) -> bool {
+    let out = ns.exec(&["curl", "--noproxy", "*", "-fsS", "--max-time", max_time, &format!("http://{ip}:8000/{path}")]);
+    out.status.success() && String::from_utf8_lossy(&out.stdout).contains(expect)
+}
 
-    // /run can be mounted noexec and paths under /tmp are not protected.
-    let dir = PathBuf::from(must(&["mktemp", "-d", &format!("/var/lib/warren-e2e-{}-XXXXXX", s.tag)]).trim());
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-    // Each container owns its service locks even when Cargo artifacts are shared.
-    let test_agent_bin = dir.join("warren");
-    fs::copy(agent_bin, &test_agent_bin).unwrap();
-    let agent_bin = test_agent_bin.to_str().unwrap();
-    let dev = Netns::new(&format!("wd{}", s.tag), s.subnet);
-    // This router must carry encrypted application traffic over both IPv4 relay and direct paths.
-    dev.must(&["sysctl", "-qw", "net.ipv6.conf.default.disable_ipv6=1", "net.ipv6.conf.all.disable_ipv6=1"]);
-    let hub_ip = format!("{}.1", s.subnet);
-    let server_iface = format!("wrs{}", s.tag);
+/// Removes `/etc/netns/<name>` on drop so per-namespace `/etc/hosts` bind mounts never leak.
+struct NetnsEtcGuard(PathBuf);
 
-    let config = dir.join("server.toml");
-    fs::write(
-        &config,
-        format!(
-            "domain = \"{DOMAIN}\"\ndata_dir = \"{}\"\nlisten_http = \"0.0.0.0:{}\"\nlisten_https = \"0.0.0.0:{}\"\n\
-             [tls]\nmode = \"self-signed\"\n[wireguard]\nbackend = \"{}\"\ninterface = \"{server_iface}\"\nport = {}\n\
-             network = \"{}\"\nendpoint = \"{hub_ip}:{}\"\n[log]\nlevel = \"debug\"\n",
-            dir.join("data").display(),
-            s.http_port,
-            s.https_port,
-            s.backend,
-            s.wg_port,
-            s.network,
-            s.wg_port
-        ),
-    )
-    .unwrap();
-    let cfg = config.to_str().unwrap();
-
-    // First administrator from the CLI.
-    let mut create = Command::new(server_bin)
-        .args(["--config", cfg, "create-admin", "admin", "--password-stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    create.stdin.take().unwrap().write_all(b"admin-password-1\n").unwrap();
-    assert!(create.wait().unwrap().success());
-
-    let log = fs::File::create(dir.join("server.log")).unwrap();
-    let mut server = Guard(Some(
-        Command::new(server_bin)
-            .args(["--config", cfg])
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    ));
-    let mut admin = Client::new(&dir, "admin", s.https_port);
-    wait_for("the server", Duration::from_secs(20), || {
-        admin.try_request("GET", &admin.admin_url("/api/v1/auth/status"), None, &[]).is_some_and(|r| r.status == 200)
-    });
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        flows(s, &dir, &dev, &mut admin, agent_bin);
-    }));
-    if let Err(panic) = result {
-        eprintln!("---- server log ----\n{}", fs::read_to_string(dir.join("server.log")).unwrap_or_default());
-        for f in ["agent.log", "agent2.log", "bob.log", "nas.log", "remote.log"] {
-            eprintln!("---- {f} ----\n{}", fs::read_to_string(dir.join(f)).unwrap_or_default());
-        }
-        std::panic::resume_unwind(panic);
+impl NetnsEtcGuard {
+    fn create(ns_name: &str) -> Self {
+        let dir = PathBuf::from(format!("/etc/netns/{ns_name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        Self(dir)
     }
 
-    // A clean shutdown removes the hub interface and firewall table.
-    server.terminate();
-    assert!(warren_wgctl::link_index(&server_iface).is_none(), "hub interface left behind");
-    if s.backend == "kernel" {
-        assert!(
-            !Command::new("nft").args(["list", "table", "inet", "warren"]).output().unwrap().status.success(),
-            "nft table inet warren left behind"
+    fn hosts_path(&self) -> PathBuf {
+        self.0.join("hosts")
+    }
+}
+
+impl Drop for NetnsEtcGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A real `warren` agent running inside its own network namespace.
+struct Node {
+    name: &'static str,
+    ns: Netns,
+    etc_guard: Option<NetnsEtcGuard>,
+    bin: PathBuf,
+    etc: PathBuf,
+    run: PathBuf,
+    iface: String,
+    id: i64,
+    overlay_ip: Ipv4Addr,
+    daemon: Guard,
+}
+
+impl Node {
+    fn enroll(
+        s: &Scenario,
+        dir: &Path,
+        ns: Netns,
+        admin: &Client,
+        base_bin: &Path,
+        name: &'static str,
+        with_etc: bool,
+    ) -> Self {
+        let etc_guard = with_etc.then(|| NetnsEtcGuard::create(&ns.name));
+        let bin = dir.join(format!("warren-{name}"));
+        fs::copy(base_bin, &bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (etc, run) = (dir.join(name).join("etc"), dir.join(name).join("run"));
+        let iface = format!("wr{}{}", name.replace('-', ""), s.tag);
+        let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": name })));
+        let server_url = format!("http://{}.1:{}", s.subnet, s.http_port);
+        let (bin_str, etc_str, run_str) = (bin.to_str().unwrap(), etc.to_str().unwrap(), run.to_str().unwrap());
+        ns.must(&[
+            bin_str,
+            "up",
+            "--server",
+            &server_url,
+            "--token",
+            token["token"].as_str().unwrap(),
+            "--config-dir",
+            etc_str,
+            "--run-dir",
+            run_str,
+            "--interface",
+            &iface,
+        ]);
+        let device =
+            admin.ok("GET", "/devices", None).as_array().unwrap().iter().find(|d| d["name"] == name).unwrap().clone();
+        let id = device["id"].as_i64().unwrap();
+        let overlay_ip: Ipv4Addr = device["address"].as_str().unwrap().parse().unwrap();
+        let daemon = ns.spawn(
+            &[bin_str, "run", "--config-dir", etc_str, "--run-dir", run_str, "--interface", &iface],
+            &dir.join(format!("{name}.log")),
         );
+        Self { name, ns, etc_guard, bin, etc, run, iface, id, overlay_ip, daemon }
     }
-    fs::remove_dir_all(dir).unwrap();
+
+    fn run_cli(&self, extra: &[&str]) -> String {
+        let mut args = vec![self.bin.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "--config-dir",
+            self.etc.to_str().unwrap(),
+            "--run-dir",
+            self.run.to_str().unwrap(),
+            "--interface",
+            &self.iface,
+        ]);
+        let out = self.ns.exec(&args);
+        assert!(out.status.success(), "{} {:?} failed: {}", self.name, extra, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn status_kv(&self) -> Option<Kv> {
+        Kv::parse(&fs::read_to_string(self.run.join("status")).ok()?).ok()
+    }
+
+    fn has_route(&self, cidr: &str) -> bool {
+        let out = self.ns.exec(&["ip", "route", "show", cidr]);
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.starts_with(cidr) && line.contains(&format!("dev {}", self.iface)))
+    }
+
+    fn can_ping(&self, target: &str) -> bool {
+        self.ns.exec(&["ping", "-q", "-c", "1", "-W", "1", target]).status.success()
+    }
+
+    fn hosts_contents(&self) -> String {
+        self.etc_guard.as_ref().and_then(|g| fs::read_to_string(g.hosts_path()).ok()).unwrap_or_default()
+    }
+}
+
+/// Bootstraps a real `warren-server` instance, admin client, and clean teardown.
+struct ServerHarness {
+    dir: PathBuf,
+    agent_bin: PathBuf,
+    server_iface: String,
+    backend: &'static str,
+    server: Guard,
+    admin: Client,
+}
+
+impl ServerHarness {
+    fn start(s: &Scenario, login: bool) -> Self {
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(unsafe { libc::getuid() }, 0, "the end-to-end test needs root; run scripts/e2e.sh");
+        let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_warren-server"));
+        let agent_bin = server_bin.with_file_name("warren");
+        assert!(agent_bin.exists(), "build the agent first (cargo build --workspace)");
+        let server_bin = server_bin.to_str().unwrap();
+
+        let dir = PathBuf::from(must(&["mktemp", "-d", &format!("/var/lib/warren-e2e-{}-XXXXXX", s.tag)]).trim());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hub_ip = format!("{}.1", s.subnet);
+        let server_iface = format!("wrs{}", s.tag);
+        let config = dir.join("server.toml");
+        fs::write(
+            &config,
+            format!(
+                "domain = \"{DOMAIN}\"\ndata_dir = \"{}\"\nlisten_http = \"0.0.0.0:{}\"\nlisten_https = \"0.0.0.0:{}\"\n\
+                 [tls]\nmode = \"self-signed\"\n[wireguard]\nbackend = \"{}\"\ninterface = \"{server_iface}\"\nport = {}\n\
+                 network = \"{}\"\nendpoint = \"{hub_ip}:{}\"\n[log]\nlevel = \"debug\"\n",
+                dir.join("data").display(),
+                s.http_port,
+                s.https_port,
+                s.backend,
+                s.wg_port,
+                s.network,
+                s.wg_port
+            ),
+        )
+        .unwrap();
+        let cfg = config.to_str().unwrap();
+
+        let mut create = Command::new(server_bin)
+            .args(["--config", cfg, "create-admin", "admin", "--password-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        create.stdin.take().unwrap().write_all(b"admin-password-1\n").unwrap();
+        assert!(create.wait().unwrap().success());
+
+        let log = fs::File::create(dir.join("server.log")).unwrap();
+        let server = Guard(Some(
+            Command::new(server_bin)
+                .args(["--config", cfg])
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap(),
+        ));
+        let mut admin = Client::new(&dir, "admin", s.https_port);
+        wait_for("the server", Duration::from_secs(20), || {
+            admin
+                .try_request("GET", &admin.admin_url("/api/v1/auth/status"), None, &[])
+                .is_some_and(|r| r.status == 200)
+        });
+        if login {
+            admin.login("admin", "admin-password-1");
+        }
+        Self { dir, agent_bin, server_iface, backend: s.backend, server, admin }
+    }
+
+    fn run(mut self, logs: &[&str], check_cleanup: bool, body: impl FnOnce(&Path, &Path, &mut Client)) {
+        let dir = self.dir.clone();
+        let agent_bin = self.agent_bin.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            body(&dir, &agent_bin, &mut self.admin);
+        }));
+        if let Err(panic) = result {
+            eprintln!("---- server log ----\n{}", fs::read_to_string(self.dir.join("server.log")).unwrap_or_default());
+            for f in logs {
+                eprintln!("---- {f} ----\n{}", fs::read_to_string(self.dir.join(f)).unwrap_or_default());
+            }
+            std::panic::resume_unwind(panic);
+        }
+        self.server.terminate();
+        if check_cleanup {
+            assert!(warren_wgctl::link_index(&self.server_iface).is_none(), "hub interface left behind");
+            if self.backend == "kernel" {
+                assert!(
+                    !Command::new("nft").args(["list", "table", "inet", "warren"]).output().unwrap().status.success(),
+                    "nft table inet warren left behind"
+                );
+            }
+        }
+        fs::remove_dir_all(self.dir).unwrap();
+    }
+}
+
+fn scenario(s: &Scenario) {
+    let dev = Netns::new(&format!("wd{}", s.tag), s.subnet);
+    dev.disable_ipv6();
+    ServerHarness::start(s, false).run(
+        &["agent.log", "agent2.log", "bob.log", "nas.log", "remote.log"],
+        true,
+        |dir, bin, admin| {
+            let test_agent_bin = dir.join("warren");
+            fs::copy(bin, &test_agent_bin).unwrap();
+            flows(s, dir, &dev, admin, test_agent_bin.to_str().unwrap());
+        },
+    );
 }
 
 /// The agent under test: its daemon process and how to restart it.
@@ -799,7 +967,7 @@ fn check_api_token(dir: &Path, admin: &Client, port: u16) {
 /// allows them, and revoking that rule blocks both directions again.
 fn check_symmetric_acl(env: &TestEnv<'_>, admin: &Client, bob: &Client, bob_id: i64, agent: &Agent) {
     let bob_ns = Netns::new(&format!("wb{}", env.s.tag), env.s.acl_subnet);
-    bob_ns.must(&["sysctl", "-qw", "net.ipv6.conf.default.disable_ipv6=1", "net.ipv6.conf.all.disable_ipv6=1"]);
+    bob_ns.disable_ipv6();
     let token =
         admin.ok("POST", "/devices/tokens", Some(json!({ "name": "bob-node", "user_id": bob_id, "android_qr": true })));
     assert!(token["qr_svg"].as_str().unwrap().contains("<svg"));
@@ -823,10 +991,7 @@ fn check_symmetric_acl(env: &TestEnv<'_>, admin: &Client, bob: &Client, bob_id: 
     let bob_addr = bob_dev["address"].as_str().unwrap().to_string();
     assert_eq!(bob_dev["e2ee_peer_count"], json!(0));
 
-    let reach = |ns: &Netns, ip: &str, path: &str| {
-        let out = ns.exec(&["curl", "--noproxy", "*", "-fsS", "--max-time", "2", &format!("http://{ip}:8000/{path}")]);
-        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("hello from device")
-    };
+    let reach = |ns: &Netns, ip: &str, path: &str| http_get(ns, ip, path, "2", "hello from device");
     assert!(!reach(&bob_ns, &agent.addr, "denied"), "devices of different users must not see each other");
     assert!(!reach(env.dev, &bob_addr, "denied"), "devices of different users must not see each other");
 
@@ -856,13 +1021,7 @@ fn check_symmetric_acl(env: &TestEnv<'_>, admin: &Client, bob: &Client, bob_id: 
 /// to it directly over their LAN, and through the blind relay once that path breaks.
 fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, agent_bin: &str, agent: &Agent) {
     let nas = Netns::behind(&format!("wl{}", s.tag), router, s.lan_subnet);
-    router.must(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
-    let nat = format!(
-        "add table ip lan; add chain ip lan post {{ type nat hook postrouting priority 100; }}; \
-         add rule ip lan post oifname \"wd{}d\" masquerade",
-        s.tag
-    );
-    router.must(&["nft", &nat]);
+    router.masquerade("lan", &format!("wd{}d", s.tag));
 
     let mut nas_peer = relay::enroll(s, dir, &nas, admin, agent_bin, "nas");
     let (nas_id, nas_addr, iface) = (nas_peer.id, nas_peer.ip.clone(), nas_peer.iface.clone());
@@ -875,10 +1034,7 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
         let route = String::from_utf8_lossy(&out.stdout);
         route.contains(&format!("dev {iface} ")) && !route.contains("dev wm")
     };
-    let reach_nas = || {
-        let out = router.exec(&["curl", "-s", "--max-time", "3", &format!("http://{nas_addr}:8000/lan")]);
-        String::from_utf8_lossy(&out.stdout).contains("hello from device")
-    };
+    let reach_nas = || http_get(router, &nas_addr, "lan", "3", "hello from device");
     wait_for("a direct path between the router and the NAS", Duration::from_secs(90), || {
         paths("direct") && has_route(router, &agent.iface, &nas_addr) && has_route(&nas, &iface, &agent.addr)
     });
@@ -923,7 +1079,8 @@ fn check_lan_peers(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, age
 
 /// Device disable, an agent restart ("reboot") and revocation.
 fn check_failures_restart_revoke(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent: &mut Agent) {
-    let hub_vpn_ip = warren_server::config::Net4::parse(s.network).unwrap().server_ip().to_string();
+    let hub_vpn_ip =
+        warren_server::config::server_ip(warren_server::config::parse_network(s.network).unwrap()).to_string();
     let probe_url = format!("http://{}:8000/again", agent.addr);
     let reachable = || {
         let out = Command::new("curl").args(["-s", "--max-time", "2", &probe_url]).output().unwrap();

@@ -1,7 +1,4 @@
-//! The Android QR uses the same permission checks, token store and wire protocol as the CLI.
-
-#![allow(clippy::unwrap_used, reason = "test fixtures and wire responses must satisfy the protocol")]
-
+use super::common::*;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
@@ -10,19 +7,14 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use warren_proto::register::{RegToken, sign_request, verify_reply};
 use warren_proto::{AgentConfig, Kv, REGISTER_PATH, codec};
-use warren_server::config::{Config, TlsMode};
-use warren_server::db::{Db, DeviceKind, RegTokenRow};
+use warren_server::db::{DeviceKind, RegTokenRow};
 use warren_server::http::ClientIp;
-use warren_server::state::AppState;
-use warren_server::tls::CertStore;
-use warren_server::util::{now, sha256_hex};
-use warren_server::wg::Backend;
+use warren_server::util::now;
 
 async fn issue(admin: &Router, auth: bool, body: Value) -> Response<Body> {
     let mut req = Request::post("/api/v1/devices/tokens")
@@ -52,22 +44,15 @@ fn registration(uri: &str, token: &RegToken, nonce: &str) -> Request<Body> {
 
 #[tokio::test]
 async fn android_qr_uses_scoped_one_time_agent_tokens() {
-    let config = Config::from_toml(
-        "domain = 'warren.test'\nadmin_host = 'admin.warren.test'\npublic_https_port = 8443\n[tls]\nmode = 'self-signed'",
-    )
-    .unwrap();
-    let db = Db::memory().unwrap();
-    let user = db.create_user("alice", "unused", "user").unwrap();
-    let other = db.create_user("bob", "unused", "user").unwrap();
-    db.create_api_token(user.id, "test", &sha256_hex(b"test-api-secret")).unwrap();
-    let certs = Arc::new(CertStore::new(TlsMode::SelfSigned, PathBuf::new(), config.admin_host(), None, None).unwrap());
-    let state = Arc::new(AppState::new(config, db, &[2; 32], [3; 32], certs, Backend::None));
+    let state = make_state("admin_host = 'admin.warren.test'\npublic_https_port = 8443\n");
+    let user = add_user(&state, "alice", "user", Some("test-api-secret"));
+    let other = add_user(&state, "bob", "user", None);
     state.rebuild().unwrap();
     let admin = warren_server::api::router(Arc::clone(&state));
     let android = json!({ "android_qr": true, "name": "Lab phone", "ttl_minutes": 15 });
     assert_eq!(issue(&admin, false, android.clone()).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        issue(&admin, true, json!({ "android_qr": true, "user_id": other.id })).await.status(),
+        issue(&admin, true, json!({ "android_qr": true, "user_id": other })).await.status(),
         StatusCode::FORBIDDEN
     );
 
@@ -106,16 +91,18 @@ async fn android_qr_uses_scoped_one_time_agent_tokens() {
     let config = AgentConfig::from_kv(&reply).unwrap();
     assert_eq!(config.name, "Lab phone");
     let device = state.db.device(i64::try_from(config.device_id).unwrap()).unwrap().unwrap();
-    assert_eq!((device.user_id, device.kind, device.os.as_str()), (user.id, DeviceKind::Agent, "android"));
-    let duplicate = client.request(registration(&uri, &token, "another-nonce")).await.unwrap();
-    assert_eq!(duplicate.status(), StatusCode::FORBIDDEN);
+    assert_eq!((device.user_id, device.kind, device.os.as_str()), (user, DeviceKind::Agent, "android"));
+    assert_eq!(
+        client.request(registration(&uri, &token, "another-nonce")).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let expired = RegToken { id: [1; 6], secret: [2; 18] };
     state
         .db
         .create_reg_token(&RegTokenRow {
             id: expired.id_hex(),
-            user_id: user.id,
+            user_id: user,
             secret: expired.secret.to_vec(),
             name: String::new(),
             group_ids: None,
@@ -123,8 +110,10 @@ async fn android_qr_uses_scoped_one_time_agent_tokens() {
             used_at: None,
         })
         .unwrap();
-    let reply = client.request(registration(&uri, &expired, "test-nonce")).await.unwrap();
-    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        client.request(registration(&uri, &expired, "test-nonce")).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(state.db.devices().unwrap().len(), 1);
     server.abort();
 }

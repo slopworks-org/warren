@@ -2,7 +2,6 @@ package org.slopworks.warren.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,6 +39,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
+import org.slopworks.warren.updates.UpdateChannel
 
 @Composable
 internal fun UpdatesScreen(
@@ -50,8 +50,7 @@ internal fun UpdatesScreen(
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         BackBar(onBack = onBack)
         Column(
-            Modifier.widthIn(max = 560.dp)
-                .fillMaxWidth()
+            Modifier.widthIn(max = 560.dp).fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(start = 15.dp, end = 15.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -72,44 +71,16 @@ internal fun UpdatesScreen(
 }
 
 @Composable
-private fun AutomaticChecksSection(
-    automatic: Boolean?,
-    onAction: (WarrenUpdateAction) -> Unit,
-) {
+private fun AutomaticChecksSection(automatic: Boolean?, onAction: (WarrenUpdateAction) -> Unit) {
     val colors = MaterialTheme.colorScheme
     if (automatic == null) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = colors.surfaceContainerHigh,
-            contentColor = colors.onSurface,
-        ) {
-            Column(
-                Modifier.fillMaxWidth().padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = colors.surfaceContainer,
-                        contentColor = colors.primary,
-                    ) {
-                        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-                            WarrenIcon(R.drawable.warren_ui_info, Modifier.size(22.dp))
-                        }
-                    }
+        Surface(shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh, contentColor = colors.onSurface) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    IconTile(R.drawable.warren_ui_info, colors.surfaceContainer, colors.primary, size = 40.dp, iconSize = 22.dp, corner = 14.dp)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            stringResource(R.string.warren_ui_updates_consent_title),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            stringResource(R.string.warren_ui_updates_consent_body),
-                            color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                        Text(stringResource(R.string.warren_ui_updates_consent_title), style = MaterialTheme.typography.titleMedium)
+                        Text(stringResource(R.string.warren_ui_updates_consent_body), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -117,30 +88,22 @@ private fun AutomaticChecksSection(
                         onClick = { onAction(WarrenUpdateAction.SetAutomatic(false)) },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         shapes = ButtonDefaults.shapes(),
-                    ) {
-                        Text(stringResource(R.string.warren_ui_updates_consent_no))
-                    }
+                    ) { Text(stringResource(R.string.warren_ui_updates_consent_no)) }
                     Button(
                         onClick = { onAction(WarrenUpdateAction.SetAutomatic(true)) },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         shapes = ButtonDefaults.shapes(),
-                    ) {
-                        Text(stringResource(R.string.warren_ui_updates_consent_yes))
-                    }
+                    ) { Text(stringResource(R.string.warren_ui_updates_consent_yes)) }
                 }
             }
         }
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val pill = RoundedCornerShape(percent = 50)
             Surface(
-                modifier = Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(percent = 50))
-                    .toggleable(
-                        value = automatic,
-                        role = Role.Switch,
-                        onValueChange = { onAction(WarrenUpdateAction.SetAutomatic(it)) },
-                    ),
-                shape = RoundedCornerShape(percent = 50),
+                modifier = Modifier.fillMaxWidth().clip(pill)
+                    .toggleable(value = automatic, role = Role.Switch) { onAction(WarrenUpdateAction.SetAutomatic(it)) },
+                shape = pill,
                 color = if (automatic) colors.primary else colors.surfaceContainerHigh,
                 contentColor = if (automatic) colors.onPrimary else colors.onSurface,
             ) {
@@ -149,11 +112,7 @@ private fun AutomaticChecksSection(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text(
-                        stringResource(R.string.warren_ui_updates_auto),
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
+                    Text(stringResource(R.string.warren_ui_updates_auto), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     Switch(
                         checked = automatic,
                         onCheckedChange = null,
@@ -179,29 +138,13 @@ private fun AutomaticChecksSection(
 @Composable
 private fun NotificationAdvisoryCard(onAction: (WarrenUpdateAction) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = colors.secondaryContainer,
-        contentColor = colors.onSecondaryContainer,
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+    Surface(shape = RoundedCornerShape(24.dp), color = colors.secondaryContainer, contentColor = colors.onSecondaryContainer) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 WarrenIcon(R.drawable.warren_ui_notifications, Modifier.size(22.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        stringResource(R.string.warren_ui_updates_notifications_off),
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    Text(
-                        stringResource(R.string.warren_ui_updates_notifications_off_detail),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    Text(stringResource(R.string.warren_ui_updates_notifications_off), style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.warren_ui_updates_notifications_off_detail), style = MaterialTheme.typography.bodyMedium)
                 }
             }
             OutlinedButton(
@@ -210,83 +153,48 @@ private fun NotificationAdvisoryCard(onAction: (WarrenUpdateAction) -> Unit) {
                 shapes = ButtonDefaults.shapes(),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.onSecondaryContainer),
                 border = BorderStroke(1.dp, colors.onSecondaryContainer.copy(alpha = 0.35f)),
-            ) {
-                Text(stringResource(R.string.warren_ui_updates_notification_settings))
-            }
+            ) { Text(stringResource(R.string.warren_ui_updates_notification_settings)) }
         }
     }
 }
 
 @Composable
-private fun ChannelSection(
-    selectedChannel: WarrenUpdateChannel,
-    onAction: (WarrenUpdateAction) -> Unit,
-) {
+private fun ChannelSection(selectedChannel: UpdateChannel, onAction: (WarrenUpdateAction) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = colors.surfaceContainer,
-        contentColor = colors.onSurface,
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+    Surface(shape = RoundedCornerShape(28.dp), color = colors.surfaceContainer, contentColor = colors.onSurface) {
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 stringResource(R.string.warren_ui_updates_channel),
                 Modifier.padding(bottom = 4.dp).semantics { heading() },
                 color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.titleSmall,
             )
-            ChannelRow(
-                title = stringResource(R.string.warren_ui_updates_channel_release),
-                detail = stringResource(R.string.warren_ui_updates_channel_release_detail),
-                selected = selectedChannel == WarrenUpdateChannel.RELEASE,
-                onClick = { onAction(WarrenUpdateAction.SelectChannel(WarrenUpdateChannel.RELEASE)) },
-            )
-            ChannelRow(
-                title = stringResource(R.string.warren_ui_updates_channel_main),
-                detail = stringResource(R.string.warren_ui_updates_channel_main_detail),
-                selected = selectedChannel == WarrenUpdateChannel.MAIN,
-                onClick = { onAction(WarrenUpdateAction.SelectChannel(WarrenUpdateChannel.MAIN)) },
-            )
+            listOf(
+                Triple(UpdateChannel.RELEASE, R.string.warren_ui_updates_channel_release, R.string.warren_ui_updates_channel_release_detail),
+                Triple(UpdateChannel.MAIN, R.string.warren_ui_updates_channel_main, R.string.warren_ui_updates_channel_main_detail),
+            ).forEach { (channel, titleRes, detailRes) ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                        .selectable(selected = selectedChannel == channel, role = Role.RadioButton) {
+                            onAction(WarrenUpdateAction.SelectChannel(channel))
+                        }
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    RadioButton(selected = selectedChannel == channel, onClick = null, modifier = Modifier.clearAndSetSemantics {})
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(stringResource(titleRes), style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(detailRes), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ChannelRow(
-    title: String,
-    detail: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        RadioButton(
-            selected = selected,
-            onClick = null,
-            modifier = Modifier.clearAndSetSemantics {},
-        )
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall)
-            Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-        }
-    }
-}
-
-@Composable
-private fun StatusCard(
-    updates: WarrenUpdates,
-    onAction: (WarrenUpdateAction) -> Unit,
-) {
+private fun StatusCard(updates: WarrenUpdates, onAction: (WarrenUpdateAction) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val available = updates.availableVersion
     val (icon, iconContainer, iconTint) = when {
@@ -303,110 +211,49 @@ private fun StatusCard(
         updates.upToDate -> stringResource(R.string.warren_ui_updates_up_to_date)
         else -> stringResource(R.string.warren_ui_updates_idle)
     }
-
-    Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = colors.surfaceContainer,
-        contentColor = colors.onSurface,
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Surface(shape = RoundedCornerShape(14.dp), color = iconContainer, contentColor = iconTint) {
-                    Box(Modifier.size(42.dp), contentAlignment = Alignment.Center) {
-                        WarrenIcon(icon, Modifier.size(22.dp))
-                    }
-                }
+    Surface(shape = RoundedCornerShape(28.dp), color = colors.surfaceContainer, contentColor = colors.onSurface) {
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                IconTile(icon, iconContainer, iconTint, size = 42.dp, iconSize = 22.dp, corner = 14.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        statusTitle,
-                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        stringResource(R.string.warren_ui_updates_version, updates.installedVersion),
-                        color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    Text(statusTitle, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.warren_ui_updates_version, updates.installedVersion), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
             if (updates.busy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (available != null) {
-                    Text(
-                        stringResource(R.string.warren_ui_updates_previous_result, available),
-                        color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    Text(stringResource(R.string.warren_ui_updates_previous_result, available), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
             if (available != null) {
-                Text(
-                    stringResource(R.string.warren_ui_updates_available_detail),
-                    color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Text(stringResource(R.string.warren_ui_updates_available_detail), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
             updates.error?.let { error ->
                 val messageRes = when (error) {
-                    WarrenUpdateError.CHECK_FAILED ->
-                        if (available != null) R.string.warren_ui_updates_recheck_error
-                        else R.string.warren_ui_updates_error
+                    WarrenUpdateError.CHECK_FAILED -> if (available != null) R.string.warren_ui_updates_recheck_error else R.string.warren_ui_updates_error
                     WarrenUpdateError.NO_BROWSER -> R.string.warren_ui_updates_no_browser
                 }
-                Surface(
-                    Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
-                    shape = RoundedCornerShape(14.dp),
-                    color = colors.errorContainer,
-                    contentColor = colors.onErrorContainer,
-                ) {
-                    Text(
-                        stringResource(messageRes),
-                        Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
+                ErrorBanner(stringResource(messageRes), corner = 14.dp)
             }
-            val checkLabel = stringResource(
-                if (updates.busy) R.string.warren_ui_updates_checking_button
-                else R.string.warren_ui_updates_check_now,
-            )
+            val checkLabel = stringResource(if (updates.busy) R.string.warren_ui_updates_checking_button else R.string.warren_ui_updates_check_now)
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (available != null) {
-                    Button(
-                        onClick = { onAction(WarrenUpdateAction.Download) },
-                        enabled = !updates.busy,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                        shapes = ButtonDefaults.shapes(),
-                    ) {
-                        WarrenIcon(R.drawable.warren_ui_download, Modifier.size(20.dp))
-                        Text(
-                            stringResource(R.string.warren_ui_updates_download),
-                            Modifier.padding(start = 8.dp),
-                        )
-                    }
+                    MainAction(stringResource(R.string.warren_ui_updates_download), R.drawable.warren_ui_download,
+                        onClick = { onAction(WarrenUpdateAction.Download) }, enabled = !updates.busy)
                     OutlinedButton(
                         onClick = { onAction(WarrenUpdateAction.CheckNow) },
                         enabled = !updates.busy,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                         shapes = ButtonDefaults.shapes(),
-                    ) {
-                        Text(checkLabel)
-                    }
+                    ) { Text(checkLabel) }
                 } else {
                     Button(
                         onClick = { onAction(WarrenUpdateAction.CheckNow) },
                         enabled = !updates.busy,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                         shapes = ButtonDefaults.shapes(),
-                    ) {
-                        Text(checkLabel)
-                    }
+                    ) { Text(checkLabel) }
                 }
             }
         }

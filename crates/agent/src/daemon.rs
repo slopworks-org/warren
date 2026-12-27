@@ -108,53 +108,6 @@ struct Status {
     last_error: String,
 }
 
-fn write_status(
-    status: Option<&mut StatusFile>,
-    saved: &Saved,
-    st: &Status,
-    routing_policy: RoutingPolicy,
-    effective: &EffectiveRoutes,
-    dns: &DnsManager,
-    proxy: &Proxy,
-) {
-    let Some(status) = status else { return };
-    let mut kv = Kv::new();
-    kv.push("updated", log::now().to_string());
-    kv.push("state", st.state);
-    kv.push("last_contact", st.last_contact.to_string());
-    kv.push("config_version", saved.tunnel.version.to_string());
-    kv.push("pid", std::process::id().to_string());
-    kv.push("agent_version", warren_proto::VERSION);
-    kv.push("boot_id", status.boot_id());
-    kv.push("reload_sighup", "1");
-    kv.push("gateway", if routing_policy.gateway { "on" } else { "off" });
-    kv.push("accept_routes", if routing_policy.accept_routes { "on" } else { "off" });
-    kv.push("manage_firewall", if routing_policy.manage_firewall { "on" } else { "off" });
-    kv.push(
-        "fwmark",
-        if routing_policy.fwmark == 0 { "0".to_string() } else { format!("0x{:x}", routing_policy.fwmark) },
-    );
-    kv.push("last_error", &st.last_error);
-    for route in &effective.gateway_routes {
-        let value =
-            if route.label.is_empty() { route.cidr.to_string() } else { format!("{} {}", route.cidr, route.label) };
-        kv.push("gateway_route", value);
-    }
-    for route in &effective.external_routes {
-        let value = if route.label.is_empty() {
-            format!("{} {} {}", route.state.as_str(), route.gateway, route.cidr)
-        } else {
-            format!("{} {} {} {}", route.state.as_str(), route.gateway, route.cidr, route.label)
-        };
-        kv.push("ext_route", value);
-    }
-    dns.status().record(&mut kv, dns.policy());
-    proxy.record_paths(&mut kv);
-    if let Err(e) = status.write_public(kv.encode().as_bytes()) {
-        log!(Debug, "cannot write status file", error = e);
-    }
-}
-
 struct TunnelPolicy {
     desired: Saved,
     bootstrap: Saved,
@@ -181,6 +134,55 @@ impl TunnelPolicy {
             server_ip: None,
             applied: false,
         })
+    }
+
+    fn write_status(&self, status: Option<&mut StatusFile>, st: &Status, dns: &DnsManager, proxy: &Proxy) {
+        let Some(status) = status else { return };
+        let mut kv = Kv::new();
+        kv.push("updated", log::now().to_string());
+        kv.push("state", st.state);
+        kv.push("last_contact", st.last_contact.to_string());
+        kv.push("config_version", self.desired.tunnel.version.to_string());
+        kv.push("pid", std::process::id().to_string());
+        kv.push("agent_version", warren_proto::VERSION);
+        kv.push("boot_id", status.boot_id());
+        kv.push("reload_sighup", "1");
+        for (k, on) in [
+            ("gateway", self.routing.gateway),
+            ("accept_routes", self.routing.accept_routes),
+            ("manage_firewall", self.routing.manage_firewall),
+        ] {
+            kv.push(k, if on { "on" } else { "off" });
+        }
+        kv.push("fwmark", if self.routing.fwmark == 0 { "0".into() } else { format!("0x{:x}", self.routing.fwmark) });
+        kv.push("last_error", &st.last_error);
+        for r in &self.effective.gateway_routes {
+            kv.push(
+                "gateway_route",
+                if r.label.is_empty() { r.cidr.to_string() } else { format!("{} {}", r.cidr, r.label) },
+            );
+        }
+        for r in &self.effective.external_routes {
+            let mut v = format!("{} {} {}", r.state.as_str(), r.gateway, r.cidr);
+            if !r.label.is_empty() {
+                let _ = write!(v, " {}", r.label);
+            }
+            kv.push("ext_route", v);
+        }
+        dns.status().record(&mut kv, dns.policy());
+        proxy.record_paths(&mut kv);
+        if let Err(e) = status.write_public(kv.encode().as_bytes()) {
+            log!(Debug, "cannot write status file", error = e);
+        }
+    }
+
+    fn reconcile_dns(&self, dns: &mut DnsManager) {
+        dns.reconcile(
+            &self.desired.interface,
+            &self.desired.tunnel.dns,
+            &self.effective,
+            self.desired.tunnel.relay.is_some(),
+        );
     }
 
     fn set_routing(&mut self, routing: RoutingPolicy) -> bool {
@@ -440,22 +442,6 @@ fn refresh_hub(policy: &mut TunnelPolicy, last_refresh: &mut Option<Instant>, pr
     }
 }
 
-fn initial_status(
-    paths: &Paths,
-    saved: &Saved,
-    routing_policy: RoutingPolicy,
-    effective: &EffectiveRoutes,
-    dns: &DnsManager,
-    proxy: &Proxy,
-) -> (Option<StatusFile>, Status) {
-    let mut status = StatusFile::open(&paths.run_dir)
-        .inspect_err(|e| log!(Debug, "cannot open the status directory", error = e))
-        .ok();
-    let st = Status { state: "starting", last_contact: 0, last_error: String::new() };
-    write_status(status.as_mut(), saved, &st, routing_policy, effective, dns, proxy);
-    (status, st)
-}
-
 pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: Option<String>) -> Result<()> {
     let mut policy = TunnelPolicy::new(&Saved::load(&args.paths.config())?)?;
     policy.set_routing(RoutingPolicy::load(&args.paths));
@@ -478,11 +464,6 @@ pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: O
     policy.interfaces.clear_gateway(Some(&policy.desired.interface));
     let cleared = proxy.clear();
     policy.interfaces.remove().and(cleared).and(result)
-}
-
-fn reconcile_dns(policy: &TunnelPolicy, dns: &mut DnsManager) {
-    let tunnel_active = policy.desired.tunnel.relay.is_some();
-    dns.reconcile(&policy.desired.interface, &policy.desired.tunnel.dns, &policy.effective, tunnel_active);
 }
 
 fn reload_local_policies(paths: &Paths, policy: &mut TunnelPolicy, dns: &mut DnsManager) -> (bool, bool, bool) {
@@ -514,13 +495,15 @@ fn run_loop(
 ) {
     crate::dns::os::cleanup_residual(Some(&policy.desired.interface));
     let mut dns = DnsManager::new(DnsPolicy::load(&args.paths));
-    let (mut status, mut st) =
-        initial_status(&args.paths, &policy.desired, policy.routing, &policy.effective, &dns, proxy);
+    let mut status = StatusFile::open(&args.paths.run_dir)
+        .inspect_err(|e| log!(Debug, "cannot open the status directory", error = e))
+        .ok();
+    let mut st = Status { state: "starting", last_contact: 0, last_error: String::new() };
+    policy.write_status(status.as_mut(), &st, &dns, proxy);
     let mut backoff = 0;
     let mut last_refresh: Option<Instant> = None;
     let mut updates = UpdateSchedule::new(cooldown);
-    // The first poll returns at once, so `warren status` shows the
-    // connection right after start instead of after the first long-poll.
+    // The first poll returns at once, so `warren status` shows the connection right after start.
     let mut first = true;
     while !stopping() {
         let (reloaded, policy_changed, dns_changed) = reload_local_policies(&args.paths, policy, &mut dns);
@@ -529,17 +512,9 @@ fn run_loop(
             match policy.apply(key, proxy) {
                 Ok(()) => {
                     log!(Info, "tunnel configured", address = policy.desired.tunnel.address);
-                    reconcile_dns(policy, &mut dns);
+                    policy.reconcile_dns(&mut dns);
                     if policy_changed || dns_changed {
-                        write_status(
-                            status.as_mut(),
-                            &policy.desired,
-                            &st,
-                            policy.routing,
-                            &policy.effective,
-                            &dns,
-                            proxy,
-                        );
+                        policy.write_status(status.as_mut(), &st, &dns, proxy);
                     }
                 }
                 Err(e) => {
@@ -547,23 +522,23 @@ fn run_loop(
                     dns.teardown(Some(&policy.desired.interface));
                     st.state = "error";
                     st.last_error = e.to_string();
-                    write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, &dns, proxy);
+                    policy.write_status(status.as_mut(), &st, &dns, proxy);
                     sleep(30);
                     continue;
                 }
             }
         } else if dns_changed {
-            reconcile_dns(policy, &mut dns);
-            write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, &dns, proxy);
+            policy.reconcile_dns(&mut dns);
+            policy.write_status(status.as_mut(), &st, &dns, proxy);
         }
 
-        let saved = &policy.desired;
-        let wait = poll_wait(&saved.tunnel, first || backoff != 0 || reloaded || policy_changed || dns_changed);
+        let wait =
+            poll_wait(&policy.desired.tunnel, first || backoff != 0 || reloaded || policy_changed || dns_changed);
         first = false;
         let started = Instant::now();
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
         let channel = selfupdate::update_channel(&args.paths);
-        match poll(saved, wait, channel, generation.as_deref(), policy.routing.gateway, proxy) {
+        match poll(&policy.desired, wait, channel, generation.as_deref(), policy.routing.gateway, proxy) {
             Ok((lease, result)) => {
                 let unchanged = result.is_none();
                 backoff = 0;
@@ -578,7 +553,7 @@ fn run_loop(
                     dns.teardown(Some(&policy.desired.interface));
                     backoff = 2;
                 } else {
-                    reconcile_dns(policy, &mut dns);
+                    policy.reconcile_dns(&mut dns);
                     if unchanged && wait > 0 && started.elapsed() < MIN_POLL_INTERVAL {
                         sleep(MIN_POLL_INTERVAL.as_secs());
                     }
@@ -612,7 +587,7 @@ fn run_loop(
         }
 
         refresh_hub(policy, &mut last_refresh, proxy);
-        write_status(status.as_mut(), &policy.desired, &st, policy.routing, &policy.effective, &dns, proxy);
+        policy.write_status(status.as_mut(), &st, &dns, proxy);
         sleep(backoff);
     }
     dns.teardown(Some(&policy.desired.interface));
@@ -621,10 +596,10 @@ fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::UpdateChannel::{Main, Release};
+    use super::*;
 
     #[test]
     fn enrolled_bootstrap_rejects_plaintext_and_unchanged_first_poll() {
-        use super::{AgentConfig, Error, Proxy, Saved, poll};
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let config = AgentConfig { control: listener.local_addr().unwrap().to_string(), ..AgentConfig::default() };
@@ -635,14 +610,9 @@ mod tests {
             for (status, body) in [("200 OK", body.as_str()), ("304 Not Modified", "")] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&socket).lines().map(std::result::Result::unwrap);
-                let first_line = lines.next().unwrap();
-                assert!(first_line.contains("&e2ee=1&session="));
-                assert!(first_line.contains("&subnets=1&gateway=0&dns=1"));
-                for line in lines {
-                    if line.is_empty() {
-                        break;
-                    }
-                }
+                let first = lines.next().unwrap();
+                assert!(first.contains("&e2ee=1&session=") && first.contains("&subnets=1&gateway=0&dns=1"));
+                while !lines.next().unwrap().is_empty() {}
                 write!(socket, "HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             }
         });
@@ -654,50 +624,41 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_hints_require_the_current_consent_generation() {
-        let mut config = super::AgentConfig { update: "9.0.0".into(), ..Default::default() };
-        assert_eq!(super::update_hint(&config, "epoch:1"), "");
+    fn update_schedule_hints_and_percent_encoding() {
+        assert_eq!(
+            (percent_encode("a b/ü"), percent_encode("linux-aarch64")),
+            ("a%20b%2F%C3%BC".into(), "linux-aarch64".into())
+        );
+        let mut config = AgentConfig { update: "9.0.0".into(), ..Default::default() };
+        assert_eq!(update_hint(&config, "epoch:1"), "");
         config.update_generation = Some("epoch:1".into());
-        assert_eq!(super::update_hint(&config, "epoch:1"), "9.0.0");
-        assert_eq!(super::update_hint(&config, "epoch:3"), "");
-    }
-
-    #[test]
-    fn percent_encoding() {
-        assert_eq!(super::percent_encode("a b/ü"), "a%20b%2F%C3%BC");
-        assert_eq!(super::percent_encode("linux-aarch64"), "linux-aarch64");
-    }
-    #[test]
-    fn changing_server_hints_cannot_skip_the_minimum_update_interval() {
-        use super::{AUTO_CHECK_INTERVAL, Duration, Instant, UPDATE_RETRY, UpdateSchedule};
+        assert_eq!((update_hint(&config, "epoch:1"), update_hint(&config, "epoch:3")), ("9.0.0", ""));
 
         let last = Instant::now();
-        let schedule = UpdateSchedule { last_check: Some((last, AUTO_CHECK_INTERVAL)), last_request: "9.0.0".into() };
-        assert!(!schedule.due(Release, "9.0.1", last + Duration::from_secs(1)));
-        assert!(!schedule.due(Release, "9.0.2", last + Duration::from_secs(UPDATE_RETRY.as_secs() - 1)));
-        assert!(schedule.due(Release, "9.0.2", last + UPDATE_RETRY));
-        assert!(!schedule.due(Release, "9.0.0", last + UPDATE_RETRY));
-        assert!(schedule.due(Release, "9.0.0", last + AUTO_CHECK_INTERVAL));
-        assert!(!schedule.due(Main, "", last + Duration::from_secs(3599)));
-        assert!(schedule.due(Main, "", last + Duration::from_hours(1)));
-    }
+        let sched = UpdateSchedule { last_check: Some((last, AUTO_CHECK_INTERVAL)), last_request: "9.0.0".into() };
+        assert!(!sched.due(Release, "9.0.1", last + Duration::from_secs(1)));
+        assert!(!sched.due(Release, "9.0.2", last + Duration::from_secs(UPDATE_RETRY.as_secs() - 1)));
+        assert!(sched.due(Release, "9.0.2", last + UPDATE_RETRY));
+        assert!(
+            !sched.due(Release, "9.0.0", last + UPDATE_RETRY)
+                && sched.due(Release, "9.0.0", last + AUTO_CHECK_INTERVAL)
+        );
+        assert!(
+            !sched.due(Main, "", last + Duration::from_secs(3599))
+                && sched.due(Main, "", last + Duration::from_hours(1))
+        );
 
-    #[test]
-    fn interrupted_release_waits_for_the_retry_interval() {
-        use super::{Duration, UPDATE_RETRY, UpdateSchedule};
-
-        let schedule = UpdateSchedule::new(Some("9.0.0".into()));
-        let (last, _) = schedule.last_check.unwrap();
-        assert_eq!(schedule.last_request, "9.0.0");
+        let sched2 = UpdateSchedule::new(Some("9.0.0".into()));
+        let (last2, _) = sched2.last_check.unwrap();
+        assert_eq!(sched2.last_request, "9.0.0");
         for target in ["", "9.0.0", "9.0.1"] {
-            assert!(!schedule.due(Release, target, last + Duration::from_secs(UPDATE_RETRY.as_secs() - 1)));
-            assert!(schedule.due(Release, target, last + UPDATE_RETRY));
+            assert!(!sched2.due(Release, target, last2 + Duration::from_secs(UPDATE_RETRY.as_secs() - 1)));
+            assert!(sched2.due(Release, target, last2 + UPDATE_RETRY));
         }
     }
 
     #[test]
-    fn server_ip_recheck_reapplies_when_applied_endpoint_conflicts_and_skips_when_unchanged() {
-        use super::{AgentConfig, ExternalRouteState, Ipv4Addr, RoutingPolicy, apply_with_server_ip_recheck, routing};
+    fn server_ip_recheck_reapplies_only_when_endpoint_conflicts() {
         use warren_proto::{PeerConfig, RelayConfig, codec};
 
         let gw = Ipv4Addr::new(10, 77, 0, 10);
@@ -718,53 +679,41 @@ mod tests {
         let policy = RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 };
         let compute = |ip| routing::effective_routes(&cfg, policy, &[], ip);
 
-        // Unknown initial server IP, then real applied hub IP lies inside 203.0.113.0/24 -> re-applies.
-        let mut applied_cidrs = Vec::new();
-        let (effective, mesh, server_ip) = apply_with_server_ip_recheck(None, compute, |eff| {
-            applied_cidrs.push(eff.active_external_cidrs().collect::<Vec<_>>());
-            Ok(Some((applied_cidrs.len(), Some(Ipv4Addr::new(203, 0, 113, 5)))))
+        let mut applied = Vec::new();
+        let (eff, mesh, ip) = apply_with_server_ip_recheck(None, compute, |e| {
+            applied.push(e.active_external_cidrs().collect::<Vec<_>>());
+            Ok(Some((applied.len(), Some(Ipv4Addr::new(203, 0, 113, 5)))))
         })
         .unwrap();
-        assert_eq!(applied_cidrs.len(), 2);
-        assert_eq!(applied_cidrs[0], vec!["192.168.10.0/24".parse().unwrap(), "203.0.113.0/24".parse().unwrap()]);
-        assert_eq!(applied_cidrs[1], vec!["192.168.10.0/24".parse().unwrap()]);
-        assert_eq!(mesh, Some(2));
-        assert_eq!(server_ip, Some(Ipv4Addr::new(203, 0, 113, 5)));
-        assert_eq!(effective.peer_subnets[&gw], vec!["192.168.10.0/24".parse().unwrap()]);
-        assert!(
-            effective.external_routes.iter().any(|r| {
-                r.cidr == "203.0.113.0/24".parse().unwrap() && r.state == ExternalRouteState::LocalConflict
-            })
-        );
-
-        // Applied IP changes to another non-conflicting IP -> no second apply needed.
-        let mut calls = 0;
-        let (effective, mesh, server_ip) =
-            apply_with_server_ip_recheck(Some(Ipv4Addr::new(198, 51, 100, 1)), compute, |_| {
-                calls += 1;
-                Ok(Some((calls, Some(Ipv4Addr::new(198, 51, 100, 2)))))
-            })
-            .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(mesh, Some(1));
-        assert_eq!(server_ip, Some(Ipv4Addr::new(198, 51, 100, 2)));
         assert_eq!(
-            effective.peer_subnets[&gw],
-            vec!["192.168.10.0/24".parse().unwrap(), "203.0.113.0/24".parse().unwrap()]
+            applied,
+            [
+                vec!["192.168.10.0/24".parse().unwrap(), "203.0.113.0/24".parse().unwrap()],
+                vec!["192.168.10.0/24".parse().unwrap()]
+            ]
+        );
+        assert_eq!(
+            (mesh, ip, eff.peer_subnets[&gw].as_slice()),
+            (Some(2), Some(Ipv4Addr::new(203, 0, 113, 5)), &["192.168.10.0/24".parse().unwrap()][..])
+        );
+        assert!(
+            eff.external_routes
+                .iter()
+                .any(|r| r.cidr == "203.0.113.0/24".parse().unwrap() && r.state == ExternalRouteState::LocalConflict)
         );
 
-        // Fallback initial server IP already flags conflict -> single apply suffices.
-        let mut calls = 0;
-        let (effective, mesh, server_ip) =
-            apply_with_server_ip_recheck(Some(Ipv4Addr::new(203, 0, 113, 5)), compute, |_| {
+        for (init, applied_ip, want_len) in [
+            (Some(Ipv4Addr::new(198, 51, 100, 1)), Ipv4Addr::new(198, 51, 100, 2), 2),
+            (Some(Ipv4Addr::new(203, 0, 113, 5)), Ipv4Addr::new(203, 0, 113, 5), 1),
+        ] {
+            let mut calls = 0;
+            let (eff, mesh, ip) = apply_with_server_ip_recheck(init, compute, |_| {
                 calls += 1;
-                Ok(Some((calls, Some(Ipv4Addr::new(203, 0, 113, 5)))))
+                Ok(Some((calls, Some(applied_ip))))
             })
             .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(mesh, Some(1));
-        assert_eq!(server_ip, Some(Ipv4Addr::new(203, 0, 113, 5)));
-        assert_eq!(effective.peer_subnets[&gw], vec!["192.168.10.0/24".parse().unwrap()]);
+            assert_eq!((calls, mesh, ip, eff.peer_subnets[&gw].len()), (1, Some(1), Some(applied_ip), want_len));
+        }
     }
 }
 

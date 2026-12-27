@@ -90,14 +90,12 @@ fn tag(m: Hmac<Sha256>) -> String {
 
 /// Adds the `mac` field to a registration request.
 pub fn sign_request(secret: &[u8], kv: &mut Kv) {
-    let t = tag(mac(secret, REQUEST_LABEL, &[kv.encode_without("mac").as_bytes()]));
-    kv.push("mac", t);
+    kv.push("mac", tag(mac(secret, REQUEST_LABEL, &[kv.encode_without("mac").as_bytes()])));
 }
 
 /// Signs an opt-in request in a domain that legacy servers cannot accept.
 pub fn sign_resumable_request(secret: &[u8], kv: &mut Kv) {
-    let t = tag(mac(secret, RESUMABLE_REQUEST_LABEL, &[kv.encode_without("mac").as_bytes()]));
-    kv.push("mac", t);
+    kv.push("mac", tag(mac(secret, RESUMABLE_REQUEST_LABEL, &[kv.encode_without("mac").as_bytes()])));
 }
 
 /// Checks the `mac` field of a registration request.

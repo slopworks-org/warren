@@ -55,13 +55,13 @@ internal class HealthySessionTracker(private val thresholdNanos: Long) {
     }
 
     fun wasHealthy(nowNanos: Long): Boolean = synchronized(lock) {
-        achievedHealthyRun ||
-            (connectedSinceNanos != 0L && nowNanos - connectedSinceNanos >= thresholdNanos)
+        achievedHealthyRun || (connectedSinceNanos != 0L && nowNanos - connectedSinceNanos >= thresholdNanos)
     }
 }
 
 internal class TunnelControlState(
     private val mutableStatus: MutableStateFlow<VpnStatus> = MutableStateFlow(VpnStatus(Phase.OFF)),
+    private val onPhaseChange: () -> Unit = {},
 ) {
     private val lock = Any()
     var generation: Int = 0
@@ -71,19 +71,12 @@ internal class TunnelControlState(
 
     val status: StateFlow<VpnStatus> = mutableStatus.asStateFlow()
 
-    fun beginConnect(onPhaseChange: () -> Unit): Int {
-        val (current, changed) = synchronized(lock) {
-            desired = true
-            val gen = ++generation
-            gen to setStatusLocked(VpnStatus(Phase.CONNECTING))
-        }
-        if (changed) onPhaseChange()
-        return current
+    fun beginConnect(): Int = mutate {
+        desired = true
+        ++generation to setStatusLocked(VpnStatus(Phase.CONNECTING))
     }
 
-    fun currentConnectGeneration(): Int? = synchronized(lock) {
-        if (desired == true) generation else null
-    }
+    fun currentConnectGeneration(): Int? = synchronized(lock) { if (desired == true) generation else null }
 
     fun failConnectStart(expectedGeneration: Int): Boolean = synchronized(lock) {
         if (generation != expectedGeneration) return false
@@ -91,82 +84,49 @@ internal class TunnelControlState(
         true
     }
 
-    fun beginDisconnect(): Int = synchronized(lock) {
-        desired = false
-        ++generation
-    }
+    fun beginDisconnect(): Int = synchronized(lock) { desired = false; ++generation }
+    fun beginRestore(): Int? = synchronized(lock) { if (desired != null) null else ++generation }
+    fun pauseForReplacement(): Int = synchronized(lock) { desired = false; ++generation }
+    fun isCurrentDesired(expectedGeneration: Int): Boolean = synchronized(lock) { generation == expectedGeneration && desired == true }
+    fun canContinueRestore(expectedGeneration: Int): Boolean = synchronized(lock) { generation == expectedGeneration && desired != false }
 
-    fun beginRestore(): Int? = synchronized(lock) {
-        if (desired != null) return null
-        ++generation
-    }
-
-    fun pauseForReplacement(): Int = synchronized(lock) {
-        desired = false
-        ++generation
-    }
-
-    fun onServiceDestroyed(ownedGeneration: Int, onPhaseChange: () -> Unit) {
-        val changed = synchronized(lock) {
-            if (desired == true && generation != ownedGeneration) return
+    fun onServiceDestroyed(ownedGeneration: Int) {
+        mutate {
+            if (desired == true && generation != ownedGeneration) return@mutate Unit to false
             generation++
-            if (mutableStatus.value.phase == Phase.OFF) return
-            setStatusLocked(VpnStatus(Phase.OFF))
+            Unit to (mutableStatus.value.phase != Phase.OFF && setStatusLocked(VpnStatus(Phase.OFF)))
         }
-        if (changed) onPhaseChange()
     }
 
-    fun isCurrentDesired(expectedGeneration: Int): Boolean =
-        synchronized(lock) { generation == expectedGeneration && desired == true }
-
-    fun canContinueRestore(expectedGeneration: Int): Boolean =
-        synchronized(lock) { generation == expectedGeneration && desired != false }
-
-    fun finishDisallowed(
-        expectedGeneration: Int,
-        clearDesired: Boolean,
-        failed: Boolean = false,
-        onPhaseChange: () -> Unit,
-    ): Boolean {
-        val (isCurrent, changed) = synchronized(lock) {
-            if (generation != expectedGeneration) return false
-            if (clearDesired) desired = false
-            true to setStatusLocked(VpnStatus(Phase.OFF, failed = failed))
-        }
-        if (changed) onPhaseChange()
-        return isCurrent
+    fun finishDisallowed(expectedGeneration: Int, clearDesired: Boolean, failed: Boolean = false): Boolean = mutate {
+        if (generation != expectedGeneration) return@mutate false to false
+        if (clearDesired) desired = false
+        true to setStatusLocked(VpnStatus(Phase.OFF, failed = failed))
     }
 
-    fun markRestoreDesired(expectedGeneration: Int, onPhaseChange: () -> Unit): Boolean {
-        val (isCurrent, changed) = synchronized(lock) {
-            if (generation != expectedGeneration || desired == false) return false
-            desired = true
-            true to setStatusLocked(VpnStatus(Phase.CONNECTING))
-        }
-        if (changed) onPhaseChange()
-        return isCurrent
+    fun markRestoreDesired(expectedGeneration: Int): Boolean = mutate {
+        if (generation != expectedGeneration || desired == false) return@mutate false to false
+        desired = true
+        true to setStatusLocked(VpnStatus(Phase.CONNECTING))
     }
 
-    fun publish(next: VpnStatus, onPhaseChange: () -> Unit) {
-        val changed = synchronized(lock) { setStatusLocked(next) }
-        if (changed) onPhaseChange()
+    fun publish(next: VpnStatus) {
+        mutate { Unit to setStatusLocked(next) }
     }
 
-    fun publishIfCurrent(expectedGeneration: Int, next: VpnStatus, onPhaseChange: () -> Unit) {
-        val changed = synchronized(lock) {
-            if (generation != expectedGeneration) return
-            setStatusLocked(next)
-        }
-        if (changed) onPhaseChange()
+    fun publishIfCurrent(expectedGeneration: Int, next: VpnStatus) {
+        mutate { Unit to (generation == expectedGeneration && setStatusLocked(next)) }
     }
 
-    fun finishStopIfCurrent(expectedGeneration: Int, failed: Boolean, onPhaseChange: () -> Unit): Boolean {
-        val (isCurrent, changed) = synchronized(lock) {
-            if (generation != expectedGeneration) return false
-            true to setStatusLocked(VpnStatus(Phase.OFF, failed = failed))
-        }
+    fun finishStopIfCurrent(expectedGeneration: Int, failed: Boolean): Boolean = mutate {
+        if (generation != expectedGeneration) return@mutate false to false
+        true to setStatusLocked(VpnStatus(Phase.OFF, failed = failed))
+    }
+
+    private inline fun <T> mutate(block: () -> Pair<T, Boolean>): T {
+        val (result, changed) = synchronized(lock, block)
         if (changed) onPhaseChange()
-        return isCurrent
+        return result
     }
 
     private fun setStatusLocked(next: VpnStatus): Boolean {
@@ -201,25 +161,13 @@ internal class WarrenVpnService : VpnService() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         startForeground(NOTIFICATION, notification(open))
         if (intent?.action == ACTION_CONNECT) {
-            val current = control.currentConnectGeneration()
-                ?: return abortStart(startId)
-            return startConnect(current, open)
+            return control.currentConnectGeneration()?.let { startConnect(it, open) } ?: abortStart(startId)
         }
 
         // ACTION_RESTORE or null intent (Android START_STICKY restart).
-        control.currentConnectGeneration()?.let { current ->
-            return startConnect(current, open)
-        }
-        if (running?.isActive == true && control.canContinueRestore(runningGeneration)) {
-            return START_STICKY
-        }
-        val current = control.beginRestore()
-        if (current == null) {
-            control.currentConnectGeneration()?.let { connectGen ->
-                return startConnect(connectGen, open)
-            }
-            return abortStart(startId)
-        }
+        control.currentConnectGeneration()?.let { return startConnect(it, open) }
+        if (running?.isActive == true && control.canContinueRestore(runningGeneration)) return START_STICKY
+        val current = control.beginRestore() ?: return control.currentConnectGeneration()?.let { startConnect(it, open) } ?: abortStart(startId)
         ownedGeneration = current
         running?.cancel()
         runningGeneration = current
@@ -229,9 +177,7 @@ internal class WarrenVpnService : VpnService() {
                 disallowStart(current, clearDesired = false)
                 return@launch
             }
-            if (!control.markRestoreDesired(current) { WarrenTile.requestUpdate(this@WarrenVpnService) }) {
-                return@launch
-            }
+            if (!control.markRestoreDesired(current)) return@launch
             runTunnel(current, open)
         }
         return START_STICKY
@@ -242,9 +188,7 @@ internal class WarrenVpnService : VpnService() {
         if (running?.isActive == true && runningGeneration == current) return START_STICKY
         running?.cancel()
         runningGeneration = current
-        control.publishIfCurrent(current, VpnStatus(Phase.CONNECTING)) {
-            WarrenTile.requestUpdate(this)
-        }
+        control.publishIfCurrent(current, VpnStatus(Phase.CONNECTING))
         running = scope.launch {
             if (!control.isCurrentDesired(current)) {
                 disallowStart(current, clearDesired = true)
@@ -274,7 +218,6 @@ internal class WarrenVpnService : VpnService() {
     }
 
     private fun abortStart(startId: Int): Int {
-        // Leave an active stopTunnel teardown to finish stopForeground and stopSelf.
         if (running?.isCompleted == false) return START_NOT_STICKY
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
@@ -282,7 +225,7 @@ internal class WarrenVpnService : VpnService() {
     }
 
     private fun disallowStart(current: Int, clearDesired: Boolean, failed: Boolean = false) {
-        if (control.finishDisallowed(current, clearDesired, failed) { WarrenTile.requestUpdate(this) }) {
+        if (control.finishDisallowed(current, clearDesired, failed)) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -293,64 +236,51 @@ internal class WarrenVpnService : VpnService() {
             val underlayDns = MutableStateFlow<List<InetAddress>>(emptyList())
             val healthy = HealthySessionTracker(HEALTHY_SESSION_RESET_NANOS)
             val session = TunnelSession(
-                this@WarrenVpnService,
-                store,
-                open,
-                RoutePrefs.acceptExternalRoutes(this@WarrenVpnService),
-                DnsPrefs.acceptDns(this@WarrenVpnService),
+                this@WarrenVpnService, store, open,
+                ConnectionPrefs.acceptExternalRoutes.flow(this@WarrenVpnService),
+                ConnectionPrefs.acceptDns.flow(this@WarrenVpnService),
                 underlayDns,
             ) { value ->
                 healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
-                control.publishIfCurrent(current, value) { WarrenTile.requestUpdate(this@WarrenVpnService) }
+                control.publishIfCurrent(current, value)
             }
             var attempted = false
             getSystemService(ConnectivityManager::class.java)
                 .underlays { underlayDns.value = it }
                 .collectLatest { network ->
-                if (network == null) {
-                    if (attempted) {
-                        control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING)) {
-                            WarrenTile.requestUpdate(this@WarrenVpnService)
-                        }
+                    if (network == null) {
+                        if (attempted) control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING))
+                        return@collectLatest
                     }
-                    return@collectLatest
+                    val endpoints = HubEndpoints(network.network::getAllByName)
+                    var lastRevoked = false
+                    retryTunnel(
+                        desired = { control.isCurrentDesired(current) },
+                        attempt = {
+                            healthy.resetAttempt()
+                            lastRevoked = false
+                            control.publishIfCurrent(current, VpnStatus(if (attempted) Phase.RECOVERING else Phase.CONNECTING))
+                            attempted = true
+                            try {
+                                session.run(network, endpoints)
+                            } catch (e: AgentException) {
+                                if (e.failure == AgentFailure.REVOKED) lastRevoked = true
+                                throw e
+                            }
+                        },
+                        canRetry = {
+                            val consent = VpnService.prepare(this@WarrenVpnService) == null
+                            if (!consent) stopByUser(failed = true)
+                            consent
+                        },
+                        wait = {
+                            control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING, failed = true))
+                            delay(it)
+                        },
+                        hasAlternative = { !lastRevoked && endpoints.consumeFailedAlternative() },
+                        shouldResetBackoff = { !lastRevoked && healthy.wasHealthy(SystemClock.elapsedRealtimeNanos()) },
+                    )
                 }
-                val endpoints = HubEndpoints(network.network::getAllByName)
-                var lastRevoked = false
-                retryTunnel(
-                    desired = { control.isCurrentDesired(current) },
-                    attempt = {
-                        healthy.resetAttempt()
-                        lastRevoked = false
-                        control.publishIfCurrent(
-                            current,
-                            VpnStatus(if (attempted) Phase.RECOVERING else Phase.CONNECTING),
-                        ) { WarrenTile.requestUpdate(this@WarrenVpnService) }
-                        attempted = true
-                        try {
-                            session.run(network, endpoints)
-                        } catch (e: AgentException) {
-                            if (e.failure == AgentFailure.REVOKED) lastRevoked = true
-                            throw e
-                        }
-                    },
-                    canRetry = {
-                        val consent = VpnService.prepare(this@WarrenVpnService) == null
-                        if (!consent) stopByUser(failed = true)
-                        consent
-                    },
-                    wait = {
-                        control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING, failed = true)) {
-                            WarrenTile.requestUpdate(this@WarrenVpnService)
-                        }
-                        delay(it)
-                    },
-                    hasAlternative = { !lastRevoked && endpoints.consumeFailedAlternative() },
-                    shouldResetBackoff = {
-                        !lastRevoked && healthy.wasHealthy(SystemClock.elapsedRealtimeNanos())
-                    },
-                )
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -359,29 +289,24 @@ internal class WarrenVpnService : VpnService() {
     }
 
     private fun notification(open: PendingIntent): Notification {
-        val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_warren_vpn)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(getString(R.string.notification_vpn))
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, getString(R.string.notification_disconnect), stop).build())
+            .addAction(Notification.Action.Builder(null, getString(R.string.warren_ui_disconnect), stop).build())
             .setOngoing(true)
             .build()
     }
 
-    private fun stopByUser(failed: Boolean = false) {
-        disconnect(this, failed = failed)
-    }
+    private fun stopByUser(failed: Boolean = false) = disconnect(this, failed = failed)
 
     private fun stopTunnel(current: Int, failed: Boolean = false) {
         ownedGeneration = current
         val old = running
         if (old != null && !old.isCompleted) {
-            control.publishIfCurrent(current, VpnStatus(Phase.DISCONNECTING)) {
-                WarrenTile.requestUpdate(this)
-            }
+            control.publishIfCurrent(current, VpnStatus(Phase.DISCONNECTING))
             old.cancel()
             scope.launch {
                 old.join()
@@ -393,23 +318,19 @@ internal class WarrenVpnService : VpnService() {
     }
 
     private fun finishStop(current: Int, failed: Boolean) {
-        if (control.finishStopIfCurrent(current, failed) { WarrenTile.requestUpdate(this) }) {
-            // Android may keep the service bound. The worker has already
-            // stopped, regardless of how these lifecycle calls finish.
+        if (control.finishStopIfCurrent(current, failed)) {
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             runCatching { stopSelf() }
         }
     }
 
-    override fun onRevoke() {
-        scope.launch { stopByUser(failed = true) }
-    }
+    override fun onRevoke() { scope.launch { stopByUser(failed = true) } }
 
     override fun onDestroy() {
         scope.cancel()
         if (instance === this) {
             instance = null
-            control.onServiceDestroyed(ownedGeneration) { WarrenTile.requestUpdate(this) }
+            control.onServiceDestroyed(ownedGeneration)
         }
         super.onDestroy()
     }
@@ -426,32 +347,20 @@ internal class WarrenVpnService : VpnService() {
         private val persistence = Dispatchers.IO.limitedParallelism(1)
         private val controlScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-        // Activity, tile and service lifecycle callbacks run on the same
-        // main thread and the VPN service uses the default app process.
         private var instance: WarrenVpnService? = null
         private var appContext: Context? = null
-        private val control = TunnelControlState()
+        private val control = TunnelControlState { appContext?.let(WarrenTile::requestUpdate) }
         val status: StateFlow<VpnStatus> = control.status
 
         fun connect(context: Context) {
             check(VpnService.prepare(context) == null)
-            val app = context.applicationContext
-            appContext = app
-            val current = control.beginConnect { WarrenTile.requestUpdate(app) }
+            appContext = context.applicationContext
+            val current = control.beginConnect()
             try {
-                context.startForegroundService(
-                    Intent(context, WarrenVpnService::class.java).setAction(ACTION_CONNECT),
-                )
+                context.startForegroundService(Intent(context, WarrenVpnService::class.java).setAction(ACTION_CONNECT))
             } catch (e: Exception) {
                 if (control.failConnectStart(current)) {
-                    val activeService = instance
-                    if (activeService != null) {
-                        activeService.stopTunnel(current, failed = false)
-                    } else {
-                        control.publishIfCurrent(current, VpnStatus(Phase.OFF)) {
-                            WarrenTile.requestUpdate(app)
-                        }
-                    }
+                    instance?.stopTunnel(current, failed = false) ?: control.publishIfCurrent(current, VpnStatus(Phase.OFF))
                 }
                 throw e
             }
@@ -461,17 +370,8 @@ internal class WarrenVpnService : VpnService() {
             val app = context.applicationContext
             appContext = app
             val current = control.beginDisconnect()
-            controlScope.launch(persistence) {
-                runCatching { ProfileStore(app).wantsVpn = false }
-            }
-            val activeService = instance
-            if (activeService != null) {
-                activeService.stopTunnel(current, failed)
-            } else {
-                control.publish(VpnStatus(Phase.OFF, failed = failed)) {
-                    WarrenTile.requestUpdate(app)
-                }
-            }
+            controlScope.launch(persistence) { runCatching { ProfileStore(app).wantsVpn = false } }
+            instance?.stopTunnel(current, failed) ?: control.publish(VpnStatus(Phase.OFF, failed = failed))
         }
 
         suspend fun replaceProfile(store: ProfileStore, pending: PendingEnrollment, profile: Profile) {
@@ -482,18 +382,9 @@ internal class WarrenVpnService : VpnService() {
                 },
                 stopService = {
                     val current = control.pauseForReplacement()
-                    val activeService = instance
-                    if (activeService != null) {
-                        activeService.stopTunnel(current)
-                    } else {
-                        control.finishStopIfCurrent(current, failed = false) {
-                            appContext?.let(WarrenTile::requestUpdate)
-                        }
-                    }
+                    instance?.stopTunnel(current) ?: control.finishStopIfCurrent(current, failed = false)
                 },
-                commit = {
-                    withContext(persistence) { store.completeEnrollment(pending, profile) }
-                },
+                commit = { withContext(persistence) { store.completeEnrollment(pending, profile) } },
             )
         }
 
@@ -501,9 +392,7 @@ internal class WarrenVpnService : VpnService() {
             appContext = context.applicationContext
             if (control.desired == false) return
             if (ProfileStore(context).wantsVpn && VpnService.prepare(context) == null) {
-                context.startForegroundService(
-                    Intent(context, WarrenVpnService::class.java).setAction(ACTION_RESTORE),
-                )
+                context.startForegroundService(Intent(context, WarrenVpnService::class.java).setAction(ACTION_RESTORE))
             }
         }
     }

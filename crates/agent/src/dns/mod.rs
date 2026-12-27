@@ -8,13 +8,12 @@ use crate::error::{Error, Result};
 use crate::routing::{EffectiveRoutes, ExternalRouteState};
 use crate::selfupdate::{open_policy_dir, policy_lock_path};
 use crate::state::{self, Paths};
-use crate::update_files::{check_root_file, lock};
+use crate::update_files::lock;
 use os::{BackendKind, OsDns};
 use server::{DnsServer, DnsTable};
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs::File;
-use std::io::Read;
 use std::net::SocketAddrV4;
 use warren_proto::dns::format_nameserver;
 use warren_proto::{DnsConfig, DnsHost, Kv};
@@ -51,16 +50,23 @@ impl Default for DnsPolicy {
     }
 }
 
-/// Parses a DNS listen address override: `auto`/`off`/`none`/empty -> `None`,
+/// Override for the local DNS stub listen address (`Auto` clears any fixed override).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsListen {
+    Auto,
+    Fixed(SocketAddrV4),
+}
+
+/// Parses a DNS listen address override: `auto`/`off`/`none`/empty -> `Auto`,
 /// otherwise a loopback IPv4 `127.x.x.x:port` with non-zero port.
-pub fn parse_dns_listen(s: &str) -> Result<Option<SocketAddrV4>> {
+pub fn parse_dns_listen(s: &str) -> Result<DnsListen> {
     let trimmed = s.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("auto")
         || trimmed.eq_ignore_ascii_case("off")
         || trimmed.eq_ignore_ascii_case("none")
     {
-        return Ok(None);
+        return Ok(DnsListen::Auto);
     }
     let addr: SocketAddrV4 = trimmed
         .parse()
@@ -71,56 +77,21 @@ pub fn parse_dns_listen(s: &str) -> Result<Option<SocketAddrV4>> {
     if addr.port() == 0 {
         return Err(Error::Usage("DNS listen port must be non-zero (or use auto)".into()));
     }
-    Ok(Some(addr))
-}
-
-fn parse_flag(text: &str) -> Option<bool> {
-    match text.strip_suffix('\n').unwrap_or(text) {
-        "on" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn encode_flag(enabled: bool) -> &'static [u8] {
-    if enabled { b"on\n" } else { b"off\n" }
-}
-
-fn read_flag_at(dir: &File, name: &CStr, require_root: bool) -> Option<bool> {
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = state::open_at(dir, name, flags, 0).ok()?;
-    if require_root {
-        check_root_file(&file).ok()?;
-    } else if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(9).read_to_string(&mut text).ok()?;
-    parse_flag(&text)
-}
-
-fn read_listen_at(dir: &File, require_root: bool) -> Option<SocketAddrV4> {
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = state::open_at(dir, DNS_LISTEN_NAME, flags, 0).ok()?;
-    if require_root {
-        check_root_file(&file).ok()?;
-    } else if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(65).read_to_string(&mut text).ok()?;
-    if text.len() > 64 {
-        return None;
-    }
-    parse_dns_listen(&text).ok().flatten()
+    Ok(DnsListen::Fixed(addr))
 }
 
 fn read_policy_at(dir: &File, require_root: bool, is_openwrt: bool) -> DnsPolicy {
     let defaults = DnsPolicy::defaults(is_openwrt);
-    let accept_dns = read_flag_at(dir, ACCEPT_DNS_NAME, require_root).unwrap_or(defaults.accept_dns);
-    let manage_os = read_flag_at(dir, DNS_MANAGE_OS_NAME, require_root).unwrap_or(defaults.manage_os);
-    let listen = read_listen_at(dir, require_root);
-    DnsPolicy { accept_dns, manage_os, listen }
+    DnsPolicy {
+        accept_dns: state::read_flag_at(dir, ACCEPT_DNS_NAME, require_root).unwrap_or(defaults.accept_dns),
+        manage_os: state::read_flag_at(dir, DNS_MANAGE_OS_NAME, require_root).unwrap_or(defaults.manage_os),
+        listen: state::read_policy_at(dir, DNS_LISTEN_NAME, 64, require_root).and_then(|s| {
+            match parse_dns_listen(&s) {
+                Ok(DnsListen::Fixed(addr)) => Some(addr),
+                _ => None,
+            }
+        }),
+    }
 }
 
 impl DnsPolicy {
@@ -134,59 +105,33 @@ impl DnsPolicy {
     }
 }
 
-/// Explicit update for the local DNS stub listen address (`auto` clears the override).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DnsListenSetting {
-    /// Automatic backend-selected listen address.
-    Auto,
-    /// Fixed loopback IPv4 listen address.
-    Fixed(SocketAddrV4),
-}
-
-impl DnsListenSetting {
-    /// Converts a parsed optional listen address into a [`DnsListenSetting`].
-    #[must_use]
-    pub const fn from_option(addr: Option<SocketAddrV4>) -> Self {
-        match addr {
-            Some(v4) => Self::Fixed(v4),
-            None => Self::Auto,
-        }
-    }
-}
-
 /// Persists requested local DNS policy settings atomically under the shared policy lock.
 pub fn store(
     paths: &Paths,
     accept_dns: Option<bool>,
     manage_os: Option<bool>,
-    listen: Option<DnsListenSetting>,
+    listen: Option<DnsListen>,
 ) -> Result<DnsPolicy> {
     let dir = open_policy_dir(paths, true)?;
     let _guard = lock(&policy_lock_path(&dir)?)?;
     if let Some(enabled) = accept_dns {
-        state::write_at(&dir, ACCEPT_DNS_NAME, encode_flag(enabled), 0o644)?;
+        state::write_at(&dir, ACCEPT_DNS_NAME, state::flag_bytes(enabled), 0o644)?;
     }
     if let Some(enabled) = manage_os {
-        state::write_at(&dir, DNS_MANAGE_OS_NAME, encode_flag(enabled), 0o644)?;
+        state::write_at(&dir, DNS_MANAGE_OS_NAME, state::flag_bytes(enabled), 0o644)?;
     }
-    if let Some(setting) = listen {
-        match setting {
-            DnsListenSetting::Fixed(v4) => state::write_at(&dir, DNS_LISTEN_NAME, format!("{v4}\n").as_bytes(), 0o644)?,
-            DnsListenSetting::Auto => {
-                let _ = state::remove_at(&dir, DNS_LISTEN_NAME)?;
-            }
+    match listen {
+        Some(DnsListen::Fixed(v4)) => state::write_at(&dir, DNS_LISTEN_NAME, format!("{v4}\n").as_bytes(), 0o644)?,
+        Some(DnsListen::Auto) => {
+            let _ = state::remove_at(&dir, DNS_LISTEN_NAME)?;
         }
+        None => {}
     }
     Ok(read_policy_at(&dir, true, state::is_openwrt()))
 }
 
 /// Implements `warren dns [--accept <on|off>] [--manage-os <on|off>] [--listen <127.x.x.x:port|auto>]`.
-pub fn run(
-    paths: &Paths,
-    accept: Option<bool>,
-    manage_os: Option<bool>,
-    listen: Option<DnsListenSetting>,
-) -> Result<()> {
+pub fn run(paths: &Paths, accept: Option<bool>, manage_os: Option<bool>, listen: Option<DnsListen>) -> Result<()> {
     if accept.is_some() || manage_os.is_some() || listen.is_some() {
         let policy = store(paths, accept, manage_os, listen)?;
         crate::routing::notify_daemon(paths);
@@ -435,30 +380,30 @@ impl DnsManager {
         }
     }
 
+    fn set_status(
+        &mut self,
+        backend: &str,
+        listen: Option<SocketAddrV4>,
+        cfg: &DnsConfig,
+        conflicts: &BTreeSet<String>,
+        effective: &EffectiveRoutes,
+    ) {
+        self.status = DnsStatus {
+            backend: backend.to_string(),
+            listen,
+            domain: cfg.domain.clone(),
+            hosts: cfg.hosts.clone(),
+            rules: build_rule_statuses(cfg, self.policy, conflicts, effective),
+        };
+    }
+
     /// Reconciles the local stub and OS DNS hooks with the current config, policy, and routes.
     pub fn reconcile(&mut self, iface: &str, cfg: &DnsConfig, effective: &EffectiveRoutes, tunnel_active: bool) {
-        if !tunnel_active || cfg.is_empty() {
+        if !tunnel_active || cfg.is_empty() || !self.policy.accept_dns {
             self.stop_active(Some(iface));
             self.sync_backend(iface);
-            self.status = DnsStatus {
-                backend: if self.policy.accept_dns { "disabled" } else { "opted_out" }.to_string(),
-                listen: None,
-                domain: cfg.domain.clone(),
-                hosts: cfg.hosts.clone(),
-                rules: build_rule_statuses(cfg, self.policy, &BTreeSet::new(), effective),
-            };
-            return;
-        }
-        if !self.policy.accept_dns {
-            self.stop_active(Some(iface));
-            self.sync_backend(iface);
-            self.status = DnsStatus {
-                backend: "opted_out".to_string(),
-                listen: None,
-                domain: cfg.domain.clone(),
-                hosts: cfg.hosts.clone(),
-                rules: build_rule_statuses(cfg, self.policy, &BTreeSet::new(), effective),
-            };
+            let backend = if self.policy.accept_dns { "disabled" } else { "opted_out" };
+            self.set_status(backend, None, cfg, &BTreeSet::new(), effective);
             return;
         }
 
@@ -485,13 +430,7 @@ impl DnsManager {
                 Err(e) => {
                     crate::log!(Error, "cannot start local split-DNS resolver", error = e);
                     self.stop_active(Some(iface));
-                    self.status = DnsStatus {
-                        backend: "disabled".to_string(),
-                        listen: None,
-                        domain: cfg.domain.clone(),
-                        hosts: cfg.hosts.clone(),
-                        rules: build_rule_statuses(cfg, self.policy, &BTreeSet::new(), effective),
-                    };
+                    self.set_status("disabled", None, cfg, &BTreeSet::new(), effective);
                     return;
                 }
             }
@@ -514,14 +453,7 @@ impl DnsManager {
                 ("stub-only", BTreeSet::new())
             }
         };
-
-        self.status = DnsStatus {
-            backend: backend_name.to_string(),
-            listen: Some(listen),
-            domain: cfg.domain.clone(),
-            hosts: cfg.hosts.clone(),
-            rules: build_rule_statuses(cfg, self.policy, &conflicted_zones, effective),
-        };
+        self.set_status(backend_name, Some(listen), cfg, &conflicted_zones, effective);
     }
 
     /// Tears down OS DNS hooks and stops the local resolver.
@@ -556,38 +488,36 @@ impl Drop for DnsManager {
 mod tests {
     use super::*;
     use crate::routing::ExternalRoute;
+    use crate::test_util::TempDir;
     use crate::update_files::open_dir;
     use std::fs;
     use std::net::Ipv4Addr;
-    use warren_proto::{DnsRule, codec};
+    use warren_proto::DnsRule;
 
     #[test]
-    fn parse_dns_listen_requires_loopback_ipv4_and_nonzero_port() {
+    fn parse_dns_listen_and_policy_flags() {
         for auto in ["", " ", "auto", "AUTO", "off", "Off", "none", "NONE"] {
-            assert_eq!(parse_dns_listen(auto).unwrap(), None, "{auto:?}");
+            assert_eq!(parse_dns_listen(auto).unwrap(), DnsListen::Auto, "{auto:?}");
         }
-        assert_eq!(parse_dns_listen("127.0.0.1:5355").unwrap(), Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355)));
+        assert_eq!(
+            parse_dns_listen("127.0.0.1:5355").unwrap(),
+            DnsListen::Fixed(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355))
+        );
         assert_eq!(
             parse_dns_listen(" 127.0.0.53:5353 \n").unwrap(),
-            Some(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 53), 5353))
+            DnsListen::Fixed(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 53), 5353))
         );
         for invalid in ["0.0.0.0:5355", "192.168.1.1:5355", "127.0.0.1:0", "127.0.0.1", "[::1]:5355", "bad"] {
             assert!(parse_dns_listen(invalid).is_err(), "expected error for {invalid:?}");
         }
-    }
 
-    #[test]
-    fn parse_and_read_dns_policy_flags_and_defaults() {
-        let suffix = codec::hex_encode(&state::random_bytes::<6>().unwrap());
-        let dir_path = std::env::temp_dir().join(format!("warren-dns-policy-test-{suffix}"));
-        fs::create_dir(&dir_path).unwrap();
-        let dir = open_dir(&dir_path).unwrap();
-
+        let tmp = TempDir::new("dns-policy");
+        let dir = open_dir(tmp.path()).unwrap();
         assert_eq!(read_policy_at(&dir, false, false), DnsPolicy { accept_dns: true, manage_os: true, listen: None });
         assert_eq!(read_policy_at(&dir, false, true), DnsPolicy { accept_dns: false, manage_os: false, listen: None });
 
-        state::write_at(&dir, ACCEPT_DNS_NAME, encode_flag(false), 0o644).unwrap();
-        state::write_at(&dir, DNS_MANAGE_OS_NAME, encode_flag(true), 0o644).unwrap();
+        state::write_at(&dir, ACCEPT_DNS_NAME, state::flag_bytes(false), 0o644).unwrap();
+        state::write_at(&dir, DNS_MANAGE_OS_NAME, state::flag_bytes(true), 0o644).unwrap();
         state::write_at(&dir, DNS_LISTEN_NAME, b"127.0.0.1:5355\n", 0o644).unwrap();
         assert_eq!(
             read_policy_at(&dir, false, true),
@@ -598,36 +528,35 @@ mod tests {
             }
         );
 
-        state::write_at(&dir, ACCEPT_DNS_NAME, encode_flag(true), 0o644).unwrap();
+        state::write_at(&dir, ACCEPT_DNS_NAME, state::flag_bytes(true), 0o644).unwrap();
         state::remove_at(&dir, DNS_LISTEN_NAME).unwrap();
         assert_eq!(read_policy_at(&dir, false, true), DnsPolicy { accept_dns: true, manage_os: true, listen: None });
 
-        // Malformed content falls back to defaults.
-        state::write_at(&dir, ACCEPT_DNS_NAME, b"bogus\n", 0o644).unwrap();
-        state::write_at(&dir, DNS_MANAGE_OS_NAME, b"bogus\n", 0o644).unwrap();
-        state::write_at(&dir, DNS_LISTEN_NAME, b"192.168.1.1:53\n", 0o644).unwrap();
+        for (name, bad) in [
+            (ACCEPT_DNS_NAME, b"bogus\n".as_slice()),
+            (DNS_MANAGE_OS_NAME, b"bogus\n"),
+            (DNS_LISTEN_NAME, b"192.168.1.1:53\n"),
+        ] {
+            state::write_at(&dir, name, bad, 0o644).unwrap();
+        }
         assert_eq!(read_policy_at(&dir, false, false), DnsPolicy { accept_dns: true, manage_os: true, listen: None });
         assert_eq!(read_policy_at(&dir, false, true), DnsPolicy { accept_dns: false, manage_os: false, listen: None });
 
-        // Symlinks are rejected (O_NOFOLLOW) and fall back to default.
-        let outside = dir_path.join("outside");
+        let outside = tmp.join("outside");
         fs::write(&outside, b"off\n").unwrap();
-        fs::remove_file(dir_path.join("accept-dns")).unwrap();
-        std::os::unix::fs::symlink(&outside, dir_path.join("accept-dns")).unwrap();
+        fs::remove_file(tmp.join("accept-dns")).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.join("accept-dns")).unwrap();
         assert!(read_policy_at(&dir, false, false).accept_dns);
-
-        fs::remove_dir_all(dir_path).unwrap();
     }
 
     #[test]
     fn stub_only_manager_binds_fixed_listen_and_rebinds_on_policy_change() {
-        let probe1 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let std::net::SocketAddr::V4(addr1) = probe1.local_addr().unwrap() else { panic!() };
-        let probe2 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let std::net::SocketAddr::V4(addr2) = probe2.local_addr().unwrap() else { panic!() };
-        drop(probe1);
-        drop(probe2);
-
+        let free_addr = || {
+            let s = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let std::net::SocketAddr::V4(a) = s.local_addr().unwrap() else { unreachable!() };
+            a
+        };
+        let (addr1, addr2) = (free_addr(), free_addr());
         let cfg = DnsConfig {
             domain: Some("warren.internal".into()),
             rules: Vec::new(),
@@ -635,42 +564,30 @@ mod tests {
         };
         let mut mgr = DnsManager::new(DnsPolicy { accept_dns: true, manage_os: false, listen: Some(addr1) });
         mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true);
-        assert_eq!(mgr.status().backend, "stub-only");
-        assert_eq!(mgr.status().listen, Some(addr1));
+        assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("stub-only", Some(addr1)));
 
-        // Changing listen address dynamically rebinds to the new port.
         assert!(mgr.set_policy(DnsPolicy { accept_dns: true, manage_os: false, listen: Some(addr2) }));
         mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true);
-        assert_eq!(mgr.status().backend, "stub-only");
-        assert_eq!(mgr.status().listen, Some(addr2));
+        assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("stub-only", Some(addr2)));
 
-        // Opting out stops the stub resolver.
         assert!(mgr.set_policy(DnsPolicy { accept_dns: false, manage_os: false, listen: Some(addr2) }));
         mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true);
-        assert_eq!(mgr.status().backend, "opted_out");
-        assert_eq!(mgr.status().listen, None);
+        assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("opted_out", None));
     }
 
     #[test]
     fn rule_states_reflect_policy_conflicts_and_route_dispositions() {
+        let rule = |domain: &str, ip, label: &str| DnsRule {
+            domain: domain.into(),
+            nameservers: vec![SocketAddrV4::new(ip, 53)],
+            label: label.into(),
+        };
         let cfg = DnsConfig {
             domain: Some("warren.internal".into()),
             rules: vec![
-                DnsRule {
-                    domain: "corp1.local".into(),
-                    nameservers: vec![SocketAddrV4::new(Ipv4Addr::new(10, 50, 0, 2), 53)],
-                    label: "Corp1".into(),
-                },
-                DnsRule {
-                    domain: "corp2.local".into(),
-                    nameservers: vec![SocketAddrV4::new(Ipv4Addr::new(10, 60, 0, 2), 53)],
-                    label: "Corp2".into(),
-                },
-                DnsRule {
-                    domain: "conflict.local".into(),
-                    nameservers: vec![SocketAddrV4::new(Ipv4Addr::new(10, 70, 0, 2), 53)],
-                    label: String::new(),
-                },
+                rule("corp1.local", Ipv4Addr::new(10, 50, 0, 2), "Corp1"),
+                rule("corp2.local", Ipv4Addr::new(10, 60, 0, 2), "Corp2"),
+                rule("conflict.local", Ipv4Addr::new(10, 70, 0, 2), ""),
             ],
             hosts: Vec::new(),
         };
@@ -698,10 +615,10 @@ mod tests {
             &conflicts,
             &effective,
         );
-        assert_eq!(statuses[0].state, DnsRuleState::RouteOptedOut);
-        assert_eq!(statuses[1].state, DnsRuleState::RouteConflict);
-        assert_eq!(statuses[2].state, DnsRuleState::Conflict);
-
+        assert_eq!(
+            statuses.iter().map(|s| s.state).collect::<Vec<_>>(),
+            [DnsRuleState::RouteOptedOut, DnsRuleState::RouteConflict, DnsRuleState::Conflict]
+        );
         let opted_out = build_rule_statuses(
             &cfg,
             DnsPolicy { accept_dns: false, manage_os: false, listen: None },
@@ -723,14 +640,12 @@ mod tests {
         assert_eq!(DnsPolicy::load(&paths), defaults);
 
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355);
-        let updated = store(&paths, Some(false), Some(false), Some(DnsListenSetting::Fixed(addr))).unwrap();
+        let updated = store(&paths, Some(false), Some(false), Some(DnsListen::Fixed(addr))).unwrap();
         assert_eq!(updated, DnsPolicy { accept_dns: false, manage_os: false, listen: Some(addr) });
         assert_eq!(DnsPolicy::load(&paths), updated);
         for name in ["accept-dns", "dns-manage-os", "dns-listen"] {
-            let meta = fs::metadata(paths.config_dir.join(name)).unwrap();
-            assert_eq!(meta.mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(paths.config_dir.join(name)).unwrap().mode() & 0o777, 0o644);
         }
-
         crate::selfupdate::Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
         for name in ["accept-dns", "dns-manage-os", "dns-listen"] {
             assert!(!paths.config_dir.join(name).exists());

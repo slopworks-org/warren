@@ -163,35 +163,26 @@ mod tests {
     use crate::PeerSet;
 
     #[test]
-    fn key_fields_contain_only_hexadecimal_digits() {
+    fn key_hex_and_handshake_validation() {
+        let mut k = [0u8; 32];
+        (k[0], k[31]) = (0xab, 0x01);
+        let h = hex(&k);
+        assert!(h.len() == 64 && h.starts_with("ab00"));
+        assert_eq!(unhex(&h), Some(k));
+        assert_eq!(unhex("zz"), None);
+
         let mut text = hex(&[0x23; 32]).into_bytes();
         for byte in 0..=127 {
             text[0] = byte;
             assert_eq!(unhex(std::str::from_utf8(&text).unwrap()).is_some(), byte.is_ascii_hexdigit());
         }
-    }
-
-    #[test]
-    fn handshake_fields_require_normalized_nanoseconds() {
         let key = format!("public_key={}", hex(&[1; 32]));
         assert!(parse_get(&[key.clone(), "last_handshake_time_nsec=999999999".into()], None).is_ok());
         assert!(parse_get(&[key, "last_handshake_time_nsec=1000000000".into()], None).is_err());
     }
 
     #[test]
-    fn key_hex_roundtrip() {
-        let mut k = [0u8; 32];
-        k[0] = 0xab;
-        k[31] = 0x01;
-        let h = hex(&k);
-        assert_eq!(h.len(), 64);
-        assert!(h.starts_with("ab00"));
-        assert_eq!(unhex(&h), Some(k));
-        assert_eq!(unhex("zz"), None);
-    }
-
-    #[test]
-    fn parses_get_reply() {
+    fn parses_get_and_builds_set() {
         let key = hex(&[7u8; 32]);
         let reply = format!(
             "private_key={key}\nlisten_port=51820\nfwmark=2097152\npublic_key={key}\nendpoint=[::1]:51820\n\
@@ -202,28 +193,23 @@ mod tests {
         let lines: Vec<String> = reply.lines().map(String::from).collect();
         let dev = parse_get(
             &lines,
-            Some(|private| {
-                assert_eq!(private, &[7; 32]);
+            Some(|p| {
+                assert_eq!(p, &[7; 32]);
                 [9; 32]
             }),
         )
         .unwrap();
-        assert_eq!(dev.public_key, Some([9; 32]));
-        assert_eq!(dev.listen_port, 51820);
-        assert_eq!(dev.fwmark, 2_097_152);
-        assert_eq!(dev.peers.len(), 2);
+        assert_eq!(
+            (dev.public_key, dev.listen_port, dev.fwmark, dev.peers.len()),
+            (Some([9; 32]), 51820, 2_097_152, 2)
+        );
         let p = &dev.peers[0];
-        assert_eq!(p.public_key, [7u8; 32]);
-        assert_eq!(p.endpoint, Some("[::1]:51820".parse().unwrap()));
+        assert_eq!((p.public_key, p.endpoint), ([7u8; 32], Some("[::1]:51820".parse().unwrap())));
         assert_eq!(p.last_handshake, Some(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 5)));
         assert_eq!((p.rx_bytes, p.tx_bytes, p.keepalive), (10, 20, 25));
-        assert_eq!(p.allowed_ips, vec!["10.77.0.0/16".parse().unwrap(), "fd00::/8".parse().unwrap()]);
-        assert_eq!(dev.peers[1].endpoint, None);
-        assert_eq!(dev.peers[1].last_handshake, None);
-    }
+        assert_eq!(p.allowed_ips, ["10.77.0.0/16".parse().unwrap(), "fd00::/8".parse().unwrap()]);
+        assert_eq!((dev.peers[1].endpoint, dev.peers[1].last_handshake), (None, None));
 
-    #[test]
-    fn builds_set_request() {
         let set = DeviceSet {
             private_key: Some([1u8; 32]),
             peers: vec![
@@ -265,8 +251,7 @@ mod tests {
             }
         });
         assert_eq!(get_device(&sock, None).unwrap().listen_port, 7);
-        let err = set_device(&sock, &DeviceSet::default()).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(22));
+        assert_eq!(set_device(&sock, &DeviceSet::default()).unwrap_err().raw_os_error(), Some(22));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,7 @@
 //! The caller's own account: password, 2FA, sessions, API tokens.
 
 use super::session::hash_password;
-use super::{ApiError, ApiResult, Auth, Caller, CodeReq, Ip, JsonResult, PendingAuth, ServerState, rebuild};
+use super::{ApiError, ApiResult, Auth, Caller, CodeReq, Ip, JsonResult, PendingAuth, ServerState, ok, rebuild};
 use crate::auth::{new_totp_secret, password_ok, totp_uri, totp_verify, verify_async};
 use crate::state::AppState;
 use crate::util::{now, sha256_hex, token};
@@ -90,7 +90,7 @@ pub async fn totp_enable(
     state.db.set_totp(auth.user.id, Some(&secret), true)?;
     rebuild(&state)?;
     state.audit(Some(&auth.user), &ip, "user.2fa_enable", &format!("user:{}", auth.user.id), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 #[derive(Deserialize)]
@@ -107,7 +107,7 @@ pub async fn totp_disable(caller: Caller, Json(req): Json<DisableReq>) -> JsonRe
     caller.state.db.set_totp(caller.auth.user.id, None, false)?;
     rebuild(&caller.state)?;
     caller.audit("user.2fa_disable", &format!("user:{}", caller.auth.user.id), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 /// `GET /api/v1/me/sessions`.
@@ -133,7 +133,7 @@ pub async fn delete_session(caller: Caller, Path(id): Path<String>) -> JsonResul
         return Err(ApiError::NotFound);
     }
     caller.audit("auth.session_revoke", &format!("user:{}", caller.auth.user.id), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 /// `GET /api/v1/me/tokens`.
@@ -164,5 +164,5 @@ pub async fn delete_token(caller: Caller, Path(id): Path<i64>) -> JsonResult {
         return Err(ApiError::NotFound);
     }
     caller.audit("token.delete", &format!("token:{id}"), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }

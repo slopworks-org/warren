@@ -23,10 +23,8 @@ type lanPeer struct {
 }
 
 type subnetRoute struct {
-	net  uint32
-	mask uint32
-	bits uint8
-	gw   uint32
+	net, mask, gw uint32
+	bits          uint8
 }
 
 type engine struct {
@@ -38,8 +36,7 @@ type engine struct {
 	pinned           map[uint32]bool
 	subnets          []subnetRoute
 	relayConfig      string
-	local            uint32
-	control          uint32
+	local, control   uint32
 	controlPort      uint16
 	elapsed          func() time.Duration
 	mu               sync.Mutex
@@ -57,10 +54,8 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 		hubPort: newPort(in), lanPort: newPort(in),
 	}
 	e.dns = newDNSResolver(e)
-	e.hubPort.fromPeer = e.receiveHub
-	e.hubPort.toPeer = e.transmitHub
-	e.lanPort.fromPeer = e.receiveLAN
-	e.lanPort.toPeer = e.transmitLAN
+	e.hubPort.fromPeer, e.hubPort.toPeer = e.receiveHub, e.transmitHub
+	e.lanPort.fromPeer, e.lanPort.toPeer = e.receiveLAN, e.transmitLAN
 	makeDevice := func(port *packetPort, bind conn.Bind) *device.Device {
 		dev := device.NewDevice(port, bind, device.NewLogger(device.LogLevelSilent, ""))
 		dev.DisableSomeRoamingForBrokenMobileSemantics()
@@ -97,29 +92,25 @@ func (e *engine) lookupSubnet(ip uint32) (uint32, bool) {
 	return 0, false
 }
 
-func (e *engine) isPinnedSubnet(ip uint32) bool {
-	gw, ok := e.lookupSubnet(ip)
-	return ok && e.pinned[gw]
+// pinnedGateway returns the pinned gateway IP (or ip itself if directly pinned).
+func (e *engine) pinnedGateway(ip uint32) (uint32, bool) {
+	if e.pinned[ip] {
+		return ip, true
+	}
+	if gw, ok := e.lookupSubnet(ip); ok && e.pinned[gw] {
+		return gw, true
+	}
+	return 0, false
 }
 
 func sortSubnets(routes []subnetRoute) {
 	slices.SortFunc(routes, func(a, b subnetRoute) int {
-		if a.bits != b.bits {
-			return cmp.Compare(b.bits, a.bits)
-		}
-		if a.net != b.net {
-			return cmp.Compare(a.net, b.net)
-		}
-		return cmp.Compare(a.gw, b.gw)
+		return cmp.Or(cmp.Compare(b.bits, a.bits), cmp.Compare(a.net, b.net), cmp.Compare(a.gw, b.gw))
 	})
 }
 
 func mergeSubnets(old, next []subnetRoute) []subnetRoute {
-	if len(old) == 0 && len(next) == 0 {
-		return nil
-	}
-	merged := make([]subnetRoute, 0, len(old)+len(next))
-	merged = append(merged, old...)
+	merged := slices.Clone(old)
 	for _, r := range next {
 		if !slices.Contains(merged, r) {
 			merged = append(merged, r)
@@ -143,8 +134,7 @@ func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error)
 			if !p.Addr().Is4() {
 				continue
 			}
-			bits := p.Bits()
-			raw := p.Addr().As4()
+			bits, raw := p.Bits(), p.Addr().As4()
 			addr := binary.BigEndian.Uint32(raw[:])
 			if bits == 32 && addr == gwIP {
 				continue
@@ -156,37 +146,25 @@ func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error)
 			if addr&mask != addr {
 				return errors.New("non-canonical subnet route")
 			}
-			routes = append(routes, subnetRoute{
-				net:  addr,
-				mask: mask,
-				bits: uint8(bits),
-				gw:   gwIP,
-			})
+			routes = append(routes, subnetRoute{net: addr, mask: mask, bits: uint8(bits), gw: gwIP})
 		}
 		return nil
 	}
 
 	for line := range strings.SplitSeq(uapi, "\n") {
-		switch {
-		case strings.HasPrefix(line, "public_key="):
+		if strings.HasPrefix(line, "public_key=") {
 			if err := flush(); err != nil {
 				return nil, err
 			}
-			hasGW = false
-			gwIP = 0
-			pending = pending[:0]
-		case strings.HasPrefix(line, "endpoint="):
-			if addr, ok := strings.CutPrefix(line, "endpoint=e2ee/"); ok {
-				ip, err := netip.ParseAddr(addr)
-				if err != nil || !ip.Is4() {
-					return nil, errors.New("invalid e2ee peer endpoint")
-				}
-				raw := ip.As4()
-				gwIP = binary.BigEndian.Uint32(raw[:])
-				hasGW = true
+			hasGW, gwIP, pending = false, 0, pending[:0]
+		} else if addr, ok := strings.CutPrefix(line, "endpoint=e2ee/"); ok {
+			ip, err := netip.ParseAddr(addr)
+			if err != nil || !ip.Is4() {
+				return nil, errors.New("invalid e2ee peer endpoint")
 			}
-		case strings.HasPrefix(line, "allowed_ip="):
-			cidr := strings.TrimPrefix(line, "allowed_ip=")
+			raw := ip.As4()
+			gwIP, hasGW = binary.BigEndian.Uint32(raw[:]), true
+		} else if cidr, ok := strings.CutPrefix(line, "allowed_ip="); ok {
 			p, err := netip.ParsePrefix(cidr)
 			if err != nil {
 				return nil, err
@@ -203,24 +181,18 @@ func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error)
 
 func (e *engine) receiveHub(packet []byte) bool {
 	e.mu.Lock()
-	src := ipv4(packet, 12)
-	allowed := !e.pinned[src] && !e.isPinnedSubnet(src) && ipv4(packet, 16) == e.local &&
+	_, isPinned := e.pinnedGateway(ipv4(packet, 12))
+	allowed := !isPinned && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
 	e.mu.Unlock()
-	if !allowed {
-		return false
-	}
-	if e.dns != nil && e.dns.consumeTunnelReply(packet) {
-		return false
-	}
-	return true
+	return allowed && !e.dns.consumeTunnelReply(packet)
 }
 
 func (e *engine) transmitHub(packet []byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	dst := ipv4(packet, 16)
-	return !e.pinned[dst] && !e.isPinnedSubnet(dst) && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
+	_, isPinned := e.pinnedGateway(ipv4(packet, 16))
+	return !isPinned && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
 }
 
 // During bootstrap only unfragmented IPv4 TCP to/from the control listener
@@ -238,61 +210,34 @@ func controlTCP(packet []byte, addrOffset, portOffset int, ip uint32, port uint1
 func (e *engine) close() {
 	close(e.shutdown)
 	e.tun.Close()
-	if e.dns != nil {
-		e.dns.closeSockets()
-	}
+	e.dns.v4Sock.close()
+	e.dns.v6Sock.close()
 	e.work.Wait()
-	if e.dns != nil {
-		e.dns.wait()
-	}
+	e.dns.wg.Wait()
 	e.hub.Close()
 	e.lan.Close()
 }
 
-func (e *engine) setDNS(config string) error {
-	if e.dns == nil {
-		return errors.New("DNS resolver not initialized")
-	}
-	return e.dns.configure(config)
-}
-
-func (e *engine) dnsSockets() (int, int) {
-	if e.dns == nil {
-		return -1, -1
-	}
-	return e.dns.sockets()
-}
-
 func (e *engine) isTunnelDest(hubCIDRs, externalCIDRs []netip.Prefix, dstIP uint32) bool {
 	e.mu.Lock()
-	tunnel := e.pinned[dstIP] || e.isPinnedSubnet(dstIP) || e.peers[dstIP] != nil
+	_, isPinned := e.pinnedGateway(dstIP)
+	tunnel := isPinned || e.peers[dstIP] != nil
 	e.mu.Unlock()
-	if tunnel {
-		return true
-	}
-	return containsIPv4Prefix(hubCIDRs, dstIP) || containsIPv4Prefix(externalCIDRs, dstIP)
+	return tunnel || containsIPv4Prefix(hubCIDRs, dstIP) || containsIPv4Prefix(externalCIDRs, dstIP)
 }
 
 func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packet []byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.elapsed()
-	if e.pinned[dstIP] {
-		if !e.authorized(now) || e.peers[dstIP] == nil {
-			return false
-		}
-		e.lanPort.enqueue(packet)
-		return true
-	}
-	if gw, ok := e.lookupSubnet(dstIP); ok && e.pinned[gw] {
+	if gw, ok := e.pinnedGateway(dstIP); ok {
 		if !e.authorized(now) || e.peers[gw] == nil {
 			return false
 		}
 		e.lanPort.enqueue(packet)
 		return true
 	}
-	// Fail closed for server-advertised external gateway subnets whose route is
-	// not installed (pre-setLan, opted out, or local subnet conflict).
+	// Fail closed for server-advertised external gateway subnets whose route is not installed.
 	if containsIPv4Prefix(externalCIDRs, dstIP) {
 		return false
 	}
@@ -320,11 +265,12 @@ func (e *engine) dispatch() {
 			continue
 		}
 		packet := append([]byte(nil), buf[:sizes[0]]...)
-		if e.dns != nil && e.dns.intercept(packet) {
+		if e.dns.intercept(packet) {
 			continue
 		}
 		e.mu.Lock()
-		if dst := ipv4(packet, 16); e.pinned[dst] || e.isPinnedSubnet(dst) || e.direct(dst, e.elapsed()) {
+		dst := ipv4(packet, 16)
+		if _, isPinned := e.pinnedGateway(dst); isPinned || e.direct(dst, e.elapsed()) {
 			e.lanPort.enqueue(packet)
 		} else if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
 			e.hubPort.enqueue(packet)
@@ -352,10 +298,7 @@ func (e *engine) transmitLAN(packet []byte) bool {
 	defer e.mu.Unlock()
 	now := e.elapsed()
 	if dst := ipv4(packet, 16); dst != 0 {
-		if e.pinned[dst] {
-			return e.authorized(now) && e.peers[dst] != nil
-		}
-		if gw, ok := e.lookupSubnet(dst); ok && e.pinned[gw] {
+		if gw, ok := e.pinnedGateway(dst); ok {
 			return e.authorized(now) && e.peers[gw] != nil
 		}
 		if e.direct(dst, now) {
@@ -382,28 +325,19 @@ func (e *engine) receiveLAN(packet []byte) bool {
 	// Our own round-trip proof only controls where we send traffic.
 	if ipv4(packet, 16) == e.local {
 		src := ipv4(packet, 12)
-		allowed := e.peers[src] != nil
-		if !allowed {
-			if gw, ok := e.lookupSubnet(src); ok && e.pinned[gw] && e.peers[gw] != nil {
-				allowed = true
-			}
-		}
-		if allowed {
+		gw, isPinned := e.pinnedGateway(src)
+		if e.peers[src] != nil || (isPinned && e.peers[gw] != nil) {
 			e.mu.Unlock()
-			if e.dns != nil && e.dns.consumeTunnelReply(packet) {
-				return false
-			}
-			return true
+			return !e.dns.consumeTunnelReply(packet)
 		}
 	}
 	if validProbe(packet, e.local) {
-		src := binary.BigEndian.Uint32(packet[20:])
-		if p := e.peers[src]; p != nil {
+		if src := binary.BigEndian.Uint32(packet[20:]); e.peers[src] != nil {
 			switch packet[48] {
 			case 1:
 				e.lanPort.enqueue(probePacket(e.local, src, 2, packet[49:]))
 			case 2:
-				p.probe.response(now, packet[49:])
+				e.peers[src].probe.response(now, packet[49:])
 			}
 		}
 	}
@@ -413,8 +347,7 @@ func (e *engine) receiveLAN(packet []byte) bool {
 
 func (e *engine) probeLAN() {
 	defer e.work.Done()
-	// Separate the first probe among simultaneously starting clients,
-	// which could otherwise send competing WireGuard initiations.
+	// Separate the first probe among simultaneously starting clients.
 	ticker := time.NewTimer(500*time.Millisecond + rand.N(1500*time.Millisecond))
 	defer ticker.Stop()
 	for {
@@ -437,20 +370,15 @@ func (e *engine) sendProbes() {
 	}
 	e.relay.tick(now)
 	for ip, p := range e.peers {
-		if e.pinned[ip] {
-			continue
+		if !e.pinned[ip] {
+			nonce := p.probe.challenge(now)
+			e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
 		}
-		nonce := p.probe.challenge(now)
-		e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
 	}
 }
 
 // Keep packet authorization closed during replacement. IpcSet can wait on a
 // peer's receive goroutine, so it must run without the packet path lock.
-func (e *engine) configureLAN(config, addresses string, deadline time.Duration) error {
-	return e.configurePeers(config, addresses, "", deadline)
-}
-
 func (e *engine) configurePeers(config, addresses, relay string, deadline time.Duration) error {
 	e.mu.Lock()
 	now := e.elapsed()
@@ -465,16 +393,12 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		return nil
 	}
 	pins, err := e.relay.configure(relay, config)
-	if err != nil {
-		e.forwarding = false
-		e.lease = 0
-		e.mu.Unlock()
-		return err
+	var subnets []subnetRoute
+	if err == nil {
+		subnets, err = parseSubnetRoutes(config, pins)
 	}
-	subnets, err := parseSubnetRoutes(config, pins)
 	if err != nil {
-		e.forwarding = false
-		e.lease = 0
+		e.forwarding, e.lease = false, 0
 		e.mu.Unlock()
 		return err
 	}
@@ -486,9 +410,7 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		e.pinned[ip] = true
 	}
 	e.subnets = mergeSubnets(e.subnets, subnets)
-	e.peers = nil
-	e.lease = 0
-	e.lanConfig = ""
+	e.peers, e.lease, e.lanConfig = nil, 0, ""
 	e.mu.Unlock()
 
 	if err := e.lan.IpcSet(config); err != nil {
@@ -496,22 +418,16 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	}
 	peers := make(map[uint32]*lanPeer)
 	for _, text := range strings.Fields(addresses) {
-		ip, err := netip.ParseAddr(text)
-		if err != nil || !ip.Is4() {
-			continue
+		if ip, err := netip.ParseAddr(text); err == nil && ip.Is4() {
+			raw := ip.As4()
+			peers[binary.BigEndian.Uint32(raw[:])] = &lanPeer{address: ip}
 		}
-		raw := ip.As4()
-		peers[binary.BigEndian.Uint32(raw[:])] = &lanPeer{address: ip}
 	}
 	e.mu.Lock()
 	if beforeDeadline(e.elapsed(), deadline) {
-		e.peers = peers
-		e.pinned = pins
-		e.subnets = subnets
-		e.lease = deadline
+		e.peers, e.pinned, e.subnets, e.lease = peers, pins, subnets, deadline
 	}
-	e.lanConfig = config
-	e.relayConfig = relay
+	e.lanConfig, e.relayConfig = config, relay
 	e.mu.Unlock()
 	return nil
 }

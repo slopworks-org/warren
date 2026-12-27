@@ -1,7 +1,7 @@
 //! Subnet routes configured on gateway devices.
 
 use super::devices::visible;
-use super::{ApiError, Auth, Caller, JsonResult, ServerState, rebuild};
+use super::{ApiError, Auth, Caller, JsonResult, ServerState, format_enabled_details, ok, rebuild};
 use crate::db::{DbError, is_gateway_eligible_device};
 use crate::state::DeviceRouteView;
 use axum::Json;
@@ -20,13 +20,8 @@ fn default_enabled() -> bool {
 pub(super) fn map_route_db_err(auth: &Auth, err: DbError) -> ApiError {
     match err {
         DbError::Conflict => ApiError::Conflict("That subnet is already configured on this device.".into()),
-        DbError::OverlayConflict => ApiError::Conflict("Subnet overlaps the Warren overlay network.".into()),
-        DbError::RouteOverlap { cidr, device_user_id, device_name, .. } => {
-            if auth.sees_devices_of(device_user_id) {
-                ApiError::Conflict(format!("Subnet overlaps active route {cidr} on {device_name}."))
-            } else {
-                ApiError::Conflict("Subnet overlaps an active route.".into())
-            }
+        DbError::RouteOverlap { cidr, device_user_id, device_name, .. } if auth.sees_devices_of(device_user_id) => {
+            ApiError::Conflict(format!("Subnet overlaps active route {cidr} on {device_name}."))
         }
         other => other.into(),
     }
@@ -63,20 +58,11 @@ pub async fn create(caller: Caller, Path(id): Path<i64>, Json(req): Json<CreateR
     let route = caller
         .state
         .db
-        .create_device_route(device.id, &req.cidr, &req.label, req.enabled, caller.state.network.cidr())
+        .create_device_route(device.id, &req.cidr, &req.label, req.enabled, caller.state.network)
         .map_err(|e| map_route_db_err(&caller.auth, e))?;
     rebuild(&caller.state)?;
-    let mut details = route.cidr.clone();
-    if !route.label.is_empty() {
-        details.push_str(" (");
-        details.push_str(&route.label);
-        details.push(')');
-    }
-    if !route.enabled {
-        details.push_str(" [disabled]");
-    }
+    let details = format_enabled_details(&route.cidr, &route.label, route.enabled);
     caller.audit("device.route.create", &format!("device:{id} {}", device.name), &details);
-    let device = caller.state.db.device(id)?.ok_or(ApiError::NotFound)?;
     Ok(Json(json!(DeviceRouteView::from_parts(&device, route))))
 }
 
@@ -101,7 +87,7 @@ pub async fn update(
     let route = caller
         .state
         .db
-        .update_device_route(device.id, route_id, req.label.as_deref(), req.enabled, caller.state.network.cidr())
+        .update_device_route(device.id, route_id, req.label.as_deref(), req.enabled, caller.state.network)
         .map_err(|e| map_route_db_err(&caller.auth, e))?
         .ok_or(ApiError::NotFound)?;
     rebuild(&caller.state)?;
@@ -113,7 +99,6 @@ pub async fn update(
         what.push(if enabled { "enabled".into() } else { "disabled".into() });
     }
     caller.audit("device.route.update", &format!("device:{id} {} {}", device.name, existing.cidr), &what.join(", "));
-    let device = caller.state.db.device(id)?.ok_or(ApiError::NotFound)?;
     Ok(Json(json!(DeviceRouteView::from_parts(&device, route))))
 }
 
@@ -126,5 +111,5 @@ pub async fn remove(caller: Caller, Path((id, route_id)): Path<(i64, i64)>) -> J
     }
     rebuild(&caller.state)?;
     caller.audit("device.route.delete", &format!("device:{id} {}", device.name), &existing.cidr);
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }

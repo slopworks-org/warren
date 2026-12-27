@@ -1,5 +1,8 @@
 package org.slopworks.warren.agent
 
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
@@ -12,11 +15,9 @@ internal class Enrollment(val server: URI, val token: ByteArray) {
     companion object {
         fun parse(text: String): Enrollment {
             val uri = URI(text.trim().also { require(it.length <= 4096) })
-            require(uri.scheme == "warren" && uri.rawAuthority == "enroll")
-            require(uri.rawPath.isNullOrEmpty() && uri.rawFragment == null)
+            require(uri.scheme == "warren" && uri.rawAuthority == "enroll" && uri.rawPath.isNullOrEmpty() && uri.rawFragment == null)
             val fields = requireNotNull(uri.rawQuery).split('&').map { item ->
-                val parts = item.split('=', limit = 2)
-                require(parts.size == 2)
+                val parts = item.split('=', limit = 2).also { require(it.size == 2) }
                 parts[0] to URLDecoder.decode(parts[1], Charsets.UTF_8.name())
             }
             val values = fields.toMap()
@@ -103,6 +104,27 @@ internal object Registration {
 }
 
 internal class SignedRequest(val nonce: String, val body: String)
+
+internal fun InputStream.readBoundedUtf8(
+    maxBytes: Int,
+    exactLength: Int? = null,
+    beforeRead: () -> Unit = {},
+    onTooLarge: () -> Nothing = { throw IOException("Response too large") },
+): String {
+    if (exactLength != null && exactLength !in 0..maxBytes) onTooLarge()
+    val limit = exactLength ?: (maxBytes + 1)
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(4096)
+    while (out.size() < limit) {
+        beforeRead()
+        val count = read(buf, 0, minOf(buf.size, limit - out.size()))
+        if (count == -1) break
+        out.write(buf, 0, count)
+    }
+    if (out.size() > maxBytes) onTooLarge()
+    if (exactLength != null && out.size() != exactLength) throw IOException()
+    return String(out.toByteArray(), Charsets.UTF_8)
+}
 
 internal fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 internal fun String.unhex() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()

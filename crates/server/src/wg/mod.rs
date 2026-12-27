@@ -11,12 +11,13 @@ mod packet;
 #[cfg(target_os = "linux")]
 mod userspace;
 
-use crate::config::{Net4, WgBackendKind};
+use crate::config::WgBackendKind;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 use thiserror::Error;
+use warren_proto::Ipv4Cidr;
 
 pub use packet::{Flow, ipv4_flow};
 
@@ -72,7 +73,7 @@ pub struct HubSpec {
     /// UDP listen port.
     pub port: u16,
     /// Tunnel network; the hub takes its first host address.
-    pub network: Net4,
+    pub network: Ipv4Cidr,
     /// Hub private key.
     pub private_key: [u8; 32],
     /// Interface MTU.

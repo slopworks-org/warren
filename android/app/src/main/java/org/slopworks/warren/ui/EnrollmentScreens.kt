@@ -30,7 +30,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -71,22 +70,16 @@ internal fun EnrollmentScreen(
                 else -> R.string.warren_ui_scan
             }
             MainAction(
-                label = stringResource(label),
-                icon = R.drawable.warren_ui_scan,
+                stringResource(label), R.drawable.warren_ui_scan,
                 onClick = { onAction(if (state.pending) WarrenAction.RETRY_ENROLLMENT else WarrenAction.SCAN_QR) },
                 enabled = !state.busy,
             )
             if (!state.pending) {
-                SecondaryAction(
-                    label = stringResource(R.string.warren_ui_choose_photo),
-                    icon = R.drawable.warren_ui_photos,
-                    onClick = { onAction(WarrenAction.CHOOSE_PHOTO) },
-                    enabled = !state.busy,
-                )
+                SecondaryAction(stringResource(R.string.warren_ui_choose_photo), R.drawable.warren_ui_photos,
+                    onClick = { onAction(WarrenAction.CHOOSE_PHOTO) }, enabled = !state.busy)
             }
             if (state.replacing || state.pending) {
-                SecondaryAction(stringResource(R.string.warren_ui_cancel), R.drawable.warren_ui_close, cancel,
-                    enabled = !state.busy)
+                SecondaryAction(stringResource(R.string.warren_ui_cancel), R.drawable.warren_ui_close, cancel, enabled = !state.busy)
             }
         }
     }
@@ -94,7 +87,7 @@ internal fun EnrollmentScreen(
         WarrenSheet(stringResource(R.string.warren_ui_qr_help), onDismiss = { showHelp = false }) {
             Text(
                 stringResource(R.string.warren_ui_qr_help_body),
-                modifier = Modifier.padding(end = 6.dp, bottom = 8.dp),
+                Modifier.padding(end = 6.dp, bottom = 8.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -110,29 +103,25 @@ internal fun ScannerScreen(
 ) {
     val close = { onAction(WarrenAction.CLOSE_SCANNER) }
     BackHandler(onBack = close)
-
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         BackBar(onBack = close, title = stringResource(R.string.warren_ui_qr_code))
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             val scroll = maxHeight < 360.dp || LocalDensity.current.fontScale > 1.4f
-            val body = if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier
             Column(
-                Modifier.widthIn(max = 560.dp).fillMaxWidth().then(body)
+                Modifier.widthIn(max = 560.dp).fillMaxWidth()
+                    .then(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                     .padding(start = 13.dp, end = 13.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 state.error?.let { ErrorMessage(it) }
                 ScannerPreview(
-                    state = state,
-                    onToggleTorch = { onAction(WarrenAction.TOGGLE_TORCH) },
-                    modifier = if (scroll) Modifier.height(240.dp) else Modifier.weight(1f),
-                    cameraPreview = cameraPreview,
+                    state, { onAction(WarrenAction.TOGGLE_TORCH) },
+                    if (scroll) Modifier.height(240.dp) else Modifier.weight(1f),
+                    cameraPreview,
                 )
                 MainAction(
-                    label = stringResource(R.string.warren_ui_choose_photo),
-                    icon = R.drawable.warren_ui_photos,
-                    enabled = !state.busy,
-                    onClick = { onAction(WarrenAction.CHOOSE_PHOTO) },
+                    stringResource(R.string.warren_ui_choose_photo), R.drawable.warren_ui_photos,
+                    onClick = { onAction(WarrenAction.CHOOSE_PHOTO) }, enabled = !state.busy,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -155,16 +144,31 @@ private fun ScannerPreview(
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.matchParentSize()) { cameraPreview() }
-        ScanCorners(Modifier.matchParentSize())
+        Canvas(Modifier.matchParentSize()) {
+            val half = minOf(91.dp.toPx(), size.minDimension * 0.37f)
+            val segment = half * 0.29f
+            val radius = segment * 0.46f
+            val x = center.x - half
+            val y = center.y - half
+            val corner = Path().apply {
+                moveTo(x, y + segment)
+                lineTo(x, y + radius)
+                quadraticTo(x, y, x + radius, y)
+                lineTo(x + segment, y)
+            }
+            repeat(4) { quarter ->
+                rotate(quarter * 90f) {
+                    drawPath(corner, Color(0x80000000), style = Stroke(5.dp.toPx(), cap = StrokeCap.Round))
+                    drawPath(corner, Color.White, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
+                }
+            }
+        }
         state.torchEnabled?.let { enabled ->
             IconButton(
                 onClick = onToggleTorch,
                 enabled = !state.busy,
                 modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-                colors = IconButtonDefaults.iconButtonColors(
-                    containerColor = Color(0xCC20232A),
-                    contentColor = Color.White,
-                ),
+                colors = IconButtonDefaults.iconButtonColors(containerColor = Color(0xCC20232A), contentColor = Color.White),
             ) {
                 WarrenIcon(
                     if (enabled) R.drawable.warren_ui_torch else R.drawable.warren_ui_torch_off,
@@ -182,29 +186,6 @@ private fun ScannerPreview(
             ) {
                 CircularProgressIndicator(Modifier.size(24.dp), color = Color.White)
                 Text(stringResource(R.string.warren_ui_enrolling), color = Color.White)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScanCorners(modifier: Modifier) {
-    Canvas(modifier) {
-        val half = minOf(91.dp.toPx(), size.minDimension * 0.37f)
-        val segment = half * 0.29f
-        val radius = segment * 0.46f
-        val x = center.x - half
-        val y = center.y - half
-        val corner = Path().apply {
-            moveTo(x, y + segment)
-            lineTo(x, y + radius)
-            quadraticTo(x, y, x + radius, y)
-            lineTo(x + segment, y)
-        }
-        repeat(4) { quarter ->
-            rotate(quarter * 90f) {
-                drawPath(corner, Color(0x80000000), style = Stroke(5.dp.toPx(), cap = StrokeCap.Round))
-                drawPath(corner, Color.White, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
             }
         }
     }

@@ -4,7 +4,6 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
-/// Special-use IPv4 ranges that cannot be advertised or installed as subnet routes.
 const RESERVED_SUBNETS: &[(Ipv4Cidr, &str)] = &[
     (Ipv4Cidr { addr: Ipv4Addr::UNSPECIFIED, prefix: 8 }, "subnet overlaps unspecified range 0.0.0.0/8"),
     (Ipv4Cidr { addr: Ipv4Addr::new(127, 0, 0, 0), prefix: 8 }, "subnet overlaps loopback range 127.0.0.0/8"),
@@ -13,7 +12,6 @@ const RESERVED_SUBNETS: &[(Ipv4Cidr, &str)] = &[
     (Ipv4Cidr { addr: Ipv4Addr::new(240, 0, 0, 0), prefix: 4 }, "subnet overlaps reserved range 240.0.0.0/4"),
 ];
 
-/// Returns the big-endian IPv4 netmask for `prefix` bits (`0..=32`).
 const fn prefix_mask(prefix: u8) -> u32 {
     if prefix == 0 {
         0
@@ -24,7 +22,6 @@ const fn prefix_mask(prefix: u8) -> u32 {
     }
 }
 
-/// Parses a strict decimal prefix length (`0..=32`) without signs or leading zeros.
 fn parse_prefix(s: &str) -> Option<u8> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -73,12 +70,6 @@ impl Ipv4Cidr {
         prefix_mask(self.prefix)
     }
 
-    /// Network address with host bits cleared.
-    #[must_use]
-    pub const fn network(&self) -> Ipv4Addr {
-        Ipv4Addr::from_bits(self.addr.to_bits() & self.mask())
-    }
-
     /// Parses `a.b.c.d/p` (`p <= 32`) in canonical form with zero host bits.
     ///
     /// # Errors
@@ -91,18 +82,15 @@ impl Ipv4Cidr {
         Self::new(addr, prefix)
     }
 
-    /// Validates that this CIDR is a safe routable subnet (`/8`..=`/32`, canonical,
-    /// and disjoint from special-use IPv4 ranges).
+    /// Validates that this CIDR is a safe routable subnet (`/8`..=`/32` and
+    /// disjoint from special-use IPv4 ranges).
     ///
     /// # Errors
-    /// Returns a static error description if the prefix length is outside `8..=32`,
-    /// host bits are non-zero, or the prefix overlaps a reserved range.
+    /// Returns a static error description if the prefix length is outside `8..=32`
+    /// or the prefix overlaps a reserved range.
     pub fn validate_subnet(&self) -> Result<(), &'static str> {
         if !(8..=32).contains(&self.prefix) {
             return Err("subnet prefix length must be between 8 and 32");
-        }
-        if (self.addr.to_bits() & !self.mask()) != 0 {
-            return Err("subnet address must have zero host bits");
         }
         for &(reserved, reason) in RESERVED_SUBNETS {
             if self.overlaps(reserved) {
@@ -125,8 +113,7 @@ impl Ipv4Cidr {
     /// Whether `ip` lies within this CIDR prefix.
     #[must_use]
     pub const fn contains_ip(&self, ip: Ipv4Addr) -> bool {
-        let mask = self.mask();
-        (ip.to_bits() & mask) == (self.addr.to_bits() & mask)
+        (ip.to_bits() & self.mask()) == self.addr.to_bits()
     }
 
     /// Whether `self` and `other` share at least one IPv4 address.
@@ -188,23 +175,19 @@ mod tests {
     #[test]
     fn parse_cidr_strict_canonical_and_edges() {
         let zero: Ipv4Cidr = "0.0.0.0/0".parse().unwrap();
-        assert_eq!(zero.addr(), Ipv4Addr::UNSPECIFIED);
-        assert_eq!(zero.prefix(), 0);
-        assert_eq!(zero.mask(), 0);
-        assert_eq!(zero.network(), Ipv4Addr::UNSPECIFIED);
-        assert_eq!(zero.to_string(), "0.0.0.0/0");
+        assert_eq!(
+            (zero.addr(), zero.prefix(), zero.mask(), zero.to_string()),
+            (Ipv4Addr::UNSPECIFIED, 0, 0, "0.0.0.0/0".into())
+        );
         assert!(zero.contains_ip(Ipv4Addr::new(192, 168, 1, 1)));
 
         let host: Ipv4Cidr = "203.0.113.9/32".parse().unwrap();
-        assert_eq!(host.mask(), u32::MAX);
-        assert_eq!(host.network(), Ipv4Addr::new(203, 0, 113, 9));
-        assert!(host.contains_ip(Ipv4Addr::new(203, 0, 113, 9)));
-        assert!(!host.contains_ip(Ipv4Addr::new(203, 0, 113, 10)));
+        assert_eq!((host.addr(), host.mask()), (Ipv4Addr::new(203, 0, 113, 9), u32::MAX));
+        assert!(host.contains_ip(Ipv4Addr::new(203, 0, 113, 9)) && !host.contains_ip(Ipv4Addr::new(203, 0, 113, 10)));
 
         let net = Ipv4Cidr::parse_cidr("192.168.10.0/24").unwrap();
         assert_eq!(net.mask(), 0xffff_ff00);
-        assert!(net.contains_ip(Ipv4Addr::new(192, 168, 10, 42)));
-        assert!(!net.contains_ip(Ipv4Addr::new(192, 168, 11, 1)));
+        assert!(net.contains_ip(Ipv4Addr::new(192, 168, 10, 42)) && !net.contains_ip(Ipv4Addr::new(192, 168, 11, 1)));
 
         for bad in [
             "",
@@ -237,7 +220,6 @@ mod tests {
         ] {
             assert!(Ipv4Cidr::parse_subnet(ok).is_ok(), "expected valid subnet {ok}");
         }
-
         for bad in [
             "0.0.0.0/0",
             "0.0.0.0/1",
@@ -263,15 +245,12 @@ mod tests {
 
     #[test]
     fn overlaps_and_overlay_network_parsing() {
-        let a = Ipv4Cidr::parse_subnet("192.168.0.0/16").unwrap();
-        let b = Ipv4Cidr::parse_subnet("192.168.10.0/24").unwrap();
-        let c = Ipv4Cidr::parse_subnet("192.169.0.0/16").unwrap();
-        assert!(a.overlaps(a));
-        assert!(a.overlaps(b));
-        assert!(b.overlaps(a));
-        assert!(!a.overlaps(c));
-        assert!(!b.overlaps(c));
-
+        let (a, b, c) = (
+            Ipv4Cidr::parse_subnet("192.168.0.0/16").unwrap(),
+            Ipv4Cidr::parse_subnet("192.168.10.0/24").unwrap(),
+            Ipv4Cidr::parse_subnet("192.169.0.0/16").unwrap(),
+        );
+        assert!(a.overlaps(a) && a.overlaps(b) && b.overlaps(a) && !a.overlaps(c) && !b.overlaps(c));
         assert_eq!(
             Ipv4Cidr::parse_overlay_network("10.77.0.5/16"),
             Some(Ipv4Cidr::parse_cidr("10.77.0.0/16").unwrap())
@@ -280,9 +259,9 @@ mod tests {
             Ipv4Cidr::parse_overlay_network("10.77.0.5/32"),
             Some(Ipv4Cidr::parse_cidr("10.77.0.5/32").unwrap())
         );
-        assert_eq!(Ipv4Cidr::parse_overlay_network("10.77.0.5/0"), None);
-        assert_eq!(Ipv4Cidr::parse_overlay_network("10.77.0.5/33"), None);
-        assert_eq!(Ipv4Cidr::parse_overlay_network("10.77.0.5"), None);
+        for bad in ["10.77.0.5/0", "10.77.0.5/33", "10.77.0.5"] {
+            assert_eq!(Ipv4Cidr::parse_overlay_network(bad), None);
+        }
     }
 
     #[test]
@@ -291,10 +270,9 @@ mod tests {
         assert_eq!(sanitize_route_label("   Office LAN  ").unwrap(), "Office LAN");
         let max_label = "a".repeat(64);
         assert_eq!(sanitize_route_label(&max_label).unwrap(), max_label);
-        assert!(sanitize_route_label(&"a".repeat(65)).is_err());
-        assert!(sanitize_route_label("bad\nlabel").is_err());
-        assert!(sanitize_route_label("bad\rlabel").is_err());
-        assert!(sanitize_route_label("bad\0label").is_err());
-        assert!(sanitize_route_label("bad\tlabel").is_err());
+        for bad in ["a".repeat(65), "bad\nlabel".into(), "bad\rlabel".into(), "bad\0label".into(), "bad\tlabel".into()]
+        {
+            assert!(sanitize_route_label(&bad).is_err());
+        }
     }
 }

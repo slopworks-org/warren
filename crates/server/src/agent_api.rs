@@ -129,7 +129,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
     };
     let created = state.allocate(|addr| {
         let receipt = request_hash.as_deref().map(|request_hash| ReceiptSigner { request_hash, sign: &sign });
-        state.db.register_device_inner(token_id, &name, pubkey, addr, receipt)
+        state.db.register_device(token_id, &name, pubkey, addr, receipt)
     });
     let id = match created {
         Ok(Some(id)) => id,
@@ -193,8 +193,6 @@ struct PollQuery {
     os: String,
     hostname: String,
     lan: String,
-    port: u16,
-    mesh: u8,
     e2ee: u8,
     session: String,
     direct_port: u16,
@@ -329,9 +327,7 @@ async fn config(
             q.channel(),
             gateway_enabled,
         );
-        let report =
-            (q.mesh == 2 || q.direct_port != 0).then(|| LanReport::parse(&q.lan, q.port, q.direct_port)).flatten();
-        state.record_lan(id, report);
+        state.record_lan(id, LanReport::parse(&q.lan, q.direct_port));
     } else if q.gateway.is_some() {
         state.record_gateway_enabled(id, gateway_enabled);
     }

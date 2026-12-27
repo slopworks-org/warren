@@ -36,6 +36,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RETRY: Duration = Duration::from_secs(5);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn err(what: &'static str, msg: impl Into<String>) -> Error {
+    Error::io(what)(io::Error::other(msg.into()))
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct FileId(u64, u64);
 
@@ -178,17 +182,19 @@ impl Installation {
         // The key survives reboots. The directory identity also distinguishes
         // separate copies of one registration while a service is running.
         let service_owner = warren_proto::asset_sha256(format!("{registration}:{config_id}").as_bytes());
+        let lock_path = |role: &str| runtime.join(format!("{exe_id}.{role}"));
+        let adj = |suffix: &str| adjacent(&exe, suffix);
         Ok(Self {
-            candidate: adjacent(&exe, &format!(".{registration}.update-candidate")),
-            request: adjacent(&exe, &format!(".{registration}.update-request")),
-            legacy_request: adjacent(&exe, &format!(".{legacy_registration}.update-request")),
-            activation: adjacent(&exe, ".update-activation"),
-            backup: adjacent(&exe, ".update-backup"),
-            update_lock: runtime.join(format!("{exe_id}.update")),
-            update_result: runtime.join(format!("{exe_id}.update-result")),
-            trial_lock: runtime.join(format!("{exe_id}.trial")),
-            service_lock: runtime.join(format!("{exe_id}.service")),
-            worker_lock: runtime.join(format!("{exe_id}.worker")),
+            candidate: adj(&format!(".{registration}.update-candidate")),
+            request: adj(&format!(".{registration}.update-request")),
+            legacy_request: adj(&format!(".{legacy_registration}.update-request")),
+            activation: adj(".update-activation"),
+            backup: adj(".update-backup"),
+            update_lock: lock_path("update"),
+            update_result: lock_path("update-result"),
+            trial_lock: lock_path("trial"),
+            service_lock: lock_path("service"),
+            worker_lock: lock_path("worker"),
             registration_lock,
             registration_worker_lock,
             registration,
@@ -234,17 +240,12 @@ impl Installation {
         if owner == self.service_owner {
             return Ok(true);
         }
-        Err(Error::io("installing the update")(io::Error::other(
-            "this executable is in use by another Warren registration",
-        )))
+        Err(err("installing the update", "this executable is in use by another Warren registration"))
     }
 
     fn claim(&self, supervised: bool) -> Result<File> {
-        let mut guard = try_lock(&self.service_lock)?.ok_or_else(|| {
-            Error::io("starting the Warren service")(io::Error::other(
-                "another Warren service is using this executable",
-            ))
-        })?;
+        let mut guard = try_lock(&self.service_lock)?
+            .ok_or_else(|| err("starting the Warren service", "another Warren service is using this executable"))?;
         guard.set_len(0).map_err(Error::io("clearing the service owner"))?;
         if supervised {
             guard.write_all(self.service_owner.as_bytes()).map_err(Error::io("recording the service owner"))?;
@@ -257,7 +258,7 @@ impl Installation {
         let registration = match registration {
             Some(lock) => lock,
             None => try_lock(&self.registration_lock)?
-                .ok_or_else(|| Error::io("starting the Warren service")(io::Error::other("agent already running")))?,
+                .ok_or_else(|| err("starting the Warren service", "agent already running"))?,
         };
         Ok(Claims { _service: service, registration })
     }
@@ -526,7 +527,7 @@ fn await_child(worker: &mut ServiceChild, expected: u8, phase: &str) -> Result<(
 
 fn format_update_result(candidate: Option<&Binary>, message: &str) -> String {
     let mut kv = Kv::new();
-    if let Some(sha256) = candidate.and_then(|binary| binary.sha256.as_deref()) {
+    if let Some(sha256) = candidate.and_then(|b| b.sha256.as_deref()) {
         kv.push("candidate", sha256);
     }
     kv.push("error", message);
@@ -535,37 +536,26 @@ fn format_update_result(candidate: Option<&Binary>, message: &str) -> String {
 
 fn parse_update_result(text: &str, candidate: Option<&Binary>) -> Option<String> {
     let kv = Kv::parse(text).ok()?;
-    if let Some(expected) = candidate.and_then(|binary| binary.sha256.as_deref())
+    if let Some(expected) = candidate.and_then(|b| b.sha256.as_deref())
         && kv.get("candidate") != Some(expected)
     {
         return None;
     }
-    kv.get("error").filter(|message| !message.is_empty()).map(str::to_owned)
+    kv.get("error").filter(|m| !m.is_empty()).map(str::to_owned)
 }
 
 fn store_update_result(install: &Installation, candidate: Option<&Binary>, message: &str) {
-    let data = format_update_result(candidate, message);
-    let _ = state::write_private(&install.update_result, data.as_bytes());
+    let _ = state::write_private(&install.update_result, format_update_result(candidate, message).as_bytes());
 }
 
 fn read_update_result(install: &Installation, candidate: Option<&Binary>) -> Option<String> {
-    let path = protected_file(&install.update_result).ok()?;
-    let text = fs::read_to_string(path).ok()?;
+    let text = fs::read_to_string(protected_file(&install.update_result).ok()?).ok()?;
     parse_update_result(&text, candidate)
 }
 
-fn clear_update_result(install: &Installation) {
-    let _ = fs::remove_file(&install.update_result);
-}
-
 fn status_is_error(path: &Path, pid: u32) -> bool {
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(kv) = Kv::parse(&text) else { return false };
-    kv.get("pid").and_then(|value| value.parse::<u32>().ok()) == Some(pid) && kv.get("state") == Some("error")
-}
-
-fn previous_tunnel_broken(args: &Args, worker: Option<&ServiceChild>) -> bool {
-    worker.is_some_and(|worker| status_is_error(&args.paths.status(), worker.child.id()))
+    let Ok(kv) = fs::read_to_string(path).ok().and_then(|t| Kv::parse(&t).ok()).ok_or(()) else { return false };
+    kv.get("pid").and_then(|v| v.parse::<u32>().ok()) == Some(pid) && kv.get("state") == Some("error")
 }
 
 fn activate(
@@ -574,8 +564,8 @@ fn activate(
     mut request: Request,
     worker: &mut Option<ServiceChild>,
 ) -> Result<()> {
-    clear_update_result(install);
-    let previous_broken = previous_tunnel_broken(args, worker.as_ref());
+    let _ = fs::remove_file(&install.update_result);
+    let previous_broken = worker.as_ref().is_some_and(|w| status_is_error(&args.paths.status(), w.child.id()));
     request.validate(install)?;
     // The marker must be durable before even the candidate's version command runs.
     if request.registration.as_deref() != Some(&install.registration) {
@@ -608,7 +598,7 @@ fn activate(
                 error = reason,
             );
         } else {
-            clear_update_result(install);
+            let _ = fs::remove_file(&install.update_result);
         }
         request.validate(install)?;
         request.confirmed = true;
@@ -877,13 +867,9 @@ fn read_request(path: &Path) -> Result<Request> {
 fn run_command(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     cmd.args(std::env::args_os().skip(1));
-    cmd.env_remove(WORKER)
-        .env_remove(TRIAL)
-        .env_remove(COOLDOWN)
-        .env_remove(STARTUP_LOCK)
-        .env_remove(REGISTRATION_LOCK)
-        .env_remove(ACTIVATION)
-        .env_remove(TRIAL_GUARD);
+    for var in [WORKER, TRIAL, COOLDOWN, STARTUP_LOCK, REGISTRATION_LOCK, ACTIVATION, TRIAL_GUARD] {
+        cmd.env_remove(var);
+    }
     cmd
 }
 
@@ -1200,7 +1186,7 @@ fn finish_wait(install: &Installation, candidate: &Binary) -> Result<ActivationO
                 "the updated supervisor has yet to confirm activation",
             )));
         }
-        clear_update_result(install);
+        let _ = fs::remove_file(&install.update_result);
         return Ok(match detail {
             Some(reason) => ActivationOutcome::UpdatedWithWarning(reason),
             None => ActivationOutcome::Updated,
@@ -1209,7 +1195,7 @@ fn finish_wait(install: &Installation, candidate: &Binary) -> Result<ActivationO
     if ours && candidate.matches(&install.candidate).unwrap_or(false) {
         install.clear_request()?;
     }
-    clear_update_result(install);
+    let _ = fs::remove_file(&install.update_result);
     Err(activation_failed(detail.as_deref()))
 }
 
@@ -1231,102 +1217,82 @@ mod unit_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::test_util::TempDir;
 
     #[test]
-    fn status_is_error_requires_matching_pid_and_error_state() {
-        let suffix = warren_proto::codec::hex_encode(&state::random_bytes::<8>().unwrap());
-        let path = std::env::temp_dir().join(format!("warren-status-test-{suffix}"));
-
+    fn status_result_and_signal_helpers() {
+        let dir = TempDir::new("status-err");
+        let path = dir.join("status");
         fs::write(&path, "pid=4242\nstate=error\nlast_error=boom\n").unwrap();
-        assert!(status_is_error(&path, 4242));
-        assert!(!status_is_error(&path, 9999));
-
-        // A control outage can leave the old worker's peer routes usable.
-        fs::write(&path, "pid=4242\nstate=disconnected\n").unwrap();
-        assert!(!status_is_error(&path, 4242));
-
-        fs::write(&path, "pid=4242\nstate=connected\n").unwrap();
-        assert!(!status_is_error(&path, 4242));
-
-        fs::write(&path, "pid=4242\nstate=starting\n").unwrap();
-        assert!(!status_is_error(&path, 4242));
-
+        assert!(status_is_error(&path, 4242) && !status_is_error(&path, 9999));
+        for state in ["disconnected", "connected", "starting"] {
+            fs::write(&path, format!("pid=4242\nstate={state}\n")).unwrap();
+            assert!(!status_is_error(&path, 4242));
+        }
         fs::remove_file(&path).unwrap();
         assert!(!status_is_error(&path, 4242));
-    }
 
-    #[test]
-    fn update_result_roundtrips_and_matches_candidate() {
-        let candidate = Binary { id: FileId(1, 2), sha256: Some("abc123".into()) };
-        let other = Binary { id: FileId(1, 3), sha256: Some("def456".into()) };
-
-        let encoded = format_update_result(Some(&candidate), "line 1\nline 2");
-        assert_eq!(parse_update_result(&encoded, Some(&candidate)).as_deref(), Some("line 1 line 2"));
+        let c1 = Binary { id: FileId(1, 2), sha256: Some("abc123".into()) };
+        let c2 = Binary { id: FileId(1, 3), sha256: Some("def456".into()) };
+        let encoded = format_update_result(Some(&c1), "line 1\nline 2");
+        assert_eq!(parse_update_result(&encoded, Some(&c1)).as_deref(), Some("line 1 line 2"));
         assert_eq!(parse_update_result(&encoded, None).as_deref(), Some("line 1 line 2"));
-        assert_eq!(parse_update_result(&encoded, Some(&other)), None);
-    }
+        assert_eq!(parse_update_result(&encoded, Some(&c2)), None);
 
-    #[test]
-    fn activation_failed_includes_detail_when_available() {
         let detailed = activation_failed(Some("pfctl failed")).to_string();
-        assert!(detailed.contains("pfctl failed"));
-        assert!(detailed.contains("the previous binary was kept"));
-
-        let fallback = activation_failed(None).to_string();
-        assert!(fallback.contains("see the service log"));
-    }
-
-    #[test]
-    fn send_reload_signal_ignores_non_positive_and_init_pids() {
-        assert!(send_reload_signal(-1).is_ok());
-        assert!(send_reload_signal(0).is_ok());
-        assert!(send_reload_signal(1).is_ok());
+        assert!(detailed.contains("pfctl failed") && detailed.contains("the previous binary was kept"));
+        assert!(activation_failed(None).to_string().contains("see the service log"));
+        for pid in [-1, 0, 1] {
+            assert!(send_reload_signal(pid).is_ok());
+        }
     }
 
     #[test]
     fn service_child_reload_forwards_sighup_to_active_worker() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "trap 'exit 0' HUP; printf R; sleep 10 & wait $!"]);
+        // Reset SIGHUP to SIG_DFL in case the test harness inherited SIG_IGN (POSIX sh ignores
+        // `trap` for signals that were already ignored at shell startup).
+        // SAFETY: `signal(SIGHUP, SIG_DFL)` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let mut child = spawn_child(command, ChildRole::Worker, true).unwrap();
         await_child(&mut child, READY, "install HUP handler").unwrap();
-
         child.reload().unwrap();
-
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut exited = None;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait().unwrap() {
-                exited = Some(status);
-                break;
+        while Instant::now() < deadline && exited.is_none() {
+            exited = child.try_wait().unwrap();
+            if exited.is_none() {
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
         }
         if exited.is_none() {
             let _ = child.stop();
         }
-        assert!(exited.is_some_and(|status| status.success()), "worker did not exit cleanly on SIGHUP: {exited:?}");
+        assert!(exited.is_some_and(|s| s.success()), "worker did not exit cleanly on SIGHUP: {exited:?}");
     }
 }
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn case_variants_of_one_directory_share_the_registration() {
-    let suffix = warren_proto::codec::hex_encode(&state::random_bytes::<8>().unwrap());
-    let dir = std::env::temp_dir().join(format!("warren-config-{suffix}"));
-    let variant = dir.with_file_name(format!("WARREN-CONFIG-{suffix}"));
-    fs::create_dir(&dir).unwrap();
+    let dir = crate::test_util::TempDir::new("config");
+    let variant = dir.path().with_file_name(dir.path().file_name().unwrap().to_str().unwrap().to_uppercase());
     let exe = std::env::current_exe().unwrap();
     let case_insensitive = variant.is_dir();
     if !case_insensitive {
         fs::create_dir(&variant).unwrap();
     }
-    let first = Installation::at(&exe, &dir, &dir, false).unwrap();
-    let second = Installation::at(&exe, &variant, &dir, false).unwrap();
+    let first = Installation::at(&exe, dir.path(), dir.path(), false).unwrap();
+    let second = Installation::at(&exe, &variant, dir.path(), false).unwrap();
     if !case_insensitive {
-        fs::remove_dir(&variant).unwrap();
+        let _ = fs::remove_dir(&variant);
     }
-    fs::remove_dir(&dir).unwrap();
-
     assert_eq!(first.registration == second.registration, case_insensitive);
     assert_eq!(first.request == second.request, case_insensitive);
 }
@@ -1389,88 +1355,81 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "requires root-owned update fixtures"]
-    fn invalid_keys_prevent_staging_and_daemon_startup() {
+    fn key_validation_handoff_identity_and_recovery_cleanup() {
         let fixture = Fixture::new();
-        let path = fixture.paths().key();
-        let key = warren_proto::codec::encode_key(&[1; 32]);
-        let zero = warren_proto::codec::encode_key(&[0; 32]);
+        let (install, path) = (&fixture.install, fixture.paths().key());
+        let (key, zero) = (warren_proto::codec::encode_key(&[1; 32]), warren_proto::codec::encode_key(&[0; 32]));
         for invalid in [format!("{key:<128}trailing garbage"), format!("{key:<129}"), format!("{key}garbage"), zero] {
             fs::write(&path, invalid).unwrap();
-            assert!(Installation::open(&fixture.install.exe, &fixture.dir).is_err());
-            assert!(state::load_key(&path).is_err());
+            assert!(Installation::open(&install.exe, &fixture.dir).is_err() && state::load_key(&path).is_err());
         }
         fs::write(&path, format!("{key:<128}")).unwrap();
-        assert!(Installation::open(&fixture.install.exe, &fixture.dir).is_ok());
-        assert_eq!(state::load_key(&path).unwrap(), [1; 32]);
-    }
+        assert!(Installation::open(&install.exe, &fixture.dir).is_ok() && state::load_key(&path).unwrap() == [1; 32]);
 
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn changed_filesystem_identity_keeps_the_verified_handoff() {
-        let fixture = Fixture::new();
-        let install = &fixture.install;
-        let mut request = stage(&fixture);
-        request.installed.id = FileId(0, 0);
-        request.candidate.id = FileId(0, 0);
-        request.stage(install).unwrap();
-
-        let request = read_request(&install.request).unwrap();
-        request.validate(install).unwrap();
+        // Changed FileId keeps digest-verified handoff; changed contents fail.
+        let mut req = stage(&fixture);
+        (req.installed.id, req.candidate.id) = (FileId(0, 0), FileId(0, 0));
+        req.stage(install).unwrap();
+        let loaded = read_request(&install.request).unwrap();
+        loaded.validate(install).unwrap();
         fs::write(&install.candidate, "different contents").unwrap();
-        assert!(request.validate(install).is_err());
-    }
+        assert!(loaded.validate(install).is_err());
+        install.clear_request().unwrap();
 
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn a_second_registration_recovers_an_interrupted_replacement() {
-        let fixture = Fixture::new();
-        let install = &fixture.install;
-        let request = stage(&fixture);
+        // Recovery cleans only verified abandoned candidates and retries on permission errors.
+        let other_dir = fixture.dir.join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let other = Installation::open(&install.exe, &other_dir).unwrap();
+        for changed in [false, true] {
+            stage(&fixture);
+            fs::rename(&install.request, &install.activation).unwrap();
+            if changed {
+                fs::write(&install.candidate, b"unrelated").unwrap();
+            }
+            assert_eq!(recover(&other).unwrap().interrupted.as_deref(), Some("9.0.0"));
+            assert_eq!((install.candidate.exists(), install.activation.exists()), (changed, false));
+        }
+
+        stage(&fixture);
+        fs::rename(&install.request, &install.activation).unwrap();
+        fs::set_permissions(&install.candidate, fs::Permissions::from_mode(0o666)).unwrap();
+        recover(install).unwrap();
+        assert!(install.activation.exists() && install.candidate.exists());
+        fs::set_permissions(&install.candidate, fs::Permissions::from_mode(0o600)).unwrap();
+        recover(install).unwrap();
+        assert!(!install.activation.exists() && !install.candidate.exists());
+
+        // Second registration recovers an interrupted backup-based replacement.
+        let req = stage(&fixture);
         fs::rename(&install.request, &install.activation).unwrap();
         fs::hard_link(&install.exe, &install.backup).unwrap();
         fs::rename(&install.candidate, &install.exe).unwrap();
-        assert!(finish_wait(install, &request.candidate).is_err());
-
-        let config = fixture.dir.join("second");
-        fs::create_dir(&config).unwrap();
-        let second = Installation::open(&install.exe, &config).unwrap();
-        assert_ne!(second.request, install.request);
-        let _updated = lock(&second.update_lock).unwrap();
-        let _service = second.claim(true).unwrap();
-        recover(&second).unwrap();
-        assert!(FileId::read(&install.exe).unwrap() == request.installed.id);
-        assert!(!install.backup.exists() && !install.activation.exists());
+        assert!(finish_wait(install, &req.candidate).is_err());
+        let _updated = lock(&other.update_lock).unwrap();
+        let _service = other.claim(true).unwrap();
+        recover(&other).unwrap();
+        assert!(
+            FileId::read(&install.exe).unwrap() == req.installed.id
+                && !install.backup.exists()
+                && !install.activation.exists()
+        );
     }
 
     #[test]
     #[ignore = "requires a privileged bind mount"]
     fn staged_update_and_service_owner_match_with_a_symlinked_key_between_bind_aliases() {
-        struct Mount(PathBuf);
-        impl Drop for Mount {
-            fn drop(&mut self) {
-                assert!(Command::new("umount").arg(&self.0).status().unwrap().success());
-            }
-        }
-
         let fixture = Fixture::new();
         let config = fixture.dir.join("config");
         state::store_key(&config.join("protected/key"), &[7; 32]).unwrap();
         std::os::unix::fs::symlink("protected/key", config.join("private.key")).unwrap();
-        let bind = |name| {
-            let path = fixture.dir.join(name);
-            fs::create_dir(&path).unwrap();
-            assert!(Command::new("mount").arg("--bind").arg(&config).arg(&path).status().unwrap().success());
-            Mount(path)
-        };
-        let first = bind("first");
-        let second = bind("second");
+        let first = crate::test_util::BindMount::mount(&config, fixture.dir.join("first"));
+        let second = crate::test_util::BindMount::mount(&config, fixture.dir.join("second"));
         let executable = &fixture.install.exe;
         let staging = Installation::open(executable, &first.0).unwrap();
         let running = Installation::open(executable, &second.0).unwrap();
         let _claims = running.claim_startup(true, None).unwrap();
         assert!(staging.service_state().unwrap());
-        assert_eq!(staging.request, running.request);
-        assert_eq!(staging.candidate, running.candidate);
+        assert_eq!((&staging.request, &staging.candidate), (&running.request, &running.candidate));
         fs::write(&staging.candidate, b"candidate").unwrap();
         let request = Request::new(
             Binary::record(executable, None).unwrap(),
@@ -1482,8 +1441,6 @@ pub(crate) mod tests {
         let handoff = running.pending_handoff().unwrap();
         read_request(&handoff.request).unwrap().validate(&handoff).unwrap();
 
-        // Reopening the same saved key in a different directory models the
-        // durable part of the identity independently of directory inodes.
         let restored = fixture.dir.join("restored");
         state::store_key(&restored.join("private.key"), &[7; 32]).unwrap();
         let restored = Installation::open(executable, &restored).unwrap();
@@ -1532,42 +1489,5 @@ pub(crate) mod tests {
         drop(claims);
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
-    }
-
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn recovery_cleans_only_the_verified_abandoned_candidate() {
-        let fixture = Fixture::new();
-        let install = &fixture.install;
-        let other = fixture.dir.join("other");
-        fs::create_dir(&other).unwrap();
-        let other = Installation::open(&install.exe, &other).unwrap();
-        for changed in [false, true] {
-            stage(&fixture);
-            fs::rename(&install.request, &install.activation).unwrap();
-            if changed {
-                fs::write(&install.candidate, b"unrelated").unwrap();
-            }
-            assert_eq!(recover(&other).unwrap().interrupted.as_deref(), Some("9.0.0"));
-            assert_eq!(install.candidate.exists(), changed);
-            assert!(!install.activation.exists());
-        }
-    }
-
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn recovery_retries_candidate_verification_errors() {
-        let fixture = Fixture::new();
-        let install = &fixture.install;
-        stage(&fixture);
-        fs::rename(&install.request, &install.activation).unwrap();
-
-        fs::set_permissions(&install.candidate, fs::Permissions::from_mode(0o666)).unwrap();
-        recover(install).unwrap();
-        assert!(install.activation.exists() && install.candidate.exists());
-
-        fs::set_permissions(&install.candidate, fs::Permissions::from_mode(0o600)).unwrap();
-        recover(install).unwrap();
-        assert!(!install.activation.exists() && !install.candidate.exists());
     }
 }

@@ -64,7 +64,7 @@ impl Kernel {
                 peers: Vec::new(),
             },
         )?;
-        let addr = AllowedIp { addr: IpAddr::V4(spec.network.server_ip()), cidr: spec.network.prefix };
+        let addr = AllowedIp { addr: IpAddr::V4(crate::config::server_ip(spec.network)), cidr: spec.network.prefix() };
         wg::ensure_address(iface, addr, spec.mtu)?;
         nft(&nft_ruleset(iface)).await?;
         wg::set_forwarding(iface, false)?;

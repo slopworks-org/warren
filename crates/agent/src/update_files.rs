@@ -62,15 +62,13 @@ mod darwin {
     #[cfg(test)]
     #[test]
     fn rejects_extended_acls_on_directories_and_files() {
-        let suffix = warren_proto::codec::hex_encode(&crate::state::random_bytes::<8>().unwrap());
-        let dir = std::env::temp_dir().join(format!("warren-acl-{suffix}"));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::test_util::TempDir::new("acl");
         let path = dir.join("candidate");
         let file = File::create(&path).unwrap();
 
-        check_path(&dir, &std::fs::symlink_metadata(&dir).unwrap()).unwrap();
+        check_path(dir.path(), &std::fs::symlink_metadata(dir.path()).unwrap()).unwrap();
         check_file(&file).unwrap();
-        for (target, grant) in [(&dir, "everyone allow delete_child"), (&path, "everyone allow write")] {
+        for (target, grant) in [(dir.path(), "everyone allow delete_child"), (path.as_path(), "everyone allow write")] {
             assert!(
                 std::process::Command::new("/bin/chmod").args(["+a", grant]).arg(target).status().unwrap().success()
             );
@@ -78,7 +76,6 @@ mod darwin {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
         assert_eq!(check_file(&file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -143,11 +140,6 @@ pub fn protected_dir(path: &Path, create: bool) -> Result<PathBuf> {
 
 pub fn protected_file(path: &Path) -> Result<PathBuf> {
     protected(path, false, false).map_err(Error::io(format!("checking {}", path.display())))
-}
-
-fn validate_lock(file: File) -> io::Result<File> {
-    check_root_file(&file)?;
-    Ok(file)
 }
 
 pub fn check_root_file(file: &File) -> io::Result<()> {
@@ -271,7 +263,7 @@ pub fn open_lock(path: &Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .mode(0o600)
         .open(path)
-        .and_then(validate_lock)
+        .and_then(|file| check_root_file(&file).map(|()| file))
         .map_err(Error::io(format!("opening lock {}", path.display())))
 }
 

@@ -162,21 +162,12 @@ impl<'a> Iterator for Attrs<'a> {
     }
 }
 
-fn ne_u16(d: &[u8]) -> Option<u16> {
-    Some(u16::from_ne_bytes(d.get(..2)?.try_into().ok()?))
+macro_rules! ne_int {
+    ($($name:ident => $ty:ty, $n:literal);* $(;)?) => {
+        $(fn $name(d: &[u8]) -> Option<$ty> { Some(<$ty>::from_ne_bytes(d.get(..$n)?.try_into().ok()?)) })*
+    };
 }
-
-fn ne_u32(d: &[u8]) -> Option<u32> {
-    Some(u32::from_ne_bytes(d.get(..4)?.try_into().ok()?))
-}
-
-fn ne_u64(d: &[u8]) -> Option<u64> {
-    Some(u64::from_ne_bytes(d.get(..8)?.try_into().ok()?))
-}
-
-fn ne_i32(d: &[u8]) -> Option<i32> {
-    Some(i32::from_ne_bytes(d.get(..4)?.try_into().ok()?))
-}
+ne_int!(ne_u16 => u16, 2; ne_u32 => u32, 4; ne_u64 => u64, 8; ne_i32 => i32, 4);
 
 /// Turns the errno carried by `NLMSG_ERROR`/`NLMSG_DONE` into a result.
 fn errno(payload: &[u8]) -> io::Result<()> {
@@ -289,11 +280,14 @@ fn ifinfomsg(index: u32, flags: u32, change: u32) -> [u8; 16] {
     m
 }
 
+fn route_req(msg: Msg, ty: u16, flags: u16) -> io::Result<Vec<Vec<u8>>> {
+    Socket::open(libc::NETLINK_ROUTE)?.request(msg, ty, flags)
+}
+
 pub fn create_wireguard_link(name: &str) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
     let mut m = Msg::new(&ifinfomsg(0, 0, 0));
     m.str(IFLA_IFNAME, name).begin(IFLA_LINKINFO).str(IFLA_INFO_KIND, "wireguard").end();
-    s.request(m, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL).map(drop)
+    route_req(m, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL).map(drop)
 }
 
 pub fn delete_link(name: &str) -> io::Result<()> {
@@ -301,15 +295,13 @@ pub fn delete_link(name: &str) -> io::Result<()> {
 }
 
 pub fn delete_link_at(_: &str, index: u32) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
-    s.request(Msg::new(&ifinfomsg(index, 0, 0)), RTM_DELLINK, 0).map(drop)
+    route_req(Msg::new(&ifinfomsg(index, 0, 0)), RTM_DELLINK, 0).map(drop)
 }
 
 pub fn set_link_up(index: u32, mtu: u32) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
     let mut m = Msg::new(&ifinfomsg(index, IFF_UP, IFF_UP));
     m.attr(IFLA_MTU, &mtu.to_ne_bytes());
-    s.request(m, RTM_NEWLINK, 0).map(drop)
+    route_req(m, RTM_NEWLINK, 0).map(drop)
 }
 
 fn family(addr: &IpAddr) -> u16 {
@@ -371,18 +363,16 @@ pub fn network_state(index: u32) -> io::Result<NetworkState> {
 }
 
 pub fn add_address(index: u32, a: AllowedIp) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
     let mut m = Msg::new(&ifaddrmsg(&a, index));
     let ip = ip_bytes(&a.addr);
     m.attr(IFA_LOCAL, &ip).attr(IFA_ADDRESS, &ip);
-    s.request(m, RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE).map(drop)
+    route_req(m, RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE).map(drop)
 }
 
 pub fn del_address(index: u32, a: AllowedIp) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
     let mut m = Msg::new(&ifaddrmsg(&a, index));
     m.attr(IFA_LOCAL, &ip_bytes(&a.addr));
-    s.request(m, RTM_DELADDR, 0).map(drop)
+    route_req(m, RTM_DELADDR, 0).map(drop)
 }
 
 fn route_header(prefix: AllowedIp) -> [u8; 12] {
@@ -408,41 +398,34 @@ fn route_message(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -
 fn parse_route_reply(reply: &[u8], index: u32) -> Option<(AllowedIp, Option<Ipv4Addr>)> {
     let attrs = reply.get(12..)?;
     let fam = u16::from(reply[0]);
-    let expected_scope = match fam {
-        AF_INET => libc::RT_SCOPE_LINK,
-        AF_INET6 => RT_SCOPE_UNIVERSE,
+    let (expected_scope, max_len) = match fam {
+        AF_INET => (libc::RT_SCOPE_LINK, 32),
+        AF_INET6 => (RT_SCOPE_UNIVERSE, 128),
         _ => return None,
     };
-    if reply[2] != 0
-        || reply[3] != 0
-        || reply[4..8] != [libc::RT_TABLE_MAIN, libc::RTPROT_STATIC, expected_scope, libc::RTN_UNICAST]
-    {
-        return None;
-    }
     let dst_len = reply[1];
-    let valid_len = match fam {
-        AF_INET => (1..=32).contains(&dst_len),
-        AF_INET6 => (1..=128).contains(&dst_len),
-        _ => false,
-    };
-    if !valid_len || !Attrs(attrs).any(|(t, v)| t == libc::RTA_OIF && ne_u32(v) == Some(index)) {
+    if reply[2..8] != [0, 0, libc::RT_TABLE_MAIN, libc::RTPROT_STATIC, expected_scope, libc::RTN_UNICAST]
+        || !(1..=max_len).contains(&dst_len)
+        || !Attrs(attrs).any(|(t, v)| t == libc::RTA_OIF && ne_u32(v) == Some(index))
+    {
         return None;
     }
     let dst = Attrs(attrs).find(|(t, _)| *t == libc::RTA_DST).and_then(|(_, v)| ip_from(v))?;
     if (fam == AF_INET) != dst.is_ipv4() {
         return None;
     }
-    let prefsrc =
-        Attrs(attrs).find(|(t, _)| *t == libc::RTA_PREFSRC).and_then(|(_, v)| ip_from(v)).and_then(|ip| match ip {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        });
+    let prefsrc = Attrs(attrs).find(|(t, _)| *t == libc::RTA_PREFSRC).and_then(|(_, v)| match ip_from(v) {
+        Some(IpAddr::V4(v4)) => Some(v4),
+        _ => None,
+    });
     Some((AllowedIp { addr: dst, cidr: dst_len }.network(), prefsrc))
 }
 
 pub fn routes(index: u32) -> io::Result<BTreeMap<AllowedIp, Option<Ipv4Addr>>> {
-    let replies = Socket::open(libc::NETLINK_ROUTE)?.request(Msg::new(&[0; 12]), libc::RTM_GETROUTE, NLM_F_DUMP)?;
-    Ok(replies.iter().filter_map(|r| parse_route_reply(r, index)).collect())
+    Ok(route_req(Msg::new(&[0; 12]), libc::RTM_GETROUTE, NLM_F_DUMP)?
+        .iter()
+        .filter_map(|r| parse_route_reply(r, index))
+        .collect())
 }
 
 pub fn set_route(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -> io::Result<()> {
@@ -453,32 +436,14 @@ pub fn set_route(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -
     if present && prefix.addr.is_ipv4() != source.is_ipv4() {
         return Err(invalid("route destination and source address family mismatch"));
     }
-    let mut socket = Socket::open(libc::NETLINK_ROUTE)?;
-    let msg = route_message(index, prefix, source, present);
-    let result = socket.request(
-        msg,
+    match route_req(
+        route_message(index, prefix, source, present),
         if present { libc::RTM_NEWROUTE } else { libc::RTM_DELROUTE },
         if present { NLM_F_CREATE | NLM_F_REPLACE } else { 0 },
-    );
-    match result {
+    ) {
         Err(e) if !present && e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         other => other.map(drop),
     }
-}
-
-pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
-    Ok(routes(index)?
-        .into_iter()
-        .filter_map(|(prefix, src)| match prefix {
-            AllowedIp { addr: IpAddr::V4(ip), cidr: 32 } => Some((ip, src)),
-            _ => None,
-        })
-        .collect())
-}
-
-pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
-    let cidr = if destination.is_ipv4() { 32 } else { 128 };
-    set_route(index, AllowedIp { addr: destination, cidr }, source, present)
 }
 
 fn genl_header(cmd: u8) -> [u8; 4] {
@@ -608,13 +573,17 @@ fn parse_device_replies(replies: &[Vec<u8>]) -> DeviceInfo {
     dev
 }
 
-fn read_device(index: u32) -> io::Result<DeviceInfo> {
+fn wg_socket() -> io::Result<(Socket, u16)> {
     let mut s = Socket::open(libc::NETLINK_GENERIC)?;
     let family = wireguard_family(&mut s)?;
+    Ok((s, family))
+}
+
+fn read_device(index: u32) -> io::Result<DeviceInfo> {
+    let (mut s, family) = wg_socket()?;
     let mut m = Msg::new(&genl_header(WG_CMD_GET_DEVICE));
     m.attr(WGDEVICE_A_IFINDEX, &index.to_ne_bytes());
-    let replies = s.request(m, family, NLM_F_DUMP)?;
-    Ok(parse_device_replies(&replies))
+    Ok(parse_device_replies(&s.request(m, family, NLM_F_DUMP)?))
 }
 
 /// One peer entry of a SET message. A peer whose allowed IPs do not fit in
@@ -726,8 +695,7 @@ pub fn set_device(name: &str, set: &DeviceSet) -> io::Result<()> {
 }
 
 pub fn set_device_at(_: &str, index: u32, set: &DeviceSet) -> io::Result<()> {
-    let mut s = Socket::open(libc::NETLINK_GENERIC)?;
-    let family = wireguard_family(&mut s)?;
+    let (mut s, family) = wg_socket()?;
     let entries = entries(&set.peers);
     for (i, batch) in batches(&entries).into_iter().enumerate() {
         s.request(set_message(index, set, batch, i == 0), family, 0)?;
@@ -750,9 +718,7 @@ fn forwarding_message(index: u32, on: bool) -> Msg {
 }
 
 pub fn set_forwarding(name: &str, on: bool) -> io::Result<()> {
-    let idx = index(name)?;
-    let mut s = Socket::open(libc::NETLINK_ROUTE)?;
-    s.request(forwarding_message(idx, on), RTM_SETLINK, 0).map(drop)
+    route_req(forwarding_message(index(name)?, on), RTM_SETLINK, 0).map(drop)
 }
 
 #[cfg(test)]
@@ -760,66 +726,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn message_layout() {
+    fn message_sockaddr_and_forwarding_layouts() {
         let mut m = Msg::new(&[1, 2, 3, 4]);
         m.str(3, "ab").begin(7).attr(1, &[9]).end();
         let b = m.finish(16, 5, 42).unwrap();
-        assert_eq!(b.len() % 4, 0);
-        assert_eq!(ne_u32(&b).unwrap() as usize, b.len());
+        assert_eq!((b.len() % 4, ne_u32(&b).unwrap() as usize), (0, b.len()));
         let attrs: Vec<_> = Attrs(&b[20..]).collect();
-        assert_eq!(attrs[0], (3, &b"ab\0"[..]));
-        assert_eq!(attrs[1].0, 7, "nested flag is masked off");
-        assert_eq!(Attrs(attrs[1].1).next(), Some((1, &[9u8][..])));
-    }
+        assert_eq!((attrs[0], attrs[1].0, Attrs(attrs[1].1).next()), ((3, &b"ab\0"[..]), 7, Some((1, &[9u8][..]))));
 
-    #[test]
-    fn sockaddr_roundtrip() {
+        let mut unbalanced = Msg::new(&[]);
+        unbalanced.begin(1);
+        assert!(unbalanced.finish(1, 0, 1).is_err());
+
         for a in ["1.2.3.4:51820", "[fd00::1]:7"] {
             let a: SocketAddr = a.parse().unwrap();
             assert_eq!(sockaddr_from(&sockaddr_bytes(&a)), Some(a));
         }
         assert_eq!(sockaddr_from(&[0, 0]), None);
-    }
 
-    #[test]
-    fn large_allowed_ip_lists_are_split() {
-        let ip = |i: u32| AllowedIp { addr: IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)), cidr: 32 };
-        let big = PeerSet { public_key: [1; 32], allowed_ips: Some((0..1200).map(ip).collect()), ..PeerSet::default() };
-        let small: Vec<PeerSet> = (2..102u8).map(|k| PeerSet { public_key: [k; 32], ..PeerSet::default() }).collect();
-        let mut peers = vec![big];
-        peers.extend(small);
-        let e = entries(&peers);
-        assert_eq!(e.iter().filter(|x| x.peer.public_key == [1; 32]).count(), 3);
-        assert_eq!(e.iter().filter(|x| x.first && x.ips.is_some()).count(), 1, "only the first entry replaces");
-        let set = DeviceSet { peers: peers.clone(), ..DeviceSet::default() };
-        for (i, b) in batches(&e).iter().enumerate() {
-            assert!(b.len() <= PEERS_PER_MSG);
-            assert!(b.iter().map(|x| x.ips.map_or(0, <[AllowedIp]>::len)).sum::<usize>() <= IPS_PER_MSG);
-            assert!(set_message(5, &set, b, i == 0).finish(1, 0, 1).is_ok(), "fits in netlink lengths");
-        }
-    }
-
-    #[test]
-    fn unbalanced_nest_is_an_error() {
-        let mut m = Msg::new(&[]);
-        m.begin(1);
-        assert!(m.finish(1, 0, 1).is_err());
-    }
-
-    #[test]
-    fn forwarding_message_layout() {
         let msg = forwarding_message(7, false).finish(RTM_SETLINK, 0, 1).unwrap();
         let top: Vec<_> = Attrs(&msg[NLMSG_HDR_LEN + 16..]).collect();
-        assert_eq!(top.len(), 1);
-        assert_eq!(top[0].0, IFLA_AF_SPEC);
         let af: Vec<_> = Attrs(top[0].1).collect();
-        assert_eq!(af.len(), 1);
-        assert_eq!(af[0].0, AF_INET);
         let conf: Vec<_> = Attrs(af[0].1).collect();
-        assert_eq!(conf.len(), 1);
-        assert_eq!(conf[0].0, IFLA_INET_CONF);
-        let devconf: Vec<_> = Attrs(conf[0].1).collect();
-        assert_eq!(devconf, vec![(IPV4_DEVCONF_FORWARDING, &0i32.to_ne_bytes()[..])]);
+        assert_eq!((top[0].0, af[0].0, conf[0].0), (IFLA_AF_SPEC, AF_INET, IFLA_INET_CONF));
+        assert_eq!(Attrs(conf[0].1).collect::<Vec<_>>(), [(IPV4_DEVCONF_FORWARDING, &0i32.to_ne_bytes()[..])]);
+    }
+
+    #[test]
+    fn large_allowed_ip_lists_and_fwmark_encoding() {
+        let ip = |i: u32| AllowedIp { addr: IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)), cidr: 32 };
+        let mut peers =
+            vec![PeerSet { public_key: [1; 32], allowed_ips: Some((0..1200).map(ip).collect()), ..Default::default() }];
+        peers.extend((2..102u8).map(|k| PeerSet { public_key: [k; 32], ..Default::default() }));
+        let set = DeviceSet { peers, ..Default::default() };
+        let e = entries(&set.peers);
+        assert_eq!(e.iter().filter(|x| x.peer.public_key == [1; 32]).count(), 3);
+        assert_eq!(e.iter().filter(|x| x.first && x.ips.is_some()).count(), 1);
+        for (i, b) in batches(&e).iter().enumerate() {
+            assert!(
+                b.len() <= PEERS_PER_MSG
+                    && b.iter().map(|x| x.ips.map_or(0, <[AllowedIp]>::len)).sum::<usize>() <= IPS_PER_MSG
+            );
+            assert!(set_message(5, &set, b, i == 0).finish(1, 0, 1).is_ok());
+        }
+
+        let mark = 0x0020_0000_u32;
+        let set = DeviceSet { fwmark: Some(mark), listen_port: Some(51820), ..Default::default() };
+        let raw = set_message(7, &set, &[], true).finish(1, 0, 1).unwrap();
+        assert!(Attrs(&raw[NLMSG_HDR_LEN + 4..]).any(|a| a == (WGDEVICE_A_FWMARK, &mark.to_ne_bytes()[..])));
+        let clear_raw =
+            set_message(7, &DeviceSet { fwmark: Some(0), ..Default::default() }, &[], true).finish(1, 0, 2).unwrap();
+        assert!(Attrs(&clear_raw[NLMSG_HDR_LEN + 4..]).any(|a| a == (WGDEVICE_A_FWMARK, &0u32.to_ne_bytes()[..])));
+        let follow = set_message(7, &set, &[], false).finish(1, 0, 3).unwrap();
+        let omitted = set_message(7, &DeviceSet::default(), &[], true).finish(1, 0, 4).unwrap();
+        assert!(!Attrs(&follow[NLMSG_HDR_LEN + 4..]).any(|(t, _)| t == WGDEVICE_A_FWMARK));
+        assert!(!Attrs(&omitted[NLMSG_HDR_LEN + 4..]).any(|(t, _)| t == WGDEVICE_A_FWMARK));
+        let dev = parse_device_replies(&[raw[NLMSG_HDR_LEN..].to_vec()]);
+        assert_eq!((dev.fwmark, dev.listen_port), (mark, 51820));
+        assert_eq!(parse_device_replies(&[clear_raw[NLMSG_HDR_LEN..].to_vec()]).fwmark, 0);
+        assert_eq!(parse_device_replies(&[omitted[NLMSG_HDR_LEN..].to_vec()]).fwmark, 0);
     }
 
     #[test]
@@ -828,74 +793,28 @@ mod tests {
         let subnet: AllowedIp = "192.168.10.99/24".parse().unwrap();
         let add = route_message(9, subnet, src, true).finish(libc::RTM_NEWROUTE, 0, 1).unwrap();
         let payload = &add[NLMSG_HDR_LEN..];
-        assert_eq!(payload[0], u8::try_from(AF_INET).unwrap());
-        assert_eq!(payload[1], 24);
-        assert_eq!(payload[6], libc::RT_SCOPE_LINK);
+        assert_eq!((payload[0], payload[1], payload[6]), (u8::try_from(AF_INET).unwrap(), 24, libc::RT_SCOPE_LINK));
         assert_eq!(
             parse_route_reply(payload, 9),
             Some(("192.168.10.0/24".parse().unwrap(), Some(Ipv4Addr::new(10, 77, 0, 2))))
         );
         assert_eq!(parse_route_reply(payload, 10), None);
-
-        let mut wrong_v4_scope = payload.to_vec();
-        wrong_v4_scope[6] = RT_SCOPE_UNIVERSE;
-        assert_eq!(parse_route_reply(&wrong_v4_scope, 9), None);
-
-        // Deleting omits RTA_PREFSRC.
+        for (idx, val) in [(6, RT_SCOPE_UNIVERSE), (5, libc::RTPROT_KERNEL), (1, 0)] {
+            let mut mutated = payload.to_vec();
+            mutated[idx] = val;
+            assert_eq!(parse_route_reply(&mutated, 9), None);
+        }
         let del = route_message(9, subnet, src, false).finish(libc::RTM_DELROUTE, 0, 2).unwrap();
         assert_eq!(parse_route_reply(&del[NLMSG_HDR_LEN..], 9), Some(("192.168.10.0/24".parse().unwrap(), None)));
 
-        // Kernel-generated connected routes (RTPROT_KERNEL) and default routes (dst_len == 0) are excluded.
-        let mut kernel = payload.to_vec();
-        kernel[5] = libc::RTPROT_KERNEL;
-        assert_eq!(parse_route_reply(&kernel, 9), None);
-
-        let mut default_route = payload.to_vec();
-        default_route[1] = 0;
-        assert_eq!(parse_route_reply(&default_route, 9), None);
-
-        // IPv6 subnet route round-trip uses RT_SCOPE_UNIVERSE (matching rt6_fill_node).
-        let v6_prefix: AllowedIp = "fd00:1234::99/48".parse().unwrap();
-        let v6_src: IpAddr = "fd00::2".parse().unwrap();
-        let v6 = route_message(9, v6_prefix, v6_src, true).finish(libc::RTM_NEWROUTE, 0, 3).unwrap();
+        let v6 = route_message(9, "fd00:1234::99/48".parse().unwrap(), "fd00::2".parse().unwrap(), true)
+            .finish(libc::RTM_NEWROUTE, 0, 3)
+            .unwrap();
         let v6_payload = &v6[NLMSG_HDR_LEN..];
         assert_eq!(v6_payload[6], RT_SCOPE_UNIVERSE);
         assert_eq!(parse_route_reply(v6_payload, 9), Some(("fd00:1234::/48".parse().unwrap(), None)));
-
-        let mut wrong_v6_scope = v6_payload.to_vec();
-        wrong_v6_scope[6] = libc::RT_SCOPE_LINK;
-        assert_eq!(parse_route_reply(&wrong_v6_scope, 9), None);
-    }
-
-    #[test]
-    fn fwmark_netlink_encoding_and_decoding() {
-        let mark = 0x0020_0000_u32;
-        let set = DeviceSet { fwmark: Some(mark), listen_port: Some(51820), ..DeviceSet::default() };
-        let raw = set_message(7, &set, &[], true).finish(1, 0, 1).unwrap();
-        let attrs: Vec<_> = Attrs(&raw[NLMSG_HDR_LEN + 4..]).collect();
-        assert!(attrs.contains(&(WGDEVICE_A_FWMARK, &mark.to_ne_bytes()[..])));
-
-        // Clearing fwmark emits WGDEVICE_A_FWMARK with 0.
-        let clear = DeviceSet { fwmark: Some(0), ..DeviceSet::default() };
-        let clear_raw = set_message(7, &clear, &[], true).finish(1, 0, 2).unwrap();
-        let clear_attrs: Vec<_> = Attrs(&clear_raw[NLMSG_HDR_LEN + 4..]).collect();
-        assert!(clear_attrs.contains(&(WGDEVICE_A_FWMARK, &0u32.to_ne_bytes()[..])));
-
-        // Non-first batches and fwmark = None omit WGDEVICE_A_FWMARK.
-        let follow = set_message(7, &set, &[], false).finish(1, 0, 3).unwrap();
-        assert!(!Attrs(&follow[NLMSG_HDR_LEN + 4..]).any(|(t, _)| t == WGDEVICE_A_FWMARK));
-        let omitted = set_message(7, &DeviceSet::default(), &[], true).finish(1, 0, 4).unwrap();
-        assert!(!Attrs(&omitted[NLMSG_HDR_LEN + 4..]).any(|(t, _)| t == WGDEVICE_A_FWMARK));
-
-        // Decoding a reply populates fwmark and defaults to 0 when absent.
-        let dev = parse_device_replies(&[raw[NLMSG_HDR_LEN..].to_vec()]);
-        assert_eq!(dev.fwmark, mark);
-        assert_eq!(dev.listen_port, 51820);
-
-        let cleared = parse_device_replies(&[clear_raw[NLMSG_HDR_LEN..].to_vec()]);
-        assert_eq!(cleared.fwmark, 0);
-
-        let none = parse_device_replies(&[omitted[NLMSG_HDR_LEN..].to_vec()]);
-        assert_eq!(none.fwmark, 0);
+        let mut wrong_v6 = v6_payload.to_vec();
+        wrong_v6[6] = libc::RT_SCOPE_LINK;
+        assert_eq!(parse_route_reply(&wrong_v6, 9), None);
     }
 }

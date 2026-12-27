@@ -115,13 +115,7 @@ impl DnsHost {
 }
 
 fn is_valid_label_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_LABEL_LEN {
-        return false;
-    }
-    let Some(&first) = bytes.first() else { return false };
-    let Some(&last) = bytes.last() else { return false };
-    first.is_ascii_alphanumeric()
-        && last.is_ascii_alphanumeric()
+    matches!((bytes.first(), bytes.last()), (Some(f), Some(l)) if bytes.len() <= MAX_LABEL_LEN && f.is_ascii_alphanumeric() && l.is_ascii_alphanumeric())
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 

@@ -76,3 +76,17 @@ func ipv4(packet []byte, start int) uint32 {
 	}
 	return binary.BigEndian.Uint32(packet[start : start+4])
 }
+
+func rfc1071(sum uint32, data []byte) uint16 {
+	for len(data) >= 2 {
+		sum += uint32(binary.BigEndian.Uint16(data))
+		data = data[2:]
+	}
+	if len(data) != 0 {
+		sum += uint32(data[0]) << 8
+	}
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}

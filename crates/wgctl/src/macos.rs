@@ -201,17 +201,12 @@ fn read_network_state(real: &str, index: u32) -> io::Result<NetworkState> {
     Ok(NetworkState { up, mtu, addresses: out })
 }
 
-/// The network of `a`: its address with the host bits cleared.
-fn network(a: AllowedIp) -> AllowedIp {
-    a.network()
-}
-
 fn family(a: AllowedIp) -> &'static str {
     if a.addr.is_ipv4() { "inet" } else { "inet6" }
 }
 
 fn route(op: &str, a: AllowedIp, index: u32) -> io::Result<()> {
-    let net = network(a).to_string();
+    let net = a.network().to_string();
     run("/sbin/route", &["-q", "-n", op, &format!("-{}", family(a)), &net, "-interface", &real_at(index)?])
 }
 
@@ -263,12 +258,6 @@ pub fn routes(index: u32) -> io::Result<BTreeMap<AllowedIp, Option<Ipv4Addr>>> {
     Ok(out)
 }
 
-pub fn host_routes(index: u32) -> io::Result<BTreeMap<Ipv4Addr, Option<Ipv4Addr>>> {
-    let real = real_at(index)?;
-    let table = route_table("inet")?;
-    Ok(table.static_hosts().filter_map(|(ip, iface)| (iface == real).then_some((ip, None))).collect())
-}
-
 fn connected_networks(addresses: &[AllowedIp]) -> Vec<AllowedIp> {
     addresses
         .iter()
@@ -296,13 +285,7 @@ fn is_static_interface_route(flags: &str) -> bool {
     // Interface-scoped, gateway, cloning, link-layer, and multicast entries are not
     // unscoped static interface routes installed by Warren. Note lowercase `c`
     // (RTF_PRCLONING) is normal on Darwin utun subnet routes.
-    flags.contains('U')
-        && flags.contains('S')
-        && !flags.contains('I')
-        && !flags.contains('G')
-        && !flags.contains('C')
-        && !flags.contains('L')
-        && !flags.contains('m')
+    flags.contains('U') && flags.contains('S') && !flags.bytes().any(|b| b"IGCLm".contains(&b))
 }
 
 fn parse_abbreviated_ipv4(s: &str) -> Option<(Ipv4Addr, usize)> {
@@ -322,41 +305,24 @@ fn parse_netstat_destination(dest: &str, flags: &str, ipv4: bool) -> Option<Allo
     if dest == "default" {
         return None;
     }
-    if ipv4 {
-        let dest = dest.split('%').next()?;
-        if let Some((addr_part, prefix_str)) = dest.split_once('/') {
-            let cidr: u8 = prefix_str.parse().ok()?;
-            if !(1..=32).contains(&cidr) {
-                return None;
-            }
-            let (ip, _) = parse_abbreviated_ipv4(addr_part)?;
-            Some(AllowedIp { addr: IpAddr::V4(ip), cidr }.network())
-        } else if flags.contains('H') {
-            let ip: Ipv4Addr = dest.parse().ok()?;
-            Some(AllowedIp { addr: IpAddr::V4(ip), cidr: 32 })
-        } else {
-            let (ip, count) = parse_abbreviated_ipv4(dest)?;
-            if count >= 4 {
-                return None;
-            }
-            let cidr = u8::try_from(count * 8).ok()?;
-            Some(AllowedIp { addr: IpAddr::V4(ip), cidr }.network())
-        }
-    } else if let Some((addr_part, prefix_str)) = dest.split_once('/') {
-        let addr_part = addr_part.split('%').next()?;
-        let ip: Ipv6Addr = addr_part.parse().ok()?;
-        let cidr: u8 = prefix_str.parse().ok()?;
-        if !(1..=128).contains(&cidr) {
-            return None;
-        }
-        Some(AllowedIp { addr: IpAddr::V6(ip), cidr }.network())
+    let max = if ipv4 { 32 } else { 128 };
+    let (addr, cidr) = if let Some((addr_part, prefix_str)) = dest.split_once('/') {
+        let cidr = prefix_str.parse::<u8>().ok().filter(|c| (1..=max).contains(c))?;
+        let raw = addr_part.split('%').next()?;
+        let addr = if ipv4 { IpAddr::V4(parse_abbreviated_ipv4(raw)?.0) } else { IpAddr::V6(raw.parse().ok()?) };
+        (addr, cidr)
     } else if flags.contains('H') {
-        let dest = dest.split('%').next()?;
-        let ip: Ipv6Addr = dest.parse().ok()?;
-        Some(AllowedIp { addr: IpAddr::V6(ip), cidr: 128 })
+        let raw = dest.split('%').next()?;
+        let addr = if ipv4 { IpAddr::V4(raw.parse().ok()?) } else { IpAddr::V6(raw.parse().ok()?) };
+        (addr, max)
+    } else if ipv4 {
+        let (ip, count) = parse_abbreviated_ipv4(dest.split('%').next()?)?;
+        let cidr = u8::try_from(count * 8).ok().filter(|_| count < 4)?;
+        (IpAddr::V4(ip), cidr)
     } else {
-        None
-    }
+        return None;
+    };
+    Some(AllowedIp { addr, cidr }.network())
 }
 
 fn route_table(family: &str) -> io::Result<RouteTable> {
@@ -394,20 +360,6 @@ impl RouteTable {
         Ok(Self { rows: rows.collect(), destination, flags, netif })
     }
 
-    fn static_hosts<A: std::str::FromStr>(&self) -> impl Iterator<Item = (A, &str)> {
-        self.rows.lines().filter_map(|line| {
-            let field = |index| line.split_whitespace().nth(index);
-            let flags = field(self.flags)?;
-            // Interface-scoped entries cannot pin traffic from an unbound application.
-            if is_static_interface_route(flags) && flags.contains('H') {
-                let ip = field(self.destination)?.split('%').next()?.parse().ok()?;
-                Some((ip, field(self.netif)?))
-            } else {
-                None
-            }
-        })
-    }
-
     fn static_routes(&self, ipv4: bool) -> impl Iterator<Item = (AllowedIp, &str)> {
         self.rows.lines().filter_map(move |line| {
             let field = |index| line.split_whitespace().nth(index);
@@ -424,12 +376,6 @@ impl RouteTable {
 fn owns_route(table: &RouteTable, prefix: AllowedIp, index: u32) -> bool {
     let prefix = prefix.network();
     table.static_routes(prefix.addr.is_ipv4()).any(|(route, iface)| route == prefix && if_index(iface) == Some(index))
-}
-
-#[cfg(test)]
-fn owns_host_route(table: &RouteTable, destination: IpAddr, index: u32) -> bool {
-    let cidr = if destination.is_ipv4() { 32 } else { 128 };
-    owns_route(table, AllowedIp { addr: destination, cidr }, index)
 }
 
 fn route_result(op: &str, success: bool, stdout: &str, stderr: &str) -> io::Result<()> {
@@ -464,18 +410,11 @@ fn install_route(
 
 fn route_args(op: &str, prefix: AllowedIp, real: &str, source: IpAddr, present: bool) -> Vec<String> {
     let prefix = prefix.network();
-    let family_flag = if prefix.addr.is_ipv4() { "-inet" } else { "-inet6" };
-    let max = if prefix.addr.is_ipv4() { 32 } else { 128 };
-    let mut args = vec!["-q".into(), "-n".into(), op.into(), family_flag.into()];
-    if prefix.cidr == max {
-        args.push("-host".into());
-        args.push(prefix.addr.to_string());
-    } else {
-        args.push("-net".into());
-        args.push(prefix.to_string());
-    }
-    args.push("-interface".into());
-    args.push(real.into());
+    let (flag, max) = if prefix.addr.is_ipv4() { ("-inet", 32) } else { ("-inet6", 128) };
+    let (kind, target) =
+        if prefix.cidr == max { ("-host", prefix.addr.to_string()) } else { ("-net", prefix.to_string()) };
+    let mut args =
+        ["-q", "-n", op, flag, kind, &target, "-interface", real].into_iter().map(str::to_owned).collect::<Vec<_>>();
     if present {
         // Both tunnels own the same IPv4 address. Pin both the interface and the source.
         args.extend(["-ifp".into(), real.into(), "-ifa".into(), source.to_string()]);
@@ -518,11 +457,6 @@ pub fn set_route(index: u32, prefix: AllowedIp, source: IpAddr, present: bool) -
     }
 }
 
-pub fn host_route(index: u32, destination: IpAddr, source: IpAddr, present: bool) -> io::Result<()> {
-    let cidr = if destination.is_ipv4() { 32 } else { 128 };
-    set_route(index, AllowedIp { addr: destination, cidr }, source, present)
-}
-
 pub fn set_forwarding(_: &str, _: bool) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "per-interface forwarding needs Linux"))
 }
@@ -536,43 +470,26 @@ mod tests {
     const DELETE_STDOUT: &str = "delete host 10.77.0.2: gateway utun1\n";
 
     #[test]
-    fn successful_route_mutations_accept_darwin_summaries() {
+    fn route_result_and_install_semantics() {
         for (op, stdout) in [("add", ADD_STDOUT), ("change", CHANGE_STDOUT), ("delete", DELETE_STDOUT)] {
             assert!(route_result(op, true, stdout, "").is_ok());
             assert!(route_result(op, false, stdout, "").is_err());
             assert!(route_result(op, true, stdout, "route: writing to routing socket: Permission denied\n").is_err());
         }
-    }
-
-    #[test]
-    fn deletion_distinguishes_absence_from_failure() {
+        let absent = "route: writing to routing socket: not in table\n";
+        let denied = "route: writing to routing socket: Permission denied\n";
         for success in [true, false] {
-            let absent = "route: writing to routing socket: not in table\n";
             assert!(route_result("delete", success, DELETE_STDOUT, absent).is_ok());
-            assert!(
-                route_result(
-                    "delete",
-                    success,
-                    "not in table",
-                    "route: writing to routing socket: Permission denied\n"
-                )
-                .is_err()
-            );
+            assert!(route_result("delete", success, "not in table", denied).is_err());
             assert_eq!(route_result("delete", success, "", "").is_ok(), success);
-        }
-    }
-
-    #[test]
-    fn route_install_changes_only_an_existing_host_and_verifies_the_result() {
-        for success in [true, false] {
             for (stderr, changed, ok) in [
                 ("route: writing to routing socket: File exists\n", true, true),
-                ("route: writing to routing socket: Permission denied\n", false, false),
+                (denied, false, false),
                 ("", false, success),
             ] {
                 for owned in [true, false] {
                     let mut ops = Vec::new();
-                    let result = install_route(
+                    let res = install_route(
                         |op| {
                             ops.push(op.to_owned());
                             if op == "add" {
@@ -583,7 +500,7 @@ mod tests {
                         },
                         || Ok(owned),
                     );
-                    assert_eq!(result.is_ok(), ok && owned);
+                    assert_eq!(res.is_ok(), ok && owned);
                     assert_eq!(ops, if changed { &["add", "change"][..] } else { &["add"] });
                 }
             }
@@ -591,25 +508,11 @@ mod tests {
     }
 
     #[test]
-    fn networks_and_prefixes() {
-        let n = |s: &str| network(s.parse().unwrap()).to_string();
-        assert_eq!(n("10.77.0.5/16"), "10.77.0.0/16");
-        assert_eq!(n("10.77.0.5/0"), "0.0.0.0/0");
-        assert_eq!(n("10.77.0.5/32"), "10.77.0.5/32");
-        assert_eq!(n("fd00::1:2/112"), "fd00::1:0/112");
-        assert_eq!(n("fd00::1:2/64"), "fd00::/64");
+    fn prefixes_and_interface_lookup() {
         assert_eq!(prefix_len("255.255.0.0".parse().unwrap()), 16);
         assert_eq!(prefix_len("ffff:ffff::".parse().unwrap()), 32);
-    }
-
-    #[test]
-    fn missing_interface_is_not_found() {
         assert_eq!(link_index("warren-test-none"), None);
         assert_eq!(real("warren-test-none").unwrap_err().raw_os_error(), Some(libc::ENODEV));
-    }
-
-    #[test]
-    fn network_state_requires_the_matching_kernel_index() {
         let index = if_index("lo0").unwrap();
         let state = read_network_state("lo0", index).unwrap();
         assert!(state.up && state.mtu > 0);
@@ -619,87 +522,55 @@ mod tests {
     }
 
     #[test]
-    fn route_table_rejects_failed_and_headerless_dumps() {
+    fn route_table_parsing_and_ownership() {
         let header = "Destination Gateway Flags Netif Expire";
         let denied = "netstat: sysctl: net.route.0.0.dump estimate: Operation not permitted\n";
         for stdout in ["Routing tables\n", header] {
-            let result = RouteTable::parse(true, stdout, denied);
-            assert!(matches!(result, Err(error) if error.to_string() == denied.trim_end()));
+            assert!(matches!(RouteTable::parse(true, stdout, denied), Err(e) if e.to_string() == denied.trim_end()));
         }
         for stdout in ["Routing tables\n", "Destination Gateway Flags Expire", "Destination Gateway Netif"] {
-            let result = RouteTable::parse(true, stdout, "");
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+            assert!(matches!(RouteTable::parse(true, stdout, ""), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         }
         assert!(RouteTable::parse(false, header, "").is_err());
-        assert_eq!(RouteTable::parse(true, header, "").unwrap().static_hosts::<IpAddr>().count(), 0);
-    }
+        assert_eq!(RouteTable::parse(true, header, "").unwrap().static_routes(true).count(), 0);
 
-    #[test]
-    fn only_unscoped_static_host_routes_pin_peer_traffic() {
-        let table = "Routing tables
-
-        Internet:
-        Destination Gateway Flags Netif Expire
-        10.77/16 link#28 USc utun0
-        10.77.0.2 link#28 UHS utun0
-        10.77.0.3 link#29 UHS utun1 60
-        10.77.0.4 link#28 UHIS utun0
-        10.77.0.5 link#28 UH utun0";
-        let table = RouteTable::parse(true, table, "").unwrap();
-        assert_eq!(
-            table.static_hosts::<Ipv4Addr>().collect::<Vec<_>>(),
-            [(Ipv4Addr::new(10, 77, 0, 2), "utun0"), (Ipv4Addr::new(10, 77, 0, 3), "utun1")]
-        );
-    }
-
-    #[test]
-    fn withdrawal_requires_the_exact_host_on_the_verified_index() {
         let index = if_index("lo0").unwrap();
-        let peer = "192.0.2.3".parse().unwrap();
+        let peer: AllowedIp = "192.0.2.3/32".parse().unwrap();
         // macOS 10.14 reports reference and use counts before the interface.
-        let owned = "Destination Gateway Flags Refs Use Netif Expire
-        192.0.2.3 link#1 UHS 0 42 lo0";
-        let owned = RouteTable::parse(true, owned, "").unwrap();
-        assert!(owns_host_route(&owned, peer, index));
-        assert!(!owns_host_route(&owned, peer, u32::MAX));
+        let owned = RouteTable::parse(
+            true,
+            "Destination Gateway Flags Refs Use Netif Expire\n192.0.2.3 link#1 UHS 0 42 lo0",
+            "",
+        )
+        .unwrap();
+        assert!(owns_route(&owned, peer, index) && !owns_route(&owned, peer, u32::MAX));
 
-        let replaced = "Destination Gateway Flags Refs Use Netif Expire
-        192.0.2/24 link#1 USc 2 10 lo0
-        192.0.2.4 link#1 UHS 0 21 lo0
-        192.0.2.3 link#1 UHIS 0 35 lo0
-        192.0.2.3 link#2 UHS 0 0 utun1";
-        let replaced = RouteTable::parse(true, replaced, "").unwrap();
-        assert!(!owns_host_route(&replaced, peer, index));
-    }
+        let replaced = RouteTable::parse(
+            true,
+            "Destination Gateway Flags Refs Use Netif Expire\n\
+             192.0.2/24 link#1 USc 2 10 lo0\n192.0.2.4 link#1 UHS 0 21 lo0\n\
+             192.0.2.3 link#1 UHIS 0 35 lo0\n192.0.2.3 link#2 UHS 0 0 utun1",
+            "",
+        )
+        .unwrap();
+        assert!(!owns_route(&replaced, peer, index));
 
-    #[test]
-    fn abbreviated_netstat_cidrs_and_subnet_route_ownership() {
-        let index = if_index("lo0").unwrap();
-        let table = "Routing tables
-
-        Internet:
-        Destination        Gateway            Flags               Netif Expire
-        default            192.168.2.1        UGScg                 en0
-        10                 link#30            USc                 utun5
-        10/8               link#31            USc                 utun6
-        10.77/16           link#18            USc                 utun0
-        10.77.0.5          link#18            UHS                 utun0
-        10.77.0.6/32       link#18            US                  utun0
-        172.16/12          link#18            USc                 utun0
-        192.168.1          link#18            USc                 utun0
-        192.168.2/24       link#18            US                  utun0
-        192.168.1.128/25   link#18            USc                 utun0
-        192.168.10.0/24    192.168.2.1        UGS                   en0
-        192.168.20/24      link#15            UCS                   en0
-        192.168.30/24      link#18            UScI                utun0
-        224.0.0/4          link#15            UmCS                  en0
-        192.168.99/24      link#1             USc                   lo0";
-        let table = RouteTable::parse(true, table, "").unwrap();
-
-        let parsed: Vec<(String, &str)> = table.static_routes(true).map(|(p, i)| (p.to_string(), i)).collect();
+        let table = RouteTable::parse(
+            true,
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n\
+             default 192.168.2.1 UGScg en0\n10 link#30 USc utun5\n10/8 link#31 USc utun6\n\
+             10.77/16 link#18 USc utun0\n10.77.0.5 link#18 UHS utun0\n10.77.0.6/32 link#18 US utun0\n\
+             172.16/12 link#18 USc utun0\n192.168.1 link#18 USc utun0\n192.168.2/24 link#18 US utun0\n\
+             192.168.1.128/25 link#18 USc utun0\n192.168.10.0/24 192.168.2.1 UGS en0\n\
+             192.168.20/24 link#15 UCS en0\n192.168.30/24 link#18 UScI utun0\n\
+             224.0.0/4 link#15 UmCS en0\n192.168.99/24 link#1 USc lo0",
+            "",
+        )
+        .unwrap();
+        let parsed: Vec<_> = table.static_routes(true).map(|(p, i)| (p.to_string(), i)).collect();
         assert_eq!(
             parsed,
-            vec![
+            [
                 ("10.0.0.0/8".into(), "utun5"),
                 ("10.0.0.0/8".into(), "utun6"),
                 ("10.77.0.0/16".into(), "utun0"),
@@ -712,38 +583,27 @@ mod tests {
                 ("192.168.99.0/24".into(), "lo0"),
             ]
         );
-
-        // Connected overlay network on utun0 (10.77.0.2/16 -> 10.77.0.0/16) is excluded by routes().
         let connected = connected_networks(&["10.77.0.2/16".parse().unwrap()]);
-        let mut utun0_routes = BTreeMap::new();
-        collect_interface_routes(&table, true, "utun0", &connected, &mut utun0_routes);
-        let keys: Vec<String> = utun0_routes.keys().map(ToString::to_string).collect();
+        let mut utun0 = BTreeMap::new();
+        collect_interface_routes(&table, true, "utun0", &connected, &mut utun0);
         assert_eq!(
-            keys,
-            vec![
-                "10.77.0.5/32",
-                "10.77.0.6/32",
-                "172.16.0.0/12",
-                "192.168.1.0/24",
-                "192.168.1.128/25",
-                "192.168.2.0/24"
-            ]
+            utun0.keys().map(ToString::to_string).collect::<Vec<_>>(),
+            ["10.77.0.5/32", "10.77.0.6/32", "172.16.0.0/12", "192.168.1.0/24", "192.168.1.128/25", "192.168.2.0/24"]
         );
-
         assert!(owns_route(&table, "192.168.99.0/24".parse().unwrap(), index));
         assert!(owns_route(&table, "192.168.99.42/24".parse().unwrap(), index));
         assert!(!owns_route(&table, "192.168.99.0/24".parse().unwrap(), u32::MAX));
         assert!(!owns_route(&table, "192.168.10.0/24".parse().unwrap(), index));
 
-        // IPv6 static routes parse host and subnet forms.
-        let v6_table = "Destination Gateway Flags Netif Expire
-        default fe80::1%en0 UGcg en0
-        fd00:1::/48 link#18 USc utun0
-        fd00::5 link#18 UHS utun0
-        fe80::%utun0/64 link#18 UScI utun0";
-        let v6_table = RouteTable::parse(true, v6_table, "").unwrap();
-        let v6_parsed: Vec<(String, &str)> = v6_table.static_routes(false).map(|(p, i)| (p.to_string(), i)).collect();
-        assert_eq!(v6_parsed, vec![("fd00:1::/48".into(), "utun0"), ("fd00::5/128".into(), "utun0")]);
+        let v6 = RouteTable::parse(
+            true,
+            "Destination Gateway Flags Netif Expire\ndefault fe80::1%en0 UGcg en0\n\
+             fd00:1::/48 link#18 USc utun0\nfd00::5 link#18 UHS utun0\nfe80::%utun0/64 link#18 UScI utun0",
+            "",
+        )
+        .unwrap();
+        let v6_parsed: Vec<_> = v6.static_routes(false).map(|(p, i)| (p.to_string(), i)).collect();
+        assert_eq!(v6_parsed, [("fd00:1::/48".into(), "utun0"), ("fd00::5/128".into(), "utun0")]);
     }
 
     #[test]

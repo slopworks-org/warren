@@ -206,6 +206,23 @@ fn required_name(name: &str, kind: &str) -> ApiResult<String> {
     crate::agent_api::clean_name(name).ok_or_else(|| ApiError::bad(format!("give the {kind} a name")))
 }
 
+fn ok() -> axum::Json<serde_json::Value> {
+    axum::Json(json!({ "ok": true }))
+}
+
+fn format_enabled_details(head: &str, label: &str, enabled: bool) -> String {
+    let mut details = head.to_string();
+    if !label.is_empty() {
+        details.push_str(" (");
+        details.push_str(label);
+        details.push(')');
+    }
+    if !enabled {
+        details.push_str(" [disabled]");
+    }
+    details
+}
+
 /// The authenticated actor and origin of an audited admin mutation.
 struct Caller {
     auth: Auth,

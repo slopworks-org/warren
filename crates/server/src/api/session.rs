@@ -1,7 +1,7 @@
 //! Sign-in, sign-out, first-run setup and invite registration.
 
 use super::{
-    ApiError, ApiResult, CodeReq, Ip, JsonResult, PendingAuth, SESSION_COOKIE, ServerState, cookie, rebuild,
+    ApiError, ApiResult, CodeReq, Ip, JsonResult, PendingAuth, SESSION_COOKIE, ServerState, cookie, ok, rebuild,
     session_cookie, valid_username,
 };
 use crate::auth::{hash_async, password_ok, totp_verify, verify_async};
@@ -126,7 +126,7 @@ pub async fn totp(State(state): ServerState, ip: Ip, headers: HeaderMap, Json(re
     state.db.pass_mfa(&session.id)?;
     state.limits.login_user.reset(&key);
     state.audit(Some(&user), &ip, "auth.totp", &format!("user:{}", user.id), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 fn cleared_cookie() -> Response {
@@ -185,7 +185,7 @@ pub async fn setup(State(state): ServerState, ip: Ip, Json(req): Json<SetupReq>)
     *state.setup_token.lock().unwrap_or_else(PoisonError::into_inner) = None;
     rebuild(&state)?;
     state.audit(Some(&user), &ip, "user.create", &format!("user:{}", user.id), "first administrator (setup link)");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 #[derive(Deserialize)]
@@ -211,5 +211,5 @@ pub async fn register(State(state): ServerState, ip: Ip, Json(req): Json<Registe
         .ok_or_else(|| ApiError::bad("this invite is invalid, used or expired"))?;
     rebuild(&state)?;
     state.audit(Some(&user), &ip, "user.register", &format!("user:{}", user.id), &format!("role {}", user.role));
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }

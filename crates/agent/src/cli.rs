@@ -1,6 +1,6 @@
 //! Command-line parsing, by hand to keep the binary small.
 
-use crate::dns::DnsListenSetting;
+use crate::dns::DnsListen;
 use crate::error::{Error, Result};
 use crate::state::{DEFAULT_CONFIG_DIR, DEFAULT_INTERFACE, DEFAULT_RUN_DIR, Paths};
 use std::path::PathBuf;
@@ -73,7 +73,7 @@ pub struct UpOptions {
     pub fwmark: Option<u32>,
     pub accept_dns: Option<bool>,
     pub dns_manage_os: Option<bool>,
-    pub dns_listen: Option<DnsListenSetting>,
+    pub dns_listen: Option<DnsListen>,
 }
 
 /// Which subcommand to run.
@@ -85,7 +85,7 @@ pub enum Command {
     Run,
     Status { json: bool },
     Routes { gateway: Option<bool>, accept: Option<bool>, manage_firewall: Option<bool>, fwmark: Option<u32> },
-    Dns { accept: Option<bool>, manage_os: Option<bool>, listen: Option<DnsListenSetting> },
+    Dns { accept: Option<bool>, manage_os: Option<bool>, listen: Option<DnsListen> },
     Update { check: bool, remote: Option<bool>, channel: Option<UpdateChannel> },
     Down,
     Version,
@@ -209,97 +209,45 @@ impl Args {
         has_inline: bool,
         mut value: impl FnMut() -> Result<String>,
     ) -> Result<()> {
-        match flag {
-            "--token-stdin" => match &mut self.command {
-                Command::Up(opts) => opts.token_stdin = true,
-                _ => return Err(Error::Usage("--token-stdin is only for `warren up`".into())),
-            },
-            "--json" => match &mut self.command {
-                Command::Status { json } => *json = true,
-                _ => return Err(Error::Usage("--json is only for `warren status`".into())),
-            },
-            "--gateway" => match &mut self.command {
-                Command::Up(opts) => {
-                    if has_inline {
-                        return Err(Error::Usage("--gateway takes no value on `warren up`".into()));
-                    }
-                    opts.gateway = Some(true);
-                }
-                Command::Routes { gateway, .. } => *gateway = Some(parse_on_off("--gateway", &value()?)?),
-                _ => return Err(Error::Usage("--gateway is only for `warren up` or `warren routes`".into())),
-            },
-            "--accept" => match &mut self.command {
-                Command::Routes { accept, .. } | Command::Dns { accept, .. } => {
-                    *accept = Some(parse_on_off("--accept", &value()?)?);
-                }
-                _ => return Err(Error::Usage("--accept is only for `warren routes` or `warren dns`".into())),
-            },
-            "--manage-firewall" => match &mut self.command {
-                Command::Up(opts) => opts.manage_firewall = Some(parse_on_off("--manage-firewall", &value()?)?),
-                Command::Routes { manage_firewall, .. } => {
-                    *manage_firewall = Some(parse_on_off("--manage-firewall", &value()?)?);
-                }
-                _ => {
-                    return Err(Error::Usage("--manage-firewall is only for `warren up` or `warren routes`".into()));
-                }
-            },
-            "--no-manage-firewall" => match &mut self.command {
-                Command::Up(opts) => opts.manage_firewall = Some(false),
-                _ => return Err(Error::Usage("--no-manage-firewall is only for `warren up`".into())),
-            },
-            "--fwmark" => match &mut self.command {
-                Command::Up(opts) => opts.fwmark = Some(crate::routing::parse_fwmark(&value()?)?),
-                Command::Routes { fwmark, .. } => *fwmark = Some(crate::routing::parse_fwmark(&value()?)?),
-                _ => return Err(Error::Usage("--fwmark is only for `warren up` or `warren routes`".into())),
-            },
-            "--manage-os" => match &mut self.command {
-                Command::Dns { manage_os, .. } => *manage_os = Some(parse_on_off("--manage-os", &value()?)?),
-                _ => return Err(Error::Usage("--manage-os is only for `warren dns`".into())),
-            },
-            "--listen" => match &mut self.command {
-                Command::Dns { listen, .. } => {
-                    *listen = Some(DnsListenSetting::from_option(crate::dns::parse_dns_listen(&value()?)?));
-                }
-                _ => return Err(Error::Usage("--listen is only for `warren dns`".into())),
-            },
-            "--dns-manage-os" => match &mut self.command {
-                Command::Up(opts) => opts.dns_manage_os = Some(parse_on_off("--dns-manage-os", &value()?)?),
-                _ => return Err(Error::Usage("--dns-manage-os is only for `warren up`".into())),
-            },
-            "--dns-listen" => match &mut self.command {
-                Command::Up(opts) => {
-                    opts.dns_listen = Some(DnsListenSetting::from_option(crate::dns::parse_dns_listen(&value()?)?));
-                }
-                _ => return Err(Error::Usage("--dns-listen is only for `warren up`".into())),
-            },
-            "--no-accept-routes" => match &mut self.command {
-                Command::Up(opts) => opts.accept_routes = Some(false),
-                _ => return Err(Error::Usage("--no-accept-routes is only for `warren up`".into())),
-            },
-            "--no-accept-dns" => match &mut self.command {
-                Command::Up(opts) => opts.accept_dns = Some(false),
-                _ => return Err(Error::Usage("--no-accept-dns is only for `warren up`".into())),
-            },
-            "--check" if !has_inline => match &mut self.command {
-                Command::Update { check, remote: None, .. } => *check = true,
-                _ => return Err(Error::Usage("--check is only for `warren update` without --remote".into())),
-            },
-            "--channel" => match &mut self.command {
-                Command::Update { channel, .. } => {
-                    *channel = Some(
-                        UpdateChannel::parse(&value()?)
-                            .ok_or_else(|| Error::Usage("--channel needs release or main".into()))?,
-                    );
-                }
-                _ => return Err(Error::Usage("--channel is only for `warren update`".into())),
-            },
-            "--remote" => match &mut self.command {
-                Command::Update { check: false, remote, .. } => {
-                    *remote = Some(parse_on_off("--remote", &value()?)?);
-                }
-                _ => return Err(Error::Usage("--remote is only for `warren update` without --check".into())),
-            },
-            _ => return Err(Error::Usage(format!("unknown option {flag:?}"))),
+        match (&mut self.command, flag) {
+            (Command::Up(o), "--token-stdin") => o.token_stdin = true,
+            (Command::Status { json }, "--json") => *json = true,
+            (Command::Up(o), "--gateway") if !has_inline => o.gateway = Some(true),
+            (Command::Routes { gateway, .. }, "--gateway") => *gateway = Some(parse_on_off(flag, &value()?)?),
+            (Command::Routes { accept, .. } | Command::Dns { accept, .. }, "--accept") => {
+                *accept = Some(parse_on_off(flag, &value()?)?);
+            }
+            (
+                Command::Up(UpOptions { manage_firewall, .. }) | Command::Routes { manage_firewall, .. },
+                "--manage-firewall",
+            ) => {
+                *manage_firewall = Some(parse_on_off(flag, &value()?)?);
+            }
+            (Command::Up(o), "--no-manage-firewall") => o.manage_firewall = Some(false),
+            (Command::Up(UpOptions { fwmark, .. }) | Command::Routes { fwmark, .. }, "--fwmark") => {
+                *fwmark = Some(crate::routing::parse_fwmark(&value()?)?);
+            }
+            (Command::Dns { manage_os, .. }, "--manage-os")
+            | (Command::Up(UpOptions { dns_manage_os: manage_os, .. }), "--dns-manage-os") => {
+                *manage_os = Some(parse_on_off(flag, &value()?)?);
+            }
+            (Command::Dns { listen, .. }, "--listen")
+            | (Command::Up(UpOptions { dns_listen: listen, .. }), "--dns-listen") => {
+                *listen = Some(crate::dns::parse_dns_listen(&value()?)?);
+            }
+            (Command::Up(o), "--no-accept-routes") => o.accept_routes = Some(false),
+            (Command::Up(o), "--no-accept-dns") => o.accept_dns = Some(false),
+            (Command::Update { check, remote: None, .. }, "--check") if !has_inline => *check = true,
+            (Command::Update { channel, .. }, "--channel") => {
+                *channel = Some(
+                    UpdateChannel::parse(&value()?)
+                        .ok_or_else(|| Error::Usage("--channel needs release or main".into()))?,
+                );
+            }
+            (Command::Update { check: false, remote, .. }, "--remote") => {
+                *remote = Some(parse_on_off(flag, &value()?)?);
+            }
+            _ => return Err(Error::Usage(format!("option {flag:?} is unknown or invalid for this command"))),
         }
         Ok(())
     }
@@ -338,7 +286,7 @@ mod tests {
                 fwmark: Some(0x0020_0000),
                 accept_dns: None,
                 dns_manage_os: Some(false),
-                dns_listen: Some(DnsListenSetting::Fixed("127.0.0.1:5355".parse().unwrap())),
+                dns_listen: Some(DnsListen::Fixed("127.0.0.1:5355".parse().unwrap())),
             })
         );
         assert!(parse("up --server https://x --token wrt_a --token-stdin").is_err());
@@ -412,12 +360,12 @@ mod tests {
             Command::Dns {
                 accept: Some(false),
                 manage_os: Some(false),
-                listen: Some(DnsListenSetting::Fixed("127.0.0.1:5355".parse().unwrap())),
+                listen: Some(DnsListen::Fixed("127.0.0.1:5355".parse().unwrap())),
             }
         );
         assert_eq!(
             parse("dns --accept=on --manage-os=on --listen=auto").unwrap().command,
-            Command::Dns { accept: Some(true), manage_os: Some(true), listen: Some(DnsListenSetting::Auto) }
+            Command::Dns { accept: Some(true), manage_os: Some(true), listen: Some(DnsListen::Auto) }
         );
 
         for invalid in [

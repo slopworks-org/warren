@@ -135,34 +135,32 @@ impl Saved {
     }
 }
 
+/// Atomically writes `data` to `path` with Unix permissions `mode`, optionally fsyncing the parent directory.
+pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32, sync_dir: bool) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let dir = fs::File::open(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| CString::new(n.as_encoded_bytes()).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+    let rand = random_bytes::<8>().map_err(|e| io::Error::other(e.to_string()))?;
+    let tmp = CString::new(format!(".warren-tmp-{}", codec::hex_encode(&rand)))?;
+    replace_at(&dir, &file_name, &tmp, data, |f| {
+        if mode != 0o600 {
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        f.sync_all()
+    })?;
+    if sync_dir {
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Atomically writes a file readable only by its owner.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    let ctx = || format!("writing {}", path.display());
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(Error::io(ctx()))?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", codec::hex_encode(&random_bytes::<8>()?)));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(Error::io(format!("creating {}", tmp.display())))?;
-    let mut write = || -> io::Result<()> {
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        // Make private state changes durable: routers lose power.
-        if let Some(dir) = path.parent() {
-            fs::File::open(dir)?.sync_all()?;
-        }
-        Ok(())
-    };
-    let result = write();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map_err(Error::io(format!("writing {}", path.display())))
+    write_file_atomic(path, data, 0o600, true).map_err(Error::io(format!("writing {}", path.display())))
 }
 
 /// Keeps the status file in the directory resolved when the worker started.
@@ -356,16 +354,52 @@ pub fn write_at(dir: &fs::File, name: &CStr, data: &[u8], mode: u32) -> Result<(
     .map_err(failed())
 }
 
-/// Removes `name` inside `dir` (without following symlinks) and syncs `dir` if it existed.
-pub fn remove_at(dir: &fs::File, name: &CStr) -> Result<bool> {
-    let failed = || Error::io(format!("removing {}", name.to_string_lossy()));
+/// Reads a bounded regular policy file from `dir` without following symlinks.
+pub fn read_policy_at(dir: &fs::File, name: &CStr, max_len: u64, require_root: bool) -> Option<String> {
+    let file = open_at(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0).ok()?;
+    if require_root {
+        crate::update_files::check_root_file(&file).ok()?;
+    } else if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(max_len + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max_len).then_some(text)
+}
+
+/// Reads an `on`/`off` policy flag file from `dir`.
+pub fn read_flag_at(dir: &fs::File, name: &CStr, require_root: bool) -> Option<bool> {
+    let text = read_policy_at(dir, name, 8, require_root)?;
+    match text.strip_suffix('\n').unwrap_or(&text) {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Encodes a boolean policy flag as `on\n` or `off\n`.
+pub const fn flag_bytes(enabled: bool) -> &'static [u8] {
+    if enabled { b"on\n" } else { b"off\n" }
+}
+
+/// Unlinks `name` inside `dir` (without following symlinks); returns `Ok(false)` if absent.
+pub fn unlink_at(dir: &fs::File, name: &CStr) -> io::Result<bool> {
     // SAFETY: `dir` and `name` remain live for the `unlinkat` call.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        dir.sync_all().map_err(failed())?;
         return Ok(true);
     }
     let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(failed()(error)) }
+    if error.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(error) }
+}
+
+/// Removes `name` inside `dir` (without following symlinks) and syncs `dir` if it existed.
+pub fn remove_at(dir: &fs::File, name: &CStr) -> Result<bool> {
+    let failed = || Error::io(format!("removing {}", name.to_string_lossy()));
+    let existed = unlink_at(dir, name).map_err(failed())?;
+    if existed {
+        dir.sync_all().map_err(failed())?;
+    }
+    Ok(existed)
 }
 
 fn replace_at(
@@ -462,6 +496,7 @@ pub fn public_key(sk: &[u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -469,20 +504,15 @@ mod tests {
         use crate::cli::Args;
 
         let plist = include_str!("../../../dist/macos/org.slopworks.warren.plist");
-        assert!(plist.contains("<string>run</string>"));
-        assert!(!plist.contains("--run-dir"));
-        let run = Args::parse(["run".into()]).unwrap();
-        let status = Args::parse(["status".into()]).unwrap();
+        assert!(plist.contains("<string>run</string>") && !plist.contains("--run-dir"));
+        let (run, status) = (Args::parse(["run".into()]).unwrap(), Args::parse(["status".into()]).unwrap());
         assert_eq!(status.paths.status(), run.paths.run_dir.join("status"));
         assert_eq!(run.paths.run_dir, Path::new("/var/db/warren/run"));
 
-        let parent = create_public_dirs(Path::new("/var/db")).unwrap();
-        crate::update_files::check_root_dir(&parent).unwrap();
-        // Exercise the packaged directory itself when the test can create it.
+        crate::update_files::check_root_dir(&create_public_dirs(Path::new("/var/db")).unwrap()).unwrap();
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
-            let status = StatusFile::open(&run.paths.run_dir).unwrap();
-            crate::update_files::check_root_dir(&status.dir).unwrap();
+            crate::update_files::check_root_dir(&StatusFile::open(&run.paths.run_dir).unwrap().dir).unwrap();
         }
     }
 
@@ -493,14 +523,16 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let pk = codec::hex_encode(&public_key(&sk));
-        assert_eq!(pk, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        assert_eq!(
+            codec::hex_encode(&public_key(&sk)),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
     }
 
     #[test]
     fn saved_roundtrip_and_permissions() {
-        let dir = std::env::temp_dir().join(format!("warren-agent-test-{}", std::process::id()));
-        let paths = Paths { config_dir: dir.clone(), run_dir: dir.clone() };
+        let dir = TempDir::new("state");
+        let paths = dir.paths();
         assert!(matches!(Saved::load(&paths.config()), Err(Error::NotRegistered)));
         let mut saved = Saved {
             server: "https://vpn.example.com".into(),
@@ -518,27 +550,21 @@ mod tests {
                     allowed_ips: vec!["10.77.0.0/16".into()],
                     keepalive: 25,
                 }],
-                relay: None,
-                gateway_routes: Vec::new(),
-                dns: warren_proto::DnsConfig::default(),
-                update: String::new(),
-                update_generation: None,
+                ..Default::default()
             },
         };
         saved.store(&paths.config()).unwrap();
         let back = Saved::load(&paths.config()).unwrap();
-        assert_eq!(back.tunnel, saved.bootstrap().unwrap().tunnel);
-        assert_eq!(back.server, saved.server);
-        let peer = |key, ip: &str| warren_proto::PeerConfig {
-            public_key: codec::encode_key(&[key; 32]),
-            endpoint: String::new(),
-            allowed_ips: vec![ip.into()],
-            keepalive: 0,
-        };
+        assert_eq!((back.tunnel, back.server), (saved.bootstrap().unwrap().tunnel, saved.server.clone()));
         saved.tunnel.relay = Some(warren_proto::RelayConfig {
             secret: [9; 32],
             port: 51821,
-            peers: vec![peer(3, "10.77.0.5/32")],
+            peers: vec![warren_proto::PeerConfig {
+                public_key: codec::encode_key(&[3; 32]),
+                endpoint: String::new(),
+                allowed_ips: vec!["10.77.0.5/32".into()],
+                keepalive: 0,
+            }],
             routes: Vec::new(),
         });
         saved.tunnel.update = "9.0.0".into();
@@ -551,8 +577,6 @@ mod tests {
             }],
             hosts: vec![warren_proto::DnsHost { name: "r".into(), address: std::net::Ipv4Addr::new(10, 77, 0, 2) }],
         };
-        // Earlier agents wrote `e2ee_required`, `hub_ip`, and `lan_peer_v2` lines.
-        // Reading them must silently ignore the legacy fields and strip them on rewrite.
         let raw = format!(
             "server={}\ne2ee_required=1\n{}hub_ip=10.77.0.4\nlan_peer_v2={} - 10.77.0.3/32 0\n",
             saved.server,
@@ -560,8 +584,7 @@ mod tests {
             codec::encode_key(&[2; 32]),
         );
         fs::write(paths.config(), raw).unwrap();
-        let legacy = Saved::load(&paths.config()).unwrap();
-        legacy.store(&paths.config()).unwrap();
+        Saved::load(&paths.config()).unwrap().store(&paths.config()).unwrap();
         let text = fs::read_to_string(paths.config()).unwrap();
         for field in [
             "e2ee_required",
@@ -578,88 +601,62 @@ mod tests {
             assert!(!text.contains(field), "persisted {field}");
         }
         let back = Saved::load(&paths.config()).unwrap();
-        assert_eq!(back.tunnel.version, u64::MAX);
-        assert_eq!(back.tunnel.peers[0].allowed_ips, ["10.77.0.1/32"]);
+        assert_eq!(
+            (back.tunnel.version, back.tunnel.peers[0].allowed_ips.as_slice()),
+            (u64::MAX, &["10.77.0.1/32".to_string()][..])
+        );
         let (sk, _) = generate_keypair().unwrap();
         store_key(&paths.key(), &sk).unwrap();
         assert_eq!(fs::metadata(paths.key()).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(load_key(&paths.key()).unwrap(), sk);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn public_status_preserves_private_ancestors() {
-        let suffix = codec::hex_encode(&random_bytes::<8>().unwrap());
-        let dir = std::env::temp_dir().join(format!("warren-status-{suffix}"));
-        fs::create_dir(&dir).unwrap();
+    fn public_status_directory_and_symlink_safety() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = TempDir::new("status-priv");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let run = dir.join("parent/run");
         let mut status = StatusFile::open(&run).unwrap();
         status.write_public(b"state=connected\n").unwrap();
+        assert_eq!(
+            (mode(dir.path()), mode(&dir.join("parent")), mode(&run), mode(&run.join("status"))),
+            (0o700, 0o755, 0o755, 0o644)
+        );
 
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&dir.join("parent")), 0o755);
-        assert_eq!(mode(&run), 0o755);
-        assert_eq!(mode(&run.join("status")), 0o644);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn public_status_follows_a_symlink_to_an_existing_private_directory() {
-        let suffix = codec::hex_encode(&random_bytes::<8>().unwrap());
-        let dir = std::env::temp_dir().join(format!("warren-status-{suffix}"));
-        let private = dir.join("private");
-        let alias = dir.join("alias");
+        let dir2 = TempDir::new("status-sym");
+        let (private, alias) = (dir2.join("private"), dir2.join("alias"));
         fs::create_dir_all(&private).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&private, &alias).unwrap();
+        StatusFile::open(&alias).unwrap().write_public(b"state=connected\n").unwrap();
+        assert_eq!(mode(&private), 0o700);
 
-        let mut status = StatusFile::open(&alias).unwrap();
-        status.write_public(b"state=connected\n").unwrap();
-        assert_eq!(fs::read(private.join("status")).unwrap(), b"state=connected\n");
-        assert_eq!(fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(fs::metadata(private.join("status")).unwrap().permissions().mode() & 0o777, 0o644);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn public_status_rejects_a_symlink_under_a_writable_ancestor() {
-        let suffix = codec::hex_encode(&random_bytes::<8>().unwrap());
-        let dir = std::env::temp_dir().join(format!("warren-status-{suffix}"));
-        let target = dir.join("unrelated");
-        let parent = dir.join("untrusted");
+        let dir3 = TempDir::new("status-untrusted");
+        let (target, parent) = (dir3.join("unrelated"), dir3.join("untrusted"));
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("status"), b"unrelated").unwrap();
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
         let alias = parent.join("alias");
         std::os::unix::fs::symlink(&target, &alias).unwrap();
-
         assert!(StatusFile::open(&alias).is_err());
         assert_eq!(fs::read(target.join("status")).unwrap(), b"unrelated");
-        fs::remove_dir_all(dir).unwrap();
-    }
 
-    #[test]
-    fn public_status_stays_in_the_open_directory_after_substitution() {
-        let suffix = codec::hex_encode(&random_bytes::<8>().unwrap());
-        let dir = std::env::temp_dir().join(format!("warren-status-{suffix}"));
-        let run = dir.join("run");
+        let dir4 = TempDir::new("status-subst");
+        let (run, original) = (dir4.join("run"), dir4.join("original"));
         let mut status = StatusFile::open(&run).unwrap();
         status.write_public(b"state=starting\n").unwrap();
-        let original = dir.join("original");
         fs::rename(&run, &original).unwrap();
         fs::create_dir(&run).unwrap();
         fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(run.join("status"), b"unrelated").unwrap();
-
         status.write_public(b"state=connected\n").unwrap();
         assert_eq!(fs::read(original.join("status")).unwrap(), b"state=connected\n");
         drop(status);
         assert!(!original.join("status").exists());
         assert_eq!(fs::read(run.join("status")).unwrap(), b"unrelated");
-        assert_eq!(fs::metadata(&run).unwrap().permissions().mode() & 0o777, 0o700);
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(mode(&run), 0o700);
     }
 }

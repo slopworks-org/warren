@@ -1,24 +1,28 @@
 //! OS-specific split-DNS integration and residual cleanup.
 
 use crate::error::{Error, Result};
+use crate::state::write_file_atomic;
 use std::collections::BTreeSet;
 #[cfg(any(target_os = "linux", test))]
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs;
 #[cfg(any(target_os = "linux", test))]
-use std::io::Read as _;
-use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::io;
+#[cfg(any(target_os = "linux", test))]
+use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(any(target_os = "linux", test))]
-use std::path::Component;
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(any(target_os = "macos", test))]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
+use warren_proto::DnsConfig;
 #[cfg(any(target_os = "linux", test))]
 use warren_proto::DnsHost;
 use warren_proto::dns::normalize_dns_domain;
-use warren_proto::{DnsConfig, codec};
 
 /// First line written to every Warren-managed resolver configuration file.
 pub const MARKER: &str = "# Managed by warren — do not edit";
@@ -69,13 +73,14 @@ pub fn detect_backend() -> BackendKind {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(conf_paths) = detect_openwrt_dnsmasq_paths() {
-            return BackendKind::OpenWrtDnsmasq(conf_paths);
+        let conf_paths = openwrt_dnsmasq_paths(Path::new("/"), false);
+        if !conf_paths.is_empty() {
+            BackendKind::OpenWrtDnsmasq(conf_paths)
+        } else if resolvectl_available() {
+            BackendKind::SystemdResolved
+        } else {
+            BackendKind::HostsFallback
         }
-        if resolvectl_available() {
-            return BackendKind::SystemdResolved;
-        }
-        BackendKind::HostsFallback
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -86,20 +91,14 @@ pub fn detect_backend() -> BackendKind {
 /// Returns ordered local UDP bind addresses preferred for `backend`.
 #[must_use]
 pub fn preferred_listen_addrs(backend: &BackendKind) -> Vec<SocketAddrV4> {
+    let ephemeral = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     match backend {
-        #[cfg(target_os = "macos")]
-        BackendKind::MacosResolver => vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
-        #[cfg(target_os = "linux")]
-        BackendKind::OpenWrtDnsmasq(_) => vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
         #[cfg(target_os = "linux")]
         BackendKind::SystemdResolved | BackendKind::HostsFallback => {
-            vec![SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 100), 53), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)]
+            vec![SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 100), 53), ephemeral]
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        BackendKind::HostsFallback => vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
-        BackendKind::StubOnly => {
-            vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)]
-        }
+        BackendKind::StubOnly => vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355), ephemeral],
+        _ => vec![ephemeral],
     }
 }
 
@@ -108,50 +107,25 @@ fn is_safe_zone(zone: &str) -> bool {
 }
 
 fn collect_zones(cfg: &DnsConfig) -> Vec<String> {
-    let mut zones = BTreeSet::new();
-    if let Some(domain) = &cfg.domain
-        && is_safe_zone(domain)
-    {
-        zones.insert(domain.clone());
-    }
-    for rule in &cfg.rules {
-        if is_safe_zone(&rule.domain) {
-            zones.insert(rule.domain.clone());
-        }
-    }
-    zones.into_iter().collect()
+    cfg.domain
+        .iter()
+        .chain(cfg.rules.iter().map(|r| &r.domain))
+        .filter(|z| is_safe_zone(z))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn has_warren_marker(content: &str) -> bool {
     content.lines().next() == Some(MARKER)
 }
 
-fn write_atomic_public(path: &Path, data: &[u8]) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-    let suffix = crate::state::random_bytes::<8>().map_or_else(|_| "0000".to_string(), |b| codec::hex_encode(&b));
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("warren");
-    let tmp = parent.join(format!(".{name}.tmp-{suffix}"));
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)?;
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(data)?;
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn write_hosts_file(path: &Path, data: &[u8]) -> io::Result<()> {
-    match write_atomic_public(path, data) {
-        Ok(()) => Ok(()),
+    match write_file_atomic(path, data, 0o644, false) {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EXDEV)) => {
-            // Bind-mounted /etc/hosts (e.g., Docker containers or `ip netns exec`)
-            // cannot be atomically replaced via rename; overwrite in place without following symlinks.
+            // Bind-mounted /etc/hosts (Docker / ip netns) cannot be atomically replaced via rename.
             let mut file = OpenOptions::new()
                 .write(true)
                 .truncate(true)
@@ -162,7 +136,7 @@ fn write_hosts_file(path: &Path, data: &[u8]) -> io::Result<()> {
             file.write_all(data)?;
             file.sync_all()
         }
-        Err(e) => Err(e),
+        res => res,
     }
 }
 
@@ -198,8 +172,7 @@ impl OsDns {
             #[cfg(target_os = "linux")]
             BackendKind::OpenWrtDnsmasq(conf_paths) => {
                 let _ = iface;
-                let changed = reconcile_openwrt_files(conf_paths, listen, &zones)?;
-                if changed {
+                if reconcile_openwrt_files(conf_paths, listen, &zones)? {
                     reload_openwrt_dnsmasq();
                 }
                 Ok(ApplyReport { backend: "openwrt-dnsmasq", conflicted_zones: BTreeSet::new() })
@@ -220,21 +193,21 @@ impl OsDns {
             BackendKind::HostsFallback => {
                 let _ = (iface, listen);
                 #[cfg(target_os = "linux")]
+                let backend = match reconcile_hosts_file(Path::new(LINUX_HOSTS_PATH), cfg.domain.as_deref(), &cfg.hosts)
                 {
-                    let has_hosts = cfg.domain.is_some() && !cfg.hosts.is_empty();
-                    if let Err(e) = reconcile_hosts_file(Path::new(LINUX_HOSTS_PATH), cfg.domain.as_deref(), &cfg.hosts)
-                    {
+                    Ok(_) if cfg.domain.is_some() && !cfg.hosts.is_empty() => "hosts-only",
+                    Ok(_) => "stub-only",
+                    Err(e) => {
                         crate::log!(Warn, "cannot update /etc/hosts for internal DNS names", error = e);
-                        return Ok(ApplyReport { backend: "stub-only", conflicted_zones: BTreeSet::new() });
+                        "stub-only"
                     }
-                    let backend = if has_hosts { "hosts-only" } else { "stub-only" };
-                    Ok(ApplyReport { backend, conflicted_zones: BTreeSet::new() })
-                }
+                };
                 #[cfg(not(target_os = "linux"))]
-                {
+                let backend = {
                     let _ = cfg;
-                    Ok(ApplyReport { backend: "stub-only", conflicted_zones: BTreeSet::new() })
-                }
+                    "stub-only"
+                };
+                Ok(ApplyReport { backend, conflicted_zones: BTreeSet::new() })
             }
             BackendKind::StubOnly => {
                 let _ = (iface, listen, zones);
@@ -247,47 +220,38 @@ impl OsDns {
     pub fn teardown(&mut self, iface: Option<&str>) {
         match &self.backend {
             #[cfg(target_os = "macos")]
-            BackendKind::MacosResolver => {
-                let _ = iface;
-                cleanup_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR));
-            }
+            BackendKind::MacosResolver => prune_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), &BTreeSet::new()),
             #[cfg(target_os = "linux")]
             BackendKind::OpenWrtDnsmasq(conf_paths) => {
-                let _ = iface;
                 if remove_openwrt_files(conf_paths) {
                     reload_openwrt_dnsmasq();
                 }
             }
             #[cfg(target_os = "linux")]
             BackendKind::SystemdResolved => {
-                let target = self.last_resolved.take().map(|(i, _, _)| i).or_else(|| iface.map(str::to_string));
-                if let Some(target_iface) = target {
-                    revert_systemd_resolved(&target_iface);
+                if let Some(target) = self.last_resolved.take().map(|(i, _, _)| i).or_else(|| iface.map(str::to_string))
+                {
+                    revert_systemd_resolved(&target);
                 }
             }
             #[cfg(not(target_os = "macos"))]
             BackendKind::HostsFallback => {
-                let _ = iface;
                 #[cfg(target_os = "linux")]
                 cleanup_hosts_file(Path::new(LINUX_HOSTS_PATH));
             }
-            BackendKind::StubOnly => {
-                let _ = iface;
-            }
+            BackendKind::StubOnly => {}
         }
+        let _ = iface;
     }
 }
 
 /// Removes any leftover Warren-managed OS DNS state after a crash or on `warren down`.
 pub fn cleanup_residual(iface: Option<&str>) {
     #[cfg(target_os = "macos")]
-    {
-        let _ = iface;
-        cleanup_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR));
-    }
+    prune_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), &BTreeSet::new());
     #[cfg(target_os = "linux")]
     {
-        if cleanup_openwrt_residual_under(Path::new("/")) {
+        if remove_openwrt_files(&openwrt_dnsmasq_paths(Path::new("/"), true)) {
             reload_openwrt_dnsmasq();
         }
         if let Some(iface) = iface
@@ -297,9 +261,24 @@ pub fn cleanup_residual(iface: Option<&str>) {
         }
         cleanup_hosts_file(Path::new(LINUX_HOSTS_PATH));
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = iface;
+    let _ = iface;
+}
+
+enum ManagedFile {
+    Missing,
+    Unmanaged,
+    Managed(String),
+}
+
+fn inspect_managed_file(path: &Path) -> io::Result<ManagedFile> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Ok(ManagedFile::Unmanaged),
+        Ok(_) => {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            Ok(if has_warren_marker(&content) { ManagedFile::Managed(content) } else { ManagedFile::Unmanaged })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ManagedFile::Missing),
+        Err(e) => Err(e),
     }
 }
 
@@ -308,8 +287,16 @@ pub fn cleanup_residual(iface: Option<&str>) {
 // ---------------------------------------------------------------------------
 
 #[cfg(any(target_os = "macos", test))]
-fn render_macos_resolver(listen: SocketAddrV4) -> String {
-    format!("{MARKER}\nnameserver {}\nport {}\n", listen.ip(), listen.port())
+fn prune_macos_resolver_dir(dir: &Path, keep: &BTreeSet<&str>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(|n| n.starts_with('.') || keep.contains(n)) {
+            continue;
+        }
+        if matches!(inspect_managed_file(&entry.path()), Ok(ManagedFile::Managed(_))) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -319,68 +306,25 @@ fn reconcile_macos_resolver_dir(dir: &Path, listen: SocketAddrV4, zones: &[Strin
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
             .map_err(Error::io(format!("setting permissions on {}", dir.display())))?;
     }
-    let desired_content = render_macos_resolver(listen);
-    let mut active = BTreeSet::new();
-    let mut conflicts = BTreeSet::new();
+    let desired = format!("{MARKER}\nnameserver {}\nport {}\n", listen.ip(), listen.port());
+    let (mut active, mut conflicts) = (BTreeSet::new(), BTreeSet::new());
 
-    for zone in zones {
-        if !is_safe_zone(zone) {
-            continue;
-        }
+    for zone in zones.iter().filter(|z| is_safe_zone(z)) {
         active.insert(zone.as_str());
         let path = dir.join(zone);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if !meta.is_file() {
-                    conflicts.insert(zone.clone());
-                    continue;
-                }
-                let existing = fs::read_to_string(&path).unwrap_or_default();
-                if !has_warren_marker(&existing) {
-                    conflicts.insert(zone.clone());
-                    continue;
-                }
-                if existing == desired_content {
-                    continue;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io(format!("inspecting {}", path.display()))(e)),
-        }
-        write_atomic_public(&path, desired_content.as_bytes())
-            .map_err(Error::io(format!("writing {}", path.display())))?;
-    }
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else { continue };
-            if name.starts_with('.') || active.contains(name) {
+        match inspect_managed_file(&path).map_err(Error::io(format!("inspecting {}", path.display())))? {
+            ManagedFile::Unmanaged => {
+                conflicts.insert(zone.clone());
                 continue;
             }
-            let path = entry.path();
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-                && fs::read_to_string(&path).is_ok_and(|c| has_warren_marker(&c))
-            {
-                let _ = fs::remove_file(&path);
-            }
+            ManagedFile::Managed(existing) if existing == desired => continue,
+            ManagedFile::Missing | ManagedFile::Managed(_) => {}
         }
+        write_file_atomic(&path, desired.as_bytes(), 0o644, false)
+            .map_err(Error::io(format!("writing {}", path.display())))?;
     }
-
+    prune_macos_resolver_dir(dir, &active);
     Ok(conflicts)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn cleanup_macos_resolver_dir(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-            && fs::read_to_string(&path).is_ok_and(|c| has_warren_marker(&c))
-        {
-            let _ = fs::remove_file(&path);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -391,46 +335,17 @@ fn cleanup_macos_resolver_dir(dir: &Path) {
 const MAX_OPENWRT_CONFIG_BYTES: u64 = 256 * 1024;
 
 #[cfg(any(target_os = "linux", test))]
-fn insert_unique_dir(dirs: &mut BTreeSet<PathBuf>, seen_canonical: &mut BTreeSet<PathBuf>, dir: PathBuf) {
-    if let Ok(canon) = fs::canonicalize(&dir)
-        && !seen_canonical.insert(canon)
-    {
-        return;
+fn insert_unique_dir(dirs: &mut BTreeSet<PathBuf>, seen: &mut BTreeSet<PathBuf>, dir: PathBuf) {
+    if fs::canonicalize(&dir).map_or(true, |c| seen.insert(c)) {
+        dirs.insert(dir);
     }
-    dirs.insert(dir);
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_openwrt_conf_dirs(content: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else { continue };
-        if key.trim() != "conf-dir" {
-            continue;
-        }
-        let trimmed_value = value.trim();
-        let raw_dir = trimmed_value.split_once(',').map_or(trimmed_value, |(dir, _)| dir.trim());
-        if !raw_dir.is_empty() {
-            dirs.push(raw_dir.to_string());
-        }
-    }
-    dirs
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn resolve_openwrt_abs_dir(root: &Path, raw: &str) -> Option<PathBuf> {
     let rel = raw.strip_prefix('/')?;
     let rel = rel.strip_suffix('/').unwrap_or(rel);
-    if rel.is_empty() {
-        return None;
-    }
-    // Reject `.`, `..`, and empty segments explicitly because `Path::components`
-    // silently drops non-leading `.` segments.
-    if rel.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+    if rel.is_empty() || rel.split('/').any(|s| matches!(s, "" | "." | "..")) {
         return None;
     }
     let rel_path = Path::new(rel);
@@ -442,212 +357,127 @@ fn resolve_openwrt_abs_dir(root: &Path, raw: &str) -> Option<PathBuf> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn read_openwrt_config_nofollow(path: &Path) -> Option<String> {
-    // Reject leaf symlinks (while still permitting intermediate directory symlinks
-    // such as OpenWrt's `/var -> /tmp`) and cap reads to avoid unbounded input.
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return None;
+fn openwrt_dnsmasq_paths(root: &Path, all_tiers: bool) -> Vec<PathBuf> {
+    if !root.join("etc/openwrt_release").is_file() || (!all_tiers && !root.join("etc/init.d/dnsmasq").is_file()) {
+        return Vec::new();
     }
-    let mut content = String::new();
-    file.take(MAX_OPENWRT_CONFIG_BYTES).read_to_string(&mut content).ok()?;
-    Some(content)
-}
+    let (mut dirs, mut seen) = (BTreeSet::new(), BTreeSet::new());
 
-#[cfg(any(target_os = "linux", test))]
-fn collect_openwrt_active_conf_dirs(root: &Path, dirs: &mut BTreeSet<PathBuf>, seen_canonical: &mut BTreeSet<PathBuf>) {
+    // Tier 1: active per-instance configs under /var/etc and /tmp/etc.
     for rel_etc in ["var/etc", "tmp/etc"] {
         let Ok(entries) = fs::read_dir(root.join(rel_etc)) else { continue };
         for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else { continue };
-            let Some(suffix) = name.strip_prefix("dnsmasq.conf.") else { continue };
-            if suffix.is_empty() {
+            if entry.file_name().to_str().is_none_or(|n| n.strip_prefix("dnsmasq.conf.").is_none_or(str::is_empty)) {
                 continue;
             }
             let path = entry.path();
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            let Some(content) = read_openwrt_config_nofollow(&path) else { continue };
-            for raw_dir in parse_openwrt_conf_dirs(&content) {
-                if let Some(dir) = resolve_openwrt_abs_dir(root, &raw_dir) {
-                    insert_unique_dir(dirs, seen_canonical, dir);
+            let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+            else {
+                continue;
+            };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let mut content = String::new();
+            if file.take(MAX_OPENWRT_CONFIG_BYTES).read_to_string(&mut content).is_err() {
+                continue;
+            }
+            for line in content.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                if k.trim() != "conf-dir" {
+                    continue;
+                }
+                let raw_dir = v.trim().split_once(',').map_or(v.trim(), |(d, _)| d.trim());
+                if let Some(dir) = resolve_openwrt_abs_dir(root, raw_dir) {
+                    insert_unique_dir(&mut dirs, &mut seen, dir);
                 }
             }
         }
     }
-}
 
-#[cfg(any(target_os = "linux", test))]
-fn collect_openwrt_instance_dirs(root: &Path, dirs: &mut BTreeSet<PathBuf>, seen_canonical: &mut BTreeSet<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root.join("tmp")) else { return };
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else { continue };
-        let Some(instance) = name.strip_prefix("dnsmasq.").and_then(|s| s.strip_suffix(".d")) else {
-            continue;
-        };
-        if instance.is_empty() {
-            continue;
-        }
-        let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            insert_unique_dir(dirs, seen_canonical, path);
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn detect_openwrt_dnsmasq_paths_under(root: &Path) -> Vec<PathBuf> {
-    if !root.join("etc/openwrt_release").is_file() || !root.join("etc/init.d/dnsmasq").is_file() {
-        return Vec::new();
-    }
-    let mut dirs = BTreeSet::new();
-    let mut seen_canonical = BTreeSet::new();
-
-    // Tier 1: active per-instance configs under /var/etc and /tmp/etc.
-    collect_openwrt_active_conf_dirs(root, &mut dirs, &mut seen_canonical);
     // Tier 2: per-instance drop-in directories under /tmp/dnsmasq.<instance>.d.
-    if dirs.is_empty() {
-        collect_openwrt_instance_dirs(root, &mut dirs, &mut seen_canonical);
-    }
-    // Tier 3: legacy shared drop-in directory.
-    if dirs.is_empty() {
-        let tmp_dir = root.join("tmp/dnsmasq.d");
-        let etc_dir = root.join("etc/dnsmasq.d");
-        if tmp_dir.is_dir() {
-            dirs.insert(tmp_dir);
-        } else if etc_dir.is_dir() {
-            dirs.insert(etc_dir);
+    if (all_tiers || dirs.is_empty())
+        && let Ok(entries) = fs::read_dir(root.join("tmp"))
+    {
+        for entry in entries.flatten() {
+            let ok = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix("dnsmasq.").and_then(|s| s.strip_suffix(".d")))
+                .is_some_and(|s| !s.is_empty());
+            let path = entry.path();
+            if ok && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                insert_unique_dir(&mut dirs, &mut seen, path);
+            }
         }
     }
 
-    dirs.into_iter().map(|dir| dir.join("warren.conf")).collect()
-}
-
-#[cfg(target_os = "linux")]
-fn detect_openwrt_dnsmasq_paths() -> Option<Vec<PathBuf>> {
-    let paths = detect_openwrt_dnsmasq_paths_under(Path::new("/"));
-    (!paths.is_empty()).then_some(paths)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn render_openwrt_dnsmasq(listen: SocketAddrV4, zones: &[String]) -> String {
-    let mut out = format!("{MARKER}\n");
-    for zone in zones {
-        if !is_safe_zone(zone) {
-            continue;
+    // Tier 3: legacy shared drop-in directories.
+    if all_tiers || dirs.is_empty() {
+        for legacy in ["tmp/dnsmasq.d", "etc/dnsmasq.d"] {
+            let dir = root.join(legacy);
+            if dir.is_dir() {
+                insert_unique_dir(&mut dirs, &mut seen, dir);
+                if !all_tiers {
+                    break;
+                }
+            }
         }
-        let _ = writeln!(out, "server=/{zone}/{}#{}", listen.ip(), listen.port());
-        let _ = writeln!(out, "rebind-domain-ok=/{zone}/");
     }
-    out
+
+    dirs.into_iter().map(|d| d.join("warren.conf")).collect()
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn validate_openwrt_target(conf_path: &Path) -> Result<Option<String>> {
-    match fs::symlink_metadata(conf_path) {
-        Ok(meta) => {
-            if !meta.is_file() {
-                return Err(Error::InvalidConfig("existing dnsmasq config is not a regular file"));
-            }
-            let existing = fs::read_to_string(conf_path).unwrap_or_default();
-            if !has_warren_marker(&existing) {
-                return Err(Error::InvalidConfig("existing dnsmasq config is not managed by warren"));
-            }
-            Ok(Some(existing))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io(format!("inspecting {}", conf_path.display()))(e)),
+    match inspect_managed_file(conf_path).map_err(Error::io(format!("inspecting {}", conf_path.display())))? {
+        ManagedFile::Missing => Ok(None),
+        ManagedFile::Managed(existing) => Ok(Some(existing)),
+        ManagedFile::Unmanaged => Err(Error::InvalidConfig("existing dnsmasq config is not managed by warren")),
     }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn reconcile_openwrt_file(conf_path: &Path, listen: SocketAddrV4, zones: &[String]) -> Result<bool> {
-    if zones.is_empty() {
-        return remove_openwrt_file(conf_path);
-    }
-    let desired = render_openwrt_dnsmasq(listen, zones);
-    if let Some(existing) = validate_openwrt_target(conf_path)?
-        && existing == desired
-    {
-        return Ok(false);
-    }
-    write_atomic_public(conf_path, desired.as_bytes())
-        .map_err(Error::io(format!("writing {}", conf_path.display())))?;
-    Ok(true)
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn reconcile_openwrt_files(conf_paths: &[PathBuf], listen: SocketAddrV4, zones: &[String]) -> Result<bool> {
     if zones.is_empty() {
         let mut changed = false;
-        for conf_path in conf_paths {
-            changed |= remove_openwrt_file(conf_path)?;
+        for path in conf_paths {
+            if validate_openwrt_target(path).is_ok_and(|e| e.is_some()) {
+                fs::remove_file(path).map_err(Error::io(format!("removing {}", path.display())))?;
+                changed = true;
+            }
         }
         return Ok(changed);
     }
-    // Pre-validate every target so an unmanaged conflict on one instance does not
-    // leave other instance directories partially updated.
-    for conf_path in conf_paths {
-        validate_openwrt_target(conf_path)?;
+    let mut desired = format!("{MARKER}\n");
+    for zone in zones.iter().filter(|z| is_safe_zone(z)) {
+        let _ = writeln!(desired, "server=/{zone}/{}#{}\nrebind-domain-ok=/{zone}/", listen.ip(), listen.port());
     }
+    // Pre-validate every target so an unmanaged conflict on one instance never leaves others partially updated.
+    let existing: Vec<Option<String>> = conf_paths.iter().map(|p| validate_openwrt_target(p)).collect::<Result<_>>()?;
     let mut changed = false;
-    for conf_path in conf_paths {
-        changed |= reconcile_openwrt_file(conf_path, listen, zones)?;
+    for (path, cur) in conf_paths.iter().zip(existing) {
+        if cur.as_deref() != Some(desired.as_str()) {
+            write_file_atomic(path, desired.as_bytes(), 0o644, false)
+                .map_err(Error::io(format!("writing {}", path.display())))?;
+            changed = true;
+        }
     }
     Ok(changed)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn remove_openwrt_file(conf_path: &Path) -> Result<bool> {
-    let meta = match fs::symlink_metadata(conf_path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(Error::io(format!("inspecting {}", conf_path.display()))(e)),
-    };
-    if !meta.is_file() {
-        return Ok(false);
-    }
-    let existing = fs::read_to_string(conf_path).unwrap_or_default();
-    if !has_warren_marker(&existing) {
-        return Ok(false);
-    }
-    fs::remove_file(conf_path).map_err(Error::io(format!("removing {}", conf_path.display())))?;
-    Ok(true)
-}
-
-#[cfg(any(target_os = "linux", test))]
 fn remove_openwrt_files(conf_paths: &[PathBuf]) -> bool {
     let mut removed = false;
-    for conf_path in conf_paths {
-        if matches!(remove_openwrt_file(conf_path), Ok(true)) {
+    for path in conf_paths {
+        if validate_openwrt_target(path).is_ok_and(|e| e.is_some()) && fs::remove_file(path).is_ok() {
             removed = true;
         }
     }
     removed
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn cleanup_openwrt_residual_under(root: &Path) -> bool {
-    if !root.join("etc/openwrt_release").is_file() {
-        return false;
-    }
-    let mut dirs = BTreeSet::new();
-    let mut seen_canonical = BTreeSet::new();
-
-    collect_openwrt_active_conf_dirs(root, &mut dirs, &mut seen_canonical);
-    collect_openwrt_instance_dirs(root, &mut dirs, &mut seen_canonical);
-    for legacy in ["tmp/dnsmasq.d", "etc/dnsmasq.d"] {
-        let dir = root.join(legacy);
-        if dir.is_dir() {
-            insert_unique_dir(&mut dirs, &mut seen_canonical, dir);
-        }
-    }
-
-    let paths: Vec<PathBuf> = dirs.into_iter().map(|dir| dir.join("warren.conf")).collect();
-    remove_openwrt_files(&paths)
 }
 
 #[cfg(target_os = "linux")]
@@ -656,18 +486,15 @@ fn reload_openwrt_dnsmasq() {
     if !init.is_file() {
         return;
     }
-    // dnsmasq does not re-read conf-dir drop-ins on SIGHUP (procd `reload`),
-    // so a full restart is required for additions, edits, and removals.
+    // dnsmasq does not re-read conf-dir drop-ins on SIGHUP (procd `reload`), so restart is required.
     match std::process::Command::new(init).arg("restart").output() {
         Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            crate::log!(
-                Warn,
-                "dnsmasq restart failed",
-                status = out.status,
-                stderr = String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
+        Ok(out) => crate::log!(
+            Warn,
+            "dnsmasq restart failed",
+            status = out.status,
+            stderr = String::from_utf8_lossy(&out.stderr).trim()
+        ),
         Err(e) => crate::log!(Warn, "cannot execute /etc/init.d/dnsmasq restart", error = e),
     }
 }
@@ -678,23 +505,19 @@ fn reload_openwrt_dnsmasq() {
 
 #[cfg(target_os = "linux")]
 fn find_resolvectl() -> Option<PathBuf> {
-    for candidate in ["/usr/bin/resolvectl", "/bin/resolvectl"] {
-        if Path::new(candidate).is_file() {
-            return Some(PathBuf::from(candidate));
-        }
-    }
-    None
+    ["/usr/bin/resolvectl", "/bin/resolvectl"].into_iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 #[cfg(target_os = "linux")]
 fn resolvectl_available() -> bool {
-    let Some(bin) = find_resolvectl() else { return false };
-    std::process::Command::new(bin)
-        .arg("status")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    find_resolvectl().is_some_and(|bin| {
+        std::process::Command::new(bin)
+            .arg("status")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -703,8 +526,9 @@ fn run_resolvectl(args: &[String]) -> Result<()> {
         .ok_or_else(|| Error::io("finding resolvectl")(io::Error::new(io::ErrorKind::NotFound, "not found")))?;
     let out = std::process::Command::new(bin).args(args).output().map_err(Error::io("running resolvectl"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(Error::io("configuring systemd-resolved")(io::Error::other(stderr.trim())));
+        return Err(Error::io("configuring systemd-resolved")(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim(),
+        )));
     }
     Ok(())
 }
@@ -718,14 +542,8 @@ fn apply_systemd_resolved(iface: &str, listen: SocketAddrV4, zones: &[String]) -
     }
     let dns_arg = if listen.port() == 53 { listen.ip().to_string() } else { listen.to_string() };
     run_resolvectl(&["dns".into(), iface.into(), dns_arg])?;
-    let mut domain_args = Vec::with_capacity(zones.len() + 2);
-    domain_args.push("domain".into());
-    domain_args.push(iface.into());
-    for zone in zones {
-        if is_safe_zone(zone) {
-            domain_args.push(format!("~{zone}"));
-        }
-    }
+    let mut domain_args = vec!["domain".into(), iface.into()];
+    domain_args.extend(zones.iter().filter(|z| is_safe_zone(z)).map(|z| format!("~{z}")));
     if let Err(err) =
         run_resolvectl(&domain_args).and_then(|()| run_resolvectl(&["default-route".into(), iface.into(), "no".into()]))
     {
@@ -740,12 +558,13 @@ fn revert_systemd_resolved(iface: &str) {
     if crate::gateway::validate_iface(iface).is_err() {
         return;
     }
-    let Some(bin) = find_resolvectl() else { return };
-    let _ = std::process::Command::new(bin)
-        .args(["revert", iface])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    if let Some(bin) = find_resolvectl() {
+        let _ = std::process::Command::new(bin)
+            .args(["revert", iface])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -765,13 +584,10 @@ fn render_hosts_content(existing: &str, domain: Option<&str>, hosts: &[DnsHost])
             continue;
         }
         if inside {
-            if line == HOSTS_END {
-                inside = false;
-            }
+            inside = line != HOSTS_END;
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        let _ = writeln!(out, "{line}");
     }
     if inside {
         return Err(Error::InvalidConfig("unclosed Warren managed hosts block in /etc/hosts"));
@@ -783,13 +599,11 @@ fn render_hosts_content(existing: &str, domain: Option<&str>, hosts: &[DnsHost])
         let mut sorted = hosts.to_vec();
         sorted.sort();
         sorted.dedup();
-        out.push_str(HOSTS_BEGIN);
-        out.push('\n');
+        let _ = writeln!(out, "{HOSTS_BEGIN}");
         for host in &sorted {
             let _ = writeln!(out, "{} {}.{domain}", host.address, host.name);
         }
-        out.push_str(HOSTS_END);
-        out.push('\n');
+        let _ = writeln!(out, "{HOSTS_END}");
     }
     Ok(out)
 }
@@ -812,10 +626,9 @@ fn reconcile_hosts_file(hosts_path: &Path, domain: Option<&str>, hosts: &[DnsHos
 #[cfg(any(target_os = "linux", test))]
 fn cleanup_hosts_file(hosts_path: &Path) {
     let Ok(existing) = fs::read_to_string(hosts_path) else { return };
-    if !existing.contains(HOSTS_BEGIN) {
-        return;
-    }
-    if let Err(e) = reconcile_hosts_file(hosts_path, None, &[]) {
+    if existing.contains(HOSTS_BEGIN)
+        && let Err(e) = reconcile_hosts_file(hosts_path, None, &[])
+    {
         crate::log!(Warn, "cannot clean managed entries from /etc/hosts", error = e);
     }
 }
@@ -823,177 +636,146 @@ fn cleanup_hosts_file(hosts_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
 
-    fn temp_dir(prefix: &str) -> PathBuf {
-        let suffix = codec::hex_encode(&crate::state::random_bytes::<6>().unwrap());
-        let dir = std::env::temp_dir().join(format!("warren-dns-os-{prefix}-{suffix}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct OpenWrtRoot(TempDir);
+
+    impl OpenWrtRoot {
+        fn new(name: &str, openwrt: bool, init: bool) -> Self {
+            let r = Self(TempDir::new(name));
+            if openwrt {
+                r.write("etc/openwrt_release", "DISTRIB_ID='OpenWrt'\n");
+            }
+            if init {
+                r.write("etc/init.d/dnsmasq", "#!/bin/sh\n");
+            }
+            r
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+
+        fn mkdir(&self, rel: &str) -> PathBuf {
+            let p = self.path(rel);
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let p = self.path(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, content).unwrap();
+            p
+        }
+
+        fn detect(&self) -> Vec<PathBuf> {
+            openwrt_dnsmasq_paths(self.0.path(), false)
+        }
+
+        fn cleanup(&self) -> bool {
+            remove_openwrt_files(&openwrt_dnsmasq_paths(self.0.path(), true))
+        }
     }
 
     #[test]
     fn macos_resolver_reconciles_protects_unmanaged_files_and_cleans_up() {
-        let dir = temp_dir("macos");
+        let dir = TempDir::new("dns-macos");
         let unmanaged = dir.join("custom.local");
         fs::write(&unmanaged, "nameserver 9.9.9.9\n").unwrap();
 
         let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353);
         let zones = vec!["corp1.local".into(), "custom.local".into(), "warren.internal".into()];
-        let conflicts = reconcile_macos_resolver_dir(&dir, listen, &zones).unwrap();
-        assert_eq!(conflicts, BTreeSet::from(["custom.local".to_string()]));
+        assert_eq!(
+            reconcile_macos_resolver_dir(dir.path(), listen, &zones).unwrap(),
+            BTreeSet::from(["custom.local".into()])
+        );
         assert_eq!(fs::read_to_string(&unmanaged).unwrap(), "nameserver 9.9.9.9\n");
 
         let expected = format!("{MARKER}\nnameserver 127.0.0.1\nport 5353\n");
         assert_eq!(fs::read_to_string(dir.join("warren.internal")).unwrap(), expected);
         assert_eq!(fs::read_to_string(dir.join("corp1.local")).unwrap(), expected);
 
-        // Removing corp1.local from active zones unlinks only the stale managed file.
-        let conflicts = reconcile_macos_resolver_dir(&dir, listen, &["warren.internal".into()]).unwrap();
-        assert!(conflicts.is_empty());
-        assert!(!dir.join("corp1.local").exists());
-        assert!(dir.join("warren.internal").exists());
-        assert!(unmanaged.exists());
+        assert!(reconcile_macos_resolver_dir(dir.path(), listen, &["warren.internal".into()]).unwrap().is_empty());
+        assert!(!dir.join("corp1.local").exists() && dir.join("warren.internal").exists() && unmanaged.exists());
 
-        // Residual cleanup removes remaining warren-managed files while keeping unmanaged ones.
-        cleanup_macos_resolver_dir(&dir);
+        prune_macos_resolver_dir(dir.path(), &BTreeSet::new());
         assert!(!dir.join("warren.internal").exists());
         assert_eq!(fs::read_to_string(&unmanaged).unwrap(), "nameserver 9.9.9.9\n");
-
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn openwrt_dnsmasq_generates_server_and_rebind_rules_and_cleans_up() {
-        let dir = temp_dir("openwrt");
-        let conf = dir.join("warren.conf");
-        let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54321);
-        let zones = vec!["corp1.local".into(), "warren.internal".into()];
-
-        assert!(reconcile_openwrt_file(&conf, listen, &zones).unwrap());
-        // Second identical apply reports no change (avoids unnecessary dnsmasq reloads).
-        assert!(!reconcile_openwrt_file(&conf, listen, &zones).unwrap());
-        let content = fs::read_to_string(&conf).unwrap();
-        assert_eq!(fs::metadata(&conf).unwrap().permissions().mode() & 0o777, 0o644);
-        assert_eq!(
-            content,
-            format!(
-                "{MARKER}\n\
-                 server=/corp1.local/127.0.0.1#54321\n\
-                 rebind-domain-ok=/corp1.local/\n\
-                 server=/warren.internal/127.0.0.1#54321\n\
-                 rebind-domain-ok=/warren.internal/\n"
-            )
-        );
-
-        assert!(remove_openwrt_file(&conf).unwrap());
-        assert!(!conf.exists());
-        assert!(!remove_openwrt_file(&conf).unwrap());
-
-        // Refuses to overwrite or delete an unmanaged file.
-        fs::write(&conf, "server=/manual.local/1.1.1.1\n").unwrap();
-        assert!(reconcile_openwrt_file(&conf, listen, &zones).is_err());
-        assert!(!remove_openwrt_file(&conf).unwrap());
-        assert_eq!(fs::read_to_string(&conf).unwrap(), "server=/manual.local/1.1.1.1\n");
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn hosts_fenced_block_inserts_updates_and_removes_preserving_user_lines() {
-        let dir = temp_dir("hosts");
+    fn hosts_fenced_block_reconciles_cleans_up_and_protects_unclosed_blocks() {
+        let dir = TempDir::new("dns-hosts");
         let hosts_file = dir.join("hosts");
         let original = "127.0.0.1 localhost\n::1 localhost\n10.0.0.5 custom.host\n";
         fs::write(&hosts_file, original).unwrap();
 
-        let hosts_v1 = vec![
+        let v1 = vec![
             DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) },
             DnsHost { name: "gw".into(), address: Ipv4Addr::new(10, 77, 0, 3) },
         ];
-        assert!(reconcile_hosts_file(&hosts_file, Some("warren.internal"), &hosts_v1).unwrap());
-        // Idempotent second write returns false.
-        assert!(!reconcile_hosts_file(&hosts_file, Some("warren.internal"), &hosts_v1).unwrap());
+        assert!(reconcile_hosts_file(&hosts_file, Some("warren.internal"), &v1).unwrap());
+        assert!(!reconcile_hosts_file(&hosts_file, Some("warren.internal"), &v1).unwrap());
         assert_eq!(
             fs::read_to_string(&hosts_file).unwrap(),
             format!(
-                "{original}\
-                 {HOSTS_BEGIN}\n\
-                 10.77.0.3 gw.warren.internal\n\
-                 10.77.0.2 nas.warren.internal\n\
-                 {HOSTS_END}\n"
+                "{original}{HOSTS_BEGIN}\n10.77.0.3 gw.warren.internal\n10.77.0.2 nas.warren.internal\n{HOSTS_END}\n"
             )
         );
 
-        // User appends a line below the fenced block; update preserves both above and below.
         let with_footer = format!("{}192.168.1.1 router.lan\n", fs::read_to_string(&hosts_file).unwrap());
         fs::write(&hosts_file, &with_footer).unwrap();
-
-        let hosts_v2 = vec![DnsHost { name: "laptop".into(), address: Ipv4Addr::new(10, 77, 0, 9) }];
-        assert!(reconcile_hosts_file(&hosts_file, Some("warren.internal"), &hosts_v2).unwrap());
+        let v2 = vec![DnsHost { name: "laptop".into(), address: Ipv4Addr::new(10, 77, 0, 9) }];
+        assert!(reconcile_hosts_file(&hosts_file, Some("warren.internal"), &v2).unwrap());
         assert_eq!(
             fs::read_to_string(&hosts_file).unwrap(),
-            format!(
-                "{original}192.168.1.1 router.lan\n\
-                 {HOSTS_BEGIN}\n\
-                 10.77.0.9 laptop.warren.internal\n\
-                 {HOSTS_END}\n"
-            )
+            format!("{original}192.168.1.1 router.lan\n{HOSTS_BEGIN}\n10.77.0.9 laptop.warren.internal\n{HOSTS_END}\n")
         );
-
-        // Cleanup strips the fenced block and leaves all user content intact.
         cleanup_hosts_file(&hosts_file);
         assert_eq!(fs::read_to_string(&hosts_file).unwrap(), format!("{original}192.168.1.1 router.lan\n"));
 
-        fs::remove_dir_all(dir).unwrap();
+        // Unclosed begin marker refuses to clobber subsequent user lines.
+        let corrupted = format!(
+            "127.0.0.1 localhost\n{HOSTS_BEGIN}\n10.77.0.2 stale.warren.internal\n192.168.1.50 user.important\n"
+        );
+        fs::write(&hosts_file, &corrupted).unwrap();
+        assert!(reconcile_hosts_file(&hosts_file, Some("warren.internal"), &v1).is_err());
+        cleanup_hosts_file(&hosts_file);
+        assert_eq!(fs::read_to_string(&hosts_file).unwrap(), corrupted);
     }
 
     #[test]
-    fn openwrt_detection_requires_openwrt_release_and_init_script() {
-        let dir = temp_dir("openwrt-detect");
-        fs::create_dir_all(dir.join("etc/init.d")).unwrap();
-        fs::create_dir_all(dir.join("etc/dnsmasq.d")).unwrap();
-        fs::write(dir.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
+    fn openwrt_detection_tiers_conf_dir_parsing_and_var_symlink() {
+        let r = OpenWrtRoot::new("owrt-tiers", false, true);
+        r.mkdir("etc/dnsmasq.d");
+        assert_eq!(r.detect(), Vec::<PathBuf>::new());
 
-        // Standard Debian/Ubuntu host with dnsmasq init + confdir but no /etc/openwrt_release.
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), Vec::<PathBuf>::new());
+        r.write("etc/openwrt_release", "DISTRIB_ID='OpenWrt'\n");
+        assert_eq!(r.detect(), [r.path("etc/dnsmasq.d/warren.conf")]);
 
-        // Adding /etc/openwrt_release enables legacy /etc/dnsmasq.d fallback.
-        fs::write(dir.join("etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\n").unwrap();
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), vec![dir.join("etc/dnsmasq.d/warren.conf")]);
+        fs::remove_file(r.path("etc/init.d/dnsmasq")).unwrap();
+        assert_eq!(r.detect(), Vec::<PathBuf>::new());
+        r.write("etc/init.d/dnsmasq", "#!/bin/sh\n");
 
-        // Removing /etc/init.d/dnsmasq disables detection again.
-        fs::remove_file(dir.join("etc/init.d/dnsmasq")).unwrap();
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), Vec::<PathBuf>::new());
-        fs::write(dir.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
+        r.mkdir("tmp/dnsmasq.d");
+        assert_eq!(r.detect(), [r.path("tmp/dnsmasq.d/warren.conf")]);
 
-        // Prefers /tmp/dnsmasq.d over /etc/dnsmasq.d.
-        fs::create_dir_all(dir.join("tmp/dnsmasq.d")).unwrap();
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), vec![dir.join("tmp/dnsmasq.d/warren.conf")]);
+        r.mkdir("tmp/dnsmasq.cfg01411c.d");
+        r.mkdir("tmp/dnsmasq..d");
+        assert_eq!(r.detect(), [r.path("tmp/dnsmasq.cfg01411c.d/warren.conf")]);
 
-        // Tier 2: /tmp/dnsmasq.<instance>.d takes precedence over /tmp/dnsmasq.d.
-        fs::create_dir_all(dir.join("tmp/dnsmasq.cfg01411c.d")).unwrap();
-        fs::create_dir_all(dir.join("tmp/dnsmasq..d")).unwrap(); // empty instance ignored
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), vec![dir.join("tmp/dnsmasq.cfg01411c.d/warren.conf")]);
+        r.mkdir("tmp/custom-instance.d");
+        r.write("var/etc/dnsmasq.conf.cfg01411c", "# comment\nconf-dir=/tmp/custom-instance.d,*.conf\n");
+        assert_eq!(r.detect(), [r.path("tmp/custom-instance.d/warren.conf")]);
 
-        // Tier 1: active config conf-dir takes precedence over directory scanning.
-        fs::create_dir_all(dir.join("var/etc")).unwrap();
-        fs::create_dir_all(dir.join("tmp/custom-instance.d")).unwrap();
-        fs::write(dir.join("var/etc/dnsmasq.conf.cfg01411c"), "# comment\nconf-dir=/tmp/custom-instance.d,*.conf\n")
-            .unwrap();
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), vec![dir.join("tmp/custom-instance.d/warren.conf")]);
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn openwrt_conf_dir_parsing_filters_unsafe_and_missing_paths() {
-        let dir = temp_dir("openwrt-parse");
-        fs::create_dir_all(dir.join("etc/init.d")).unwrap();
-        fs::create_dir_all(dir.join("var/etc")).unwrap();
-        fs::create_dir_all(dir.join("tmp/etc")).unwrap();
-        fs::create_dir_all(dir.join("tmp/dnsmasq.cfg01411c.d")).unwrap();
-        fs::create_dir_all(dir.join("tmp/dnsmasq.second.d")).unwrap();
-        // Distinct existing directories for every rejected directive so each assertion proves rejection.
-        for rejected in [
+        // Unsafe directives and duplicate entries.
+        let p = OpenWrtRoot::new("owrt-parse", true, true);
+        for d in [
+            "tmp/dnsmasq.cfg01411c.d",
+            "tmp/dnsmasq.second.d",
             "tmp/ignored-comment.d",
             "tmp/ignored-relative.d",
             "etc/ignored-parent.d",
@@ -1001,224 +783,120 @@ mod tests {
             "tmp/ignored-empty-seg.d",
             "tmp/ignored-empty-suffix.d",
         ] {
-            fs::create_dir_all(dir.join(rejected)).unwrap();
+            p.mkdir(d);
         }
-        fs::write(dir.join("etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\n").unwrap();
-        fs::write(dir.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
-
-        fs::write(
-            dir.join("var/etc/dnsmasq.conf.cfg01411c"),
-            "\n\
-             # conf-dir=/tmp/ignored-comment.d\n\
-               conf-dir = /tmp/dnsmasq.cfg01411c.d , *.conf\n\
-             conf-dir=/tmp/does-not-exist.d\n\
-             conf-dir=tmp/ignored-relative.d\n\
-             conf-dir=/tmp/../etc/ignored-parent.d\n\
-             conf-dir=/tmp/./ignored-dot.d\n\
-             conf-dir=/tmp//ignored-empty-seg.d\n\
-             conf-dir=/\n",
-        )
-        .unwrap();
-        // Empty suffix ignored; trailing slash normalized; duplicate entry deduplicated.
-        fs::write(dir.join("tmp/etc/dnsmasq.conf."), "conf-dir=/tmp/ignored-empty-suffix.d\n").unwrap();
-        fs::write(
-            dir.join("tmp/etc/dnsmasq.conf.second"),
-            "conf-dir=/tmp/dnsmasq.second.d/\nconf-dir=/tmp/dnsmasq.cfg01411c.d\n",
-        )
-        .unwrap();
-
-        let paths = detect_openwrt_dnsmasq_paths_under(&dir);
+        p.write(
+            "var/etc/dnsmasq.conf.cfg01411c",
+            "\n# conf-dir=/tmp/ignored-comment.d\n  conf-dir = /tmp/dnsmasq.cfg01411c.d , *.conf\n\
+             conf-dir=/tmp/does-not-exist.d\nconf-dir=tmp/ignored-relative.d\nconf-dir=/tmp/../etc/ignored-parent.d\n\
+             conf-dir=/tmp/./ignored-dot.d\nconf-dir=/tmp//ignored-empty-seg.d\nconf-dir=/\n",
+        );
+        p.write("tmp/etc/dnsmasq.conf.", "conf-dir=/tmp/ignored-empty-suffix.d\n");
+        p.write("tmp/etc/dnsmasq.conf.second", "conf-dir=/tmp/dnsmasq.second.d/\nconf-dir=/tmp/dnsmasq.cfg01411c.d\n");
         assert_eq!(
-            paths,
-            vec![dir.join("tmp/dnsmasq.cfg01411c.d/warren.conf"), dir.join("tmp/dnsmasq.second.d/warren.conf"),]
+            p.detect(),
+            [p.path("tmp/dnsmasq.cfg01411c.d/warren.conf"), p.path("tmp/dnsmasq.second.d/warren.conf")]
         );
 
-        fs::remove_dir_all(dir).unwrap();
+        // Symlinked /var -> /tmp deduplicates canonical directories.
+        let s = OpenWrtRoot::new("owrt-symvar", true, true);
+        let inst = s.mkdir("tmp/dnsmasq.cfg01411c.d");
+        std::os::unix::fs::symlink(s.path("tmp"), s.path("var")).unwrap();
+        s.write("tmp/etc/dnsmasq.conf.cfg01411c", "conf-dir=/tmp/dnsmasq.cfg01411c.d\n");
+        s.write("tmp/etc/dnsmasq.conf.other", "conf-dir=/var/dnsmasq.cfg01411c.d\n");
+        let detected = s.detect();
+        assert_eq!(detected.len(), 1);
+        assert_eq!(fs::canonicalize(detected[0].parent().unwrap()).unwrap(), fs::canonicalize(&inst).unwrap());
     }
 
     #[test]
-    fn openwrt_symlinked_var_deduplicates_active_conf_dirs() {
-        let dir = temp_dir("openwrt-var-symlink");
-        fs::create_dir_all(dir.join("etc/init.d")).unwrap();
-        fs::create_dir_all(dir.join("tmp/etc")).unwrap();
-        fs::create_dir_all(dir.join("tmp/dnsmasq.cfg01411c.d")).unwrap();
-        fs::write(dir.join("etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\n").unwrap();
-        fs::write(dir.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
-        std::os::unix::fs::symlink(dir.join("tmp"), dir.join("var")).unwrap();
-
-        fs::write(dir.join("tmp/etc/dnsmasq.conf.cfg01411c"), "conf-dir=/tmp/dnsmasq.cfg01411c.d\n").unwrap();
-        fs::write(dir.join("tmp/etc/dnsmasq.conf.other"), "conf-dir=/var/dnsmasq.cfg01411c.d\n").unwrap();
-
-        let paths = detect_openwrt_dnsmasq_paths_under(&dir);
-        assert_eq!(paths.len(), 1);
-        assert_eq!(
-            fs::canonicalize(paths[0].parent().unwrap()).unwrap(),
-            fs::canonicalize(dir.join("tmp/dnsmasq.cfg01411c.d")).unwrap()
-        );
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn openwrt_multi_instance_reconcile_prevalidates_and_tears_down() {
-        let dir = temp_dir("openwrt-multi");
-        let dir_a = dir.join("a");
-        let dir_b = dir.join("b");
+    fn openwrt_reconcile_prevalidates_multi_instance_and_cleans_up_residuals() {
+        let dir = TempDir::new("owrt-multi");
+        let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
-        let conf_a = dir_a.join("warren.conf");
-        let conf_b = dir_b.join("warren.conf");
+        let (conf_a, conf_b) = (dir_a.join("warren.conf"), dir_b.join("warren.conf"));
         let paths = vec![conf_a.clone(), conf_b.clone()];
         let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54321);
-        let zones = vec!["warren.internal".into()];
+        let zones = vec!["corp1.local".into(), "warren.internal".into()];
 
         // Unmanaged conflict in B prevents modifying A.
         fs::write(&conf_b, "server=/manual.local/1.1.1.1\n").unwrap();
         assert!(reconcile_openwrt_files(&paths, listen, &zones).is_err());
-        assert!(!conf_a.exists());
-        assert_eq!(fs::read_to_string(&conf_b).unwrap(), "server=/manual.local/1.1.1.1\n");
+        assert!(!conf_a.exists() && fs::read_to_string(&conf_b).unwrap() == "server=/manual.local/1.1.1.1\n");
 
-        // Removing the conflict allows atomic reconcile of both instances.
         fs::remove_file(&conf_b).unwrap();
         assert!(reconcile_openwrt_files(&paths, listen, &zones).unwrap());
         assert!(!reconcile_openwrt_files(&paths, listen, &zones).unwrap());
-        assert!(conf_a.is_file() && conf_b.is_file());
+        assert_eq!(
+            fs::read_to_string(&conf_a).unwrap(),
+            format!(
+                "{MARKER}\nserver=/corp1.local/127.0.0.1#54321\nrebind-domain-ok=/corp1.local/\nserver=/warren.internal/127.0.0.1#54321\nrebind-domain-ok=/warren.internal/\n"
+            )
+        );
         assert_eq!(fs::metadata(&conf_a).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(fs::metadata(&conf_b).unwrap().permissions().mode() & 0o777, 0o644);
 
-        // Removing all zones removes both managed files.
         assert!(reconcile_openwrt_files(&paths, listen, &[]).unwrap());
-        assert!(!conf_a.exists() && !conf_b.exists());
-        assert!(!reconcile_openwrt_files(&paths, listen, &[]).unwrap());
+        assert!(!conf_a.exists() && !conf_b.exists() && !reconcile_openwrt_files(&paths, listen, &[]).unwrap());
 
-        // Teardown removes all managed files and ignores unmanaged/missing ones.
         assert!(reconcile_openwrt_files(&paths, listen, &zones).unwrap());
-        assert!(remove_openwrt_files(&paths));
-        assert!(!conf_a.exists() && !conf_b.exists());
-        assert!(!remove_openwrt_files(&paths));
+        assert!(remove_openwrt_files(&paths) && !remove_openwrt_files(&paths));
 
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn openwrt_residual_cleanup_covers_union_and_preserves_unmanaged_and_symlinks() {
-        let dir = temp_dir("openwrt-residual");
-        let custom_dir = dir.join("tmp/custom-conf.d");
-        let inst_dir = dir.join("tmp/dnsmasq.cfg01411c.d");
-        let tmp_legacy = dir.join("tmp/dnsmasq.d");
-        let etc_legacy = dir.join("etc/dnsmasq.d");
-        for d in [&custom_dir, &inst_dir, &tmp_legacy, &etc_legacy, &dir.join("var/etc")] {
-            fs::create_dir_all(d).unwrap();
-        }
-        // Only etc/openwrt_release is required (not etc/init.d/dnsmasq) for residual cleanup.
-        fs::write(dir.join("etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\n").unwrap();
-        fs::write(dir.join("var/etc/dnsmasq.conf.custom"), "conf-dir=/tmp/custom-conf.d\n").unwrap();
-
+        // Residual cleanup covers union, ignores non-OpenWrt hosts, and ignores leaf symlinks.
         let managed = format!("{MARKER}\nserver=/warren.internal/127.0.0.1#5353\n");
-        let victim = dir.join("victim.conf");
-        fs::write(&victim, &managed).unwrap();
-
-        fs::write(custom_dir.join("warren.conf"), &managed).unwrap();
-        fs::write(inst_dir.join("warren.conf"), &managed).unwrap();
-        fs::write(tmp_legacy.join("warren.conf"), "server=/user.local/9.9.9.9\n").unwrap();
-        std::os::unix::fs::symlink(&victim, etc_legacy.join("warren.conf")).unwrap();
-
-        assert!(cleanup_openwrt_residual_under(&dir));
-        assert!(!custom_dir.join("warren.conf").exists());
-        assert!(!inst_dir.join("warren.conf").exists());
-        assert_eq!(fs::read_to_string(tmp_legacy.join("warren.conf")).unwrap(), "server=/user.local/9.9.9.9\n");
-        assert!(fs::symlink_metadata(etc_legacy.join("warren.conf")).unwrap().file_type().is_symlink());
-        assert!(victim.exists());
-
-        // Second pass finds nothing left to remove.
-        assert!(!cleanup_openwrt_residual_under(&dir));
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn openwrt_residual_cleanup_ignores_non_openwrt_hosts() {
-        let dir = temp_dir("openwrt-residual-non-openwrt");
-        let inst_dir = dir.join("tmp/dnsmasq.fake.d");
-        let legacy_dir = dir.join("tmp/dnsmasq.d");
-        let etc_dir = dir.join("tmp/etc");
-        for d in [&inst_dir, &legacy_dir, &etc_dir] {
-            fs::create_dir_all(d).unwrap();
-        }
-        let managed = format!("{MARKER}\nserver=/warren.internal/127.0.0.1#5353\n");
-        let cfg = etc_dir.join("dnsmasq.conf.fake");
-        fs::write(&cfg, "conf-dir=/tmp/dnsmasq.fake.d\n").unwrap();
-        fs::write(inst_dir.join("warren.conf"), &managed).unwrap();
-        fs::write(legacy_dir.join("warren.conf"), &managed).unwrap();
-
-        assert!(!cleanup_openwrt_residual_under(&dir));
-        assert!(cfg.exists());
-        assert!(inst_dir.join("warren.conf").exists());
-        assert!(legacy_dir.join("warren.conf").exists());
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn openwrt_ignores_leaf_symlinks_for_configs_and_instance_dirs() {
-        let dir = temp_dir("openwrt-leaf-symlinks");
-        let real_cfg_target = dir.join("real-cfg-target.conf");
-        let symlink_conf_dir = dir.join("tmp/symlink-target-conf.d");
-        let symlink_inst_target = dir.join("real-instance-target");
-        let valid_dir = dir.join("tmp/dnsmasq.valid.d");
-        for d in [dir.join("etc/init.d"), dir.join("tmp/etc"), symlink_conf_dir.clone(), symlink_inst_target.clone()] {
-            fs::create_dir_all(d).unwrap();
-        }
-        fs::create_dir_all(&valid_dir).unwrap();
-        fs::write(dir.join("etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\n").unwrap();
-        fs::write(dir.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
-        std::os::unix::fs::symlink(dir.join("tmp"), dir.join("var")).unwrap();
-
-        // Leaf symlink config pointing to a config referencing an existing directory.
-        fs::write(&real_cfg_target, "conf-dir=/tmp/symlink-target-conf.d\n").unwrap();
-        std::os::unix::fs::symlink(&real_cfg_target, dir.join("tmp/etc/dnsmasq.conf.link")).unwrap();
-        // Leaf symlink instance directory in /tmp.
-        std::os::unix::fs::symlink(&symlink_inst_target, dir.join("tmp/dnsmasq.link.d")).unwrap();
-
-        let managed = format!("{MARKER}\nserver=/warren.internal/127.0.0.1#5353\n");
-        fs::write(symlink_conf_dir.join("warren.conf"), &managed).unwrap();
-        fs::write(symlink_inst_target.join("warren.conf"), &managed).unwrap();
-        fs::write(valid_dir.join("warren.conf"), &managed).unwrap();
-
-        // Detection ignores both leaf symlinks and finds only the real instance directory.
-        assert_eq!(detect_openwrt_dnsmasq_paths_under(&dir), vec![valid_dir.join("warren.conf")]);
-
-        // Even with a valid non-symlink config reached via intermediate `/var -> /tmp`,
-        // leaf symlinks remain ignored during both detection and residual cleanup.
-        fs::write(dir.join("tmp/etc/dnsmasq.conf.valid"), "conf-dir=/var/dnsmasq.valid.d\n").unwrap();
-        let detected = detect_openwrt_dnsmasq_paths_under(&dir);
-        assert_eq!(detected.len(), 1);
-        assert_eq!(fs::canonicalize(detected[0].parent().unwrap()).unwrap(), fs::canonicalize(&valid_dir).unwrap());
-
-        assert!(cleanup_openwrt_residual_under(&dir));
-        assert!(!valid_dir.join("warren.conf").exists());
-        assert!(symlink_conf_dir.join("warren.conf").exists());
-        assert!(symlink_inst_target.join("warren.conf").exists());
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn unclosed_hosts_begin_marker_preserves_subsequent_user_lines() {
-        let dir = temp_dir("hosts-unclosed");
-        let hosts_file = dir.join("hosts");
-        let corrupted = format!(
-            "127.0.0.1 localhost\n{HOSTS_BEGIN}\n10.77.0.2 stale.warren.internal\n192.168.1.50 user.important\n"
+        let r = OpenWrtRoot::new("owrt-res", true, false);
+        r.write("var/etc/dnsmasq.conf.custom", "conf-dir=/tmp/custom-conf.d\n");
+        let victim = r.write("victim.conf", &managed);
+        r.write("tmp/custom-conf.d/warren.conf", &managed);
+        r.write("tmp/dnsmasq.cfg01411c.d/warren.conf", &managed);
+        r.write("tmp/dnsmasq.d/warren.conf", "server=/user.local/9.9.9.9\n");
+        r.mkdir("etc/dnsmasq.d");
+        std::os::unix::fs::symlink(&victim, r.path("etc/dnsmasq.d/warren.conf")).unwrap();
+        assert!(r.cleanup() && !r.cleanup());
+        assert!(
+            !r.path("tmp/custom-conf.d/warren.conf").exists()
+                && !r.path("tmp/dnsmasq.cfg01411c.d/warren.conf").exists()
         );
-        fs::write(&hosts_file, &corrupted).unwrap();
+        assert_eq!(fs::read_to_string(r.path("tmp/dnsmasq.d/warren.conf")).unwrap(), "server=/user.local/9.9.9.9\n");
+        assert!(
+            fs::symlink_metadata(r.path("etc/dnsmasq.d/warren.conf")).unwrap().file_type().is_symlink()
+                && victim.exists()
+        );
 
-        let hosts = vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }];
-        assert!(reconcile_hosts_file(&hosts_file, Some("warren.internal"), &hosts).is_err());
-        assert_eq!(fs::read_to_string(&hosts_file).unwrap(), corrupted);
+        let non_owrt = OpenWrtRoot::new("owrt-non", false, false);
+        non_owrt.write("tmp/etc/dnsmasq.conf.fake", "conf-dir=/tmp/dnsmasq.fake.d\n");
+        non_owrt.write("tmp/dnsmasq.fake.d/warren.conf", &managed);
+        non_owrt.write("tmp/dnsmasq.d/warren.conf", &managed);
+        assert!(!non_owrt.cleanup());
+        assert!(
+            non_owrt.path("tmp/dnsmasq.fake.d/warren.conf").exists()
+                && non_owrt.path("tmp/dnsmasq.d/warren.conf").exists()
+        );
 
-        cleanup_hosts_file(&hosts_file);
-        assert_eq!(fs::read_to_string(&hosts_file).unwrap(), corrupted);
-
-        fs::remove_dir_all(dir).unwrap();
+        let leaf = OpenWrtRoot::new("owrt-leaf", true, true);
+        let valid_dir = leaf.mkdir("tmp/dnsmasq.valid.d");
+        let sym_conf_dir = leaf.mkdir("tmp/symlink-target-conf.d");
+        let sym_inst_dir = leaf.mkdir("real-instance-target");
+        std::os::unix::fs::symlink(leaf.path("tmp"), leaf.path("var")).unwrap();
+        let target_cfg = leaf.write("real-cfg-target.conf", "conf-dir=/tmp/symlink-target-conf.d\n");
+        leaf.mkdir("tmp/etc");
+        std::os::unix::fs::symlink(&target_cfg, leaf.path("tmp/etc/dnsmasq.conf.link")).unwrap();
+        std::os::unix::fs::symlink(&sym_inst_dir, leaf.path("tmp/dnsmasq.link.d")).unwrap();
+        for d in [&sym_conf_dir, &sym_inst_dir, &valid_dir] {
+            fs::write(d.join("warren.conf"), &managed).unwrap();
+        }
+        assert_eq!(leaf.detect(), [valid_dir.join("warren.conf")]);
+        leaf.write("tmp/etc/dnsmasq.conf.valid", "conf-dir=/var/dnsmasq.valid.d\n");
+        assert_eq!(
+            fs::canonicalize(leaf.detect()[0].parent().unwrap()).unwrap(),
+            fs::canonicalize(&valid_dir).unwrap()
+        );
+        assert!(leaf.cleanup());
+        assert!(
+            !valid_dir.join("warren.conf").exists()
+                && sym_conf_dir.join("warren.conf").exists()
+                && sym_inst_dir.join("warren.conf").exists()
+        );
     }
 }
