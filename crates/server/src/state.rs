@@ -7,9 +7,9 @@
 
 use crate::acl::{Acl, Node, Rule};
 use crate::auth::RateLimiter;
-use crate::config::{Config, Net4};
+use crate::config::{Config, allocate_ip, server_ip};
 use crate::db::{
-    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceRoute, DnsRuleRecord, Settings, User,
+    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceKind, DeviceRoute, DnsRuleRecord, Settings, User,
     is_gateway_eligible_device, is_gateway_eligible_os,
 };
 use crate::lan::{self, LanReport, Seen};
@@ -20,7 +20,7 @@ use crate::wg::{Backend, PeerSpec, PeerStats};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
@@ -31,9 +31,8 @@ use warren_proto::{
 };
 
 /// A device counts as online if it completed a handshake this recently.
-/// Agents send a keepalive every 25 s, and WireGuard re-handshakes on the
-/// first packet after a session turns 2 minutes old, so a connected device
-/// handshakes at least every ~145 s.
+/// Agents send a keepalive every 25 s, and WireGuard re-handshakes after 2 min,
+/// so a connected device handshakes at least every ~145 s.
 pub const ONLINE_WINDOW: i64 = 210;
 
 /// What the API and the tunnel need, read without locking the database.
@@ -117,7 +116,7 @@ pub struct AppState {
     /// Storage.
     pub db: Db,
     /// Tunnel network.
-    pub network: Net4,
+    pub network: Ipv4Cidr,
     /// Hub public key, base64.
     pub server_public_key: String,
     /// Key for HMAC-authenticated state such as route-directory revisions.
@@ -150,13 +149,29 @@ pub struct AppState {
     lan_reports: RwLock<HashMap<i64, LanReport>>,
 }
 
+fn is_active_gateway(device: &Device) -> bool {
+    device.enabled && device.gateway_enabled && is_gateway_eligible_device(device)
+}
+
+fn active_gateway_routes<'a>(
+    snap: &'a Snapshot,
+    device: &Device,
+    overlay: Ipv4Cidr,
+) -> impl Iterator<Item = (Ipv4Cidr, &'a DeviceRoute)> {
+    let routes = is_active_gateway(device).then(|| snap.device_routes.get(&device.id)).flatten();
+    routes.into_iter().flatten().filter(|r| r.enabled).filter_map(move |r| {
+        let cidr = Ipv4Cidr::parse_subnet(&r.cidr).ok()?;
+        (!cidr.overlaps(overlay)).then_some((cidr, r))
+    })
+}
+
 /// A configured subnet route as returned by the admin API.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceRouteView {
     /// Stored route fields.
     #[serde(flatten)]
     pub route: DeviceRoute,
-    /// Whether the route is currently active (`device.enabled && device.gateway_enabled && route.enabled` on a gateway-eligible agent).
+    /// Whether the route is currently active on an eligible gateway agent.
     pub active: bool,
 }
 
@@ -164,8 +179,7 @@ impl DeviceRouteView {
     /// Combines a stored route with its owning device to compute whether it is active.
     #[must_use]
     pub fn from_parts(device: &Device, route: DeviceRoute) -> Self {
-        let active = device.enabled && device.gateway_enabled && route.enabled && is_gateway_eligible_device(device);
-        Self { route, active }
+        Self { active: is_active_gateway(device) && route.enabled, route }
     }
 }
 
@@ -228,12 +242,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn rlock<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wlock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Drops trailing `dns_host` entries if needed so the encoded config fits within `max_bytes`
 /// (leaving headroom for the HTTP response headers and the 63-bit decimal `version` field).
 pub(crate) fn trim_dns_hosts_to_budget(cfg: &mut AgentConfig, max_bytes: usize) {
-    const VERSION_HEADROOM: usize = 18;
-    const HTTP_HEADER_HEADROOM: usize = 1024;
-    let limit = max_bytes.saturating_sub(VERSION_HEADROOM + HTTP_HEADER_HEADROOM);
+    let limit = max_bytes.saturating_sub(18 + 1024);
     if cfg.dns.hosts.is_empty() || cfg.to_kv().encode().len() <= limit {
         return;
     }
@@ -241,11 +261,8 @@ pub(crate) fn trim_dns_hosts_to_budget(cfg: &mut AgentConfig, max_bytes: usize) 
     while excess > 0
         && let Some(host) = cfg.dns.hosts.pop()
     {
-        // Each wire line is `dns_host=<name> <ip>\n`.
-        let line_len = "dns_host=".len() + host.name.len() + 1 + host.address.to_string().len() + 1;
-        excess = excess.saturating_sub(line_len);
+        excess = excess.saturating_sub("dns_host=".len() + host.name.len() + 1 + host.address.to_string().len() + 1);
     }
-    // Verify exact encoded length in case of edge rounding.
     while !cfg.dns.hosts.is_empty() && cfg.to_kv().encode().len() > limit {
         cfg.dns.hosts.pop();
     }
@@ -264,7 +281,6 @@ impl AppState {
     ) -> AppState {
         let public = x25519_dalek::x25519(*server_key, x25519_dalek::X25519_BASEPOINT_BYTES);
         let minute = Duration::from_secs(60);
-        certs.set_known([config.admin_host().to_string()].into_iter().collect());
         AppState {
             network: config.network(),
             config,
@@ -297,7 +313,7 @@ impl AppState {
 
     /// The current snapshot.
     pub fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&rlock(&self.snapshot))
     }
 
     /// Subscribes to snapshot changes.
@@ -311,15 +327,14 @@ impl AppState {
     /// # Errors
     /// On database failure.
     pub fn rebuild(&self) -> Result<(), DbError> {
-        // Keep completed rebuilds in read order without blocking snapshot readers.
         let _guard = lock(&self.rebuild_lock);
         let rows = self.db.snapshot_rows()?;
         let users: HashMap<i64, User> = rows.users.into_iter().map(|u| (u.id, u)).collect();
         let roles = rows.roles.into_iter().map(|r| (r.id, r.permissions)).collect();
         let devices: HashMap<i64, Device> = rows.devices.into_iter().map(|d| (d.id, d)).collect();
         let groups: HashMap<i64, DeviceGroup> = rows.device_groups.into_iter().map(|g| (g.id, g)).collect();
-        let mut device_groups: HashMap<i64, Vec<i64>> = HashMap::new();
-        let mut group_devices: HashMap<i64, Vec<i64>> = HashMap::new();
+        let (mut device_groups, mut group_devices): (HashMap<i64, Vec<i64>>, HashMap<i64, Vec<i64>>) =
+            Default::default();
         for (group_id, device_id) in rows.device_group_members {
             device_groups.entry(device_id).or_default().push(group_id);
             group_devices.entry(group_id).or_default().push(device_id);
@@ -333,12 +348,11 @@ impl AppState {
             routes.sort_by_key(|r| (r.cidr.parse::<Ipv4Cidr>().ok(), r.id));
         }
 
-        let mut peers = Vec::new();
-        let mut nodes = Vec::new();
-        let mut device_by_ip = HashMap::new();
-        for d in devices.values().filter(|d| {
-            d.enabled && d.kind == crate::db::DeviceKind::Agent && users.get(&d.user_id).is_some_and(|u| !u.disabled)
-        }) {
+        let (mut peers, mut nodes, mut device_by_ip) = (Vec::new(), Vec::new(), HashMap::new());
+        for d in devices
+            .values()
+            .filter(|d| d.enabled && d.kind == DeviceKind::Agent && users.get(&d.user_id).is_some_and(|u| !u.disabled))
+        {
             let Some(key) = self.device_key(&d.public_key) else {
                 tracing::warn!(device_id = d.id, address = %d.address, "excluding device with invalid stored public key");
                 continue;
@@ -352,13 +366,12 @@ impl AppState {
             });
             device_by_ip.insert(d.address, d.id);
         }
-        // A stable order lets the apply task recognize an unchanged peer set.
         peers.sort_by_key(|p| p.ip);
         let acl_rules: Vec<Rule> = rows.acl_rules.into_iter().map(|r| Rule { src: r.src, dst: r.dst }).collect();
         let acl = Acl::compile(&nodes, &acl_rules);
         let mut dns_rules = rows.dns_rules;
         dns_rules.sort_by(|a, b| a.domain.cmp(&b.domain).then_with(|| a.id.cmp(&b.id)));
-        let snap = Snapshot {
+        let snap = Arc::new(Snapshot {
             device_by_ip,
             users,
             roles,
@@ -373,17 +386,13 @@ impl AppState {
             dns_rules,
             settings: rows.settings,
             update_channel: rows.server_update_channel,
-        };
-        let snap = Arc::new(snap);
+        });
         let mut relay = lock(&self.relay);
         relay.retain(&snap);
-        // Keep `installed` aligned with the latest `Arc` when hub peers are unchanged so
-        // `same_hub_policy` hits its O(1) `ptr_eq` fast path on every relay datagram.
         if relay.installed.as_ref().is_some_and(|installed| installed.same_hub_policy(&snap)) {
             relay.installed = Some(Arc::clone(&snap));
         }
-        let mut published = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
-        *published = snap;
+        *wlock(&self.snapshot) = snap;
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -402,14 +411,13 @@ impl AppState {
     pub fn allocate<T>(&self, store: impl FnOnce(Ipv4Addr) -> Result<T, DbError>) -> Result<T, AllocError> {
         let _guard = lock(&self.alloc);
         let used: HashSet<Ipv4Addr> = self.db.devices()?.into_iter().map(|d| d.address).collect();
-        let addr = crate::ipam::allocate(self.network, &used).ok_or(AllocError::Exhausted)?;
+        let addr = allocate_ip(self.network, &used).ok_or(AllocError::Exhausted)?;
         Ok(store(addr)?)
     }
 
     pub(crate) fn device_key(&self, encoded: &str) -> Option<[u8; 32]> {
         let key = codec::decode_key(encoded)?;
         // WireGuard generates canonical field elements below 2^255 - 19.
-        // Multiplication by any clamped scalar maps every low-order input to zero.
         let mut prime = [0xff; 32];
         prime[0] = 0xed;
         prime[31] = 0x7f;
@@ -421,11 +429,7 @@ impl AppState {
 
     /// Only publish pairings and relay credentials after the hub has installed the peer set.
     pub(crate) fn policy_installed(&self, snap: &Snapshot) -> bool {
-        if !self.backend.has_tunnel() {
-            return true;
-        }
-        let installed = lock(&self.relay).installed.clone();
-        installed.is_some_and(|s| s.same_hub_policy(snap))
+        !self.backend.has_tunnel() || lock(&self.relay).installed.as_ref().is_some_and(|s| s.same_hub_policy(snap))
     }
 
     /// The desired tunnel state for one E2EE agent, as served over its control channel.
@@ -437,40 +441,20 @@ impl AppState {
         subnets_capable: bool,
         dns_capable: bool,
     ) -> AgentConfig {
-        let mut cfg = self.build_agent_config(d);
-        let overlay = self.network.cidr();
-        if subnets_capable
-            && d.enabled
-            && d.gateway_enabled
-            && is_gateway_eligible_device(d)
-            && let Some(routes) = snap.device_routes.get(&d.id)
-        {
-            for r in routes.iter().filter(|r| r.enabled) {
-                let Ok(cidr) = Ipv4Cidr::parse_subnet(&r.cidr) else { continue };
-                if cidr.overlaps(overlay) {
-                    continue;
-                }
-                cfg.gateway_routes.push(SubnetRoute { cidr, label: r.label.clone() });
-            }
+        let mut cfg = self.enrollment_config(d);
+        if subnets_capable {
+            cfg.gateway_routes = active_gateway_routes(snap, d, self.network)
+                .map(|(cidr, r)| SubnetRoute { cidr, label: r.label.clone() })
+                .collect();
         }
         let direct = self.direct_lan_endpoints(snap, d);
-        let mut peers = Vec::new();
-        let mut peer_routes = Vec::new();
+        let (mut peers, mut peer_routes) = (Vec::new(), Vec::new());
         for other in snap.device_by_ip.values().filter(|&&id| id != d.id).filter_map(|id| snap.devices.get(id)) {
             let ip = other.address;
             if snap.acl.e2ee.contains(&(d.address, ip)) {
                 let mut allowed_ips = vec![format!("{ip}/32")];
-                if subnets_capable
-                    && other.enabled
-                    && other.gateway_enabled
-                    && is_gateway_eligible_device(other)
-                    && let Some(routes) = snap.device_routes.get(&other.id)
-                {
-                    for r in routes.iter().filter(|r| r.enabled) {
-                        let Ok(cidr) = Ipv4Cidr::parse_subnet(&r.cidr) else { continue };
-                        if cidr.overlaps(overlay) {
-                            continue;
-                        }
+                if subnets_capable {
+                    for (cidr, r) in active_gateway_routes(snap, other, self.network) {
                         allowed_ips.push(cidr.to_string());
                         peer_routes.push(PeerRoute { gateway: ip, cidr, label: r.label.clone() });
                     }
@@ -479,8 +463,6 @@ impl AppState {
                     public_key: other.public_key.clone(),
                     endpoint: direct.get(&ip).cloned().unwrap_or_default(),
                     allowed_ips,
-                    // The shared relay binding and direct probes maintain NAT.
-                    // Let the first application sender initiate the WireGuard handshake.
                     keepalive: 0,
                 });
             }
@@ -490,7 +472,7 @@ impl AppState {
         cfg.relay =
             Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, routes: peer_routes });
         if dns_capable {
-            cfg.dns = self.build_dns_config(snap, d, overlay, subnets_capable);
+            cfg.dns = self.build_dns_config(snap, d, subnets_capable);
             trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
         }
         cfg.version = 0;
@@ -498,7 +480,7 @@ impl AppState {
         cfg
     }
 
-    fn build_dns_config(&self, snap: &Snapshot, d: &Device, overlay: Ipv4Cidr, subnets_capable: bool) -> DnsConfig {
+    fn build_dns_config(&self, snap: &Snapshot, d: &Device, subnets_capable: bool) -> DnsConfig {
         let mut dns = DnsConfig::default();
         if let Some(domain) = normalize_internal_domain(&snap.settings.dns_domain) {
             dns.domain = Some(domain);
@@ -515,14 +497,14 @@ impl AppState {
             dns.hosts.sort();
         }
 
-        let server_ip = self.network.server_ip();
+        let hub_ip = server_ip(self.network);
         let configured_routes: Vec<(Ipv4Cidr, i64, bool)> = snap
             .device_routes
             .values()
             .flatten()
             .filter_map(|r| {
                 let cidr = Ipv4Cidr::parse_subnet(&r.cidr).ok()?;
-                (!cidr.overlaps(overlay)).then_some((cidr, r.device_id, r.enabled))
+                (!cidr.overlaps(self.network)).then_some((cidr, r.device_id, r.enabled))
             })
             .collect();
 
@@ -536,28 +518,24 @@ impl AppState {
                 .copied()
                 .filter(|ns| {
                     let ip = *ns.ip();
-                    if ip == server_ip {
+                    if ip == hub_ip {
                         return false;
                     }
-                    if self.network.contains(ip) {
+                    if self.network.contains_ip(ip) {
                         return ip == d.address
                             || (snap.active_device_at(ip).is_some() && snap.acl.e2ee.contains(&(d.address, ip)));
                     }
                     let matching: Vec<_> =
                         configured_routes.iter().filter(|(cidr, _, _)| cidr.contains_ip(ip)).collect();
-                    if matching.is_empty() {
-                        return true;
-                    }
-                    matching.iter().any(|(_, gw_id, route_enabled)| {
-                        *route_enabled
-                            && snap.active_device(*gw_id).is_some_and(|gw| {
-                                gw.enabled
-                                    && gw.gateway_enabled
-                                    && is_gateway_eligible_device(gw)
-                                    && (gw.id == d.id
-                                        || (subnets_capable && snap.acl.e2ee.contains(&(d.address, gw.address))))
-                            })
-                    })
+                    matching.is_empty()
+                        || matching.iter().any(|(_, gw_id, route_enabled)| {
+                            *route_enabled
+                                && snap.active_device(*gw_id).is_some_and(|gw| {
+                                    is_active_gateway(gw)
+                                        && (gw.id == d.id
+                                            || (subnets_capable && snap.acl.e2ee.contains(&(d.address, gw.address))))
+                                })
+                        })
                 })
                 .collect();
             if !nameservers.is_empty() {
@@ -570,27 +548,18 @@ impl AppState {
 
     // The signed enrollment receipt only bootstraps the hub connection.
     pub(crate) fn enrollment_config(&self, d: &Device) -> AgentConfig {
-        self.build_agent_config(d)
-    }
-
-    fn build_agent_config(&self, d: &Device) -> AgentConfig {
         let mut cfg = AgentConfig {
-            version: 0,
             device_id: u64::try_from(d.id).unwrap_or_default(),
             name: d.name.clone(),
-            address: format!("{}/{}", d.address, self.network.prefix),
-            control: format!("{}:{}", self.network.server_ip(), self.config.wireguard.control_port),
+            address: format!("{}/{}", d.address, self.network.prefix()),
+            control: format!("{}:{}", server_ip(self.network), self.config.wireguard.control_port),
             peers: vec![PeerConfig {
                 public_key: self.server_public_key.clone(),
                 endpoint: self.config.wg_endpoint(),
                 allowed_ips: vec![self.network.to_string()],
                 keepalive: DEFAULT_KEEPALIVE,
             }],
-            relay: None,
-            gateway_routes: Vec::new(),
-            dns: DnsConfig::default(),
-            update: String::new(),
-            update_generation: None,
+            ..AgentConfig::default()
         };
         cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
         cfg
@@ -601,33 +570,21 @@ impl AppState {
         if !self.config.wireguard.lan_peers {
             return HashMap::new();
         }
-        let reports = self.lan_reports.read().unwrap_or_else(PoisonError::into_inner);
-        let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
-        let seen = |id: i64| {
-            let public = stats.get(&id)?.endpoint?.ip();
-            Some(Seen { report: reports.get(&id)?, public })
-        };
+        let (reports, stats) = (rlock(&self.lan_reports), rlock(&self.stats));
+        let seen = |id: i64| Some(Seen { report: reports.get(&id)?, public: stats.get(&id)?.endpoint?.ip() });
         let Some(me) = seen(d.id) else { return HashMap::new() };
         snap.device_by_ip
             .values()
             .filter(|&&id| id != d.id)
             .filter_map(|id| snap.active_device(*id))
             .filter(|o| snap.acl.e2ee.contains(&(d.address, o.address)))
-            .filter_map(|o| {
-                let them = seen(o.id)?;
-                if them.report.direct_port == 0 {
-                    return None;
-                }
-                let mut addr = lan::endpoint(&me, &them)?;
-                addr.set_port(them.report.direct_port);
-                Some((o.address, addr.to_string()))
-            })
+            .filter_map(|o| lan::endpoint(&me, &seen(o.id)?).map(|addr| (o.address, addr.to_string())))
             .collect()
     }
 
     /// Stores what an agent reports about its LAN; wakes the agents when it changed.
     pub fn record_lan(&self, device: i64, report: Option<LanReport>) {
-        let mut reports = self.lan_reports.write().unwrap_or_else(PoisonError::into_inner);
+        let mut reports = wlock(&self.lan_reports);
         let changed = match report {
             Some(r) => reports.insert(device, r.clone()).is_none_or(|old| old != r),
             None => reports.remove(&device).is_some(),
@@ -641,14 +598,12 @@ impl AppState {
     /// Updates cached tunnel statistics and wakes agents if any LAN-reporting
     /// peer's observed public endpoint changed.
     pub fn record_peer_stats(&self, by_device: HashMap<i64, PeerStats>) {
-        // LAN pairing depends on where devices connect from.
         let public = |m: &HashMap<i64, PeerStats>, id| m.get(&id).and_then(|s| s.endpoint).map(|e| e.ip());
         let moved = {
-            let reports = self.lan_reports.read().unwrap_or_else(PoisonError::into_inner);
-            let old = self.stats.read().unwrap_or_else(PoisonError::into_inner);
+            let (reports, old) = (rlock(&self.lan_reports), rlock(&self.stats));
             reports.keys().any(|&id| public(&old, id) != public(&by_device, id))
         };
-        *self.stats.write().unwrap_or_else(PoisonError::into_inner) = by_device;
+        *wlock(&self.stats) = by_device;
         if moved {
             self.notify_agents();
         }
@@ -656,16 +611,17 @@ impl AppState {
 
     /// Live tunnel state of a device.
     pub fn peer_stats(&self, device: i64) -> PeerStats {
-        self.stats.read().unwrap_or_else(PoisonError::into_inner).get(&device).copied().unwrap_or_default()
-    }
-
-    /// Whether a device has a recent handshake.
-    pub fn is_online(&self, device: i64) -> bool {
-        Self::recent(self.peer_stats(device))
+        rlock(&self.stats).get(&device).copied().unwrap_or_default()
     }
 
     fn recent(s: PeerStats) -> bool {
         s.last_handshake.is_some_and(|t| now() - t <= ONLINE_WINDOW)
+    }
+
+    fn apply_gateway_change(&self, changed: bool) {
+        if changed && let Err(e) = self.rebuild() {
+            tracing::warn!(error = %e, "reloading state after gateway opt-in change");
+        }
     }
 
     /// Records changed metadata. Version, consent, and gateway opt-in changes take effect immediately.
@@ -686,7 +642,7 @@ impl AppState {
         );
         let fingerprint = format!("{hostname}\n{os}{update_fields}");
         let t = now();
-        let gateway_changed = {
+        let changed = {
             let mut reports = lock(&self.agent_reports);
             if reports
                 .get(&device)
@@ -706,14 +662,12 @@ impl AppState {
                 }
             }
         };
-        if gateway_changed && let Err(e) = self.rebuild() {
-            tracing::warn!(error = %e, "reloading state after gateway opt-in change");
-        }
+        self.apply_gateway_change(changed);
     }
 
     /// Records a local gateway opt-in update when an agent polls without full metadata.
     pub fn record_gateway_enabled(&self, device: i64, gateway_enabled: bool) {
-        let gateway_changed = {
+        let changed = {
             let mut reports = lock(&self.agent_reports);
             match self.db.set_device_gateway_enabled(device, gateway_enabled) {
                 Ok(true) => {
@@ -727,9 +681,7 @@ impl AppState {
                 }
             }
         };
-        if gateway_changed && let Err(e) = self.rebuild() {
-            tracing::warn!(error = %e, "reloading state after gateway opt-in change");
-        }
+        self.apply_gateway_change(changed);
     }
 
     /// The active update channel for this server (UI/API override or `server.toml` default).
@@ -747,7 +699,7 @@ impl AppState {
 
     /// The most recently observed build on this channel.
     pub fn latest_for(&self, channel: UpdateChannel) -> Option<crate::update::Release> {
-        self.channel_cache(channel).read().unwrap_or_else(PoisonError::into_inner).clone()
+        rlock(self.channel_cache(channel)).clone()
     }
 
     /// Latest version for devices following this channel.
@@ -758,25 +710,22 @@ impl AppState {
     /// API view of a split DNS rule with gateway route hints.
     #[must_use]
     pub fn dns_rule_view(&self, snap: &Snapshot, rule: DnsRuleRecord) -> DnsRuleView {
-        let overlay = self.network.cidr();
         let mut seen = BTreeSet::new();
         let mut gateways = Vec::new();
         for ns in &rule.nameservers {
             let ip = *ns.ip();
             for route in snap.device_routes.values().flatten() {
                 let Ok(cidr) = Ipv4Cidr::parse_subnet(&route.cidr) else { continue };
-                if cidr.overlaps(overlay) || !cidr.contains_ip(ip) {
+                if cidr.overlaps(self.network) || !cidr.contains_ip(ip) {
                     continue;
                 }
                 let Some(device) = snap.devices.get(&route.device_id) else { continue };
                 if seen.insert((device.id, route.cidr.clone())) {
-                    let active =
-                        device.enabled && device.gateway_enabled && route.enabled && is_gateway_eligible_device(device);
                     gateways.push(DnsRuleGateway {
                         device_id: device.id,
                         device_name: device.name.clone(),
                         cidr: route.cidr.clone(),
-                        active,
+                        active: is_active_gateway(device) && route.enabled,
                     });
                 }
             }
@@ -790,23 +739,20 @@ impl AppState {
     /// API view of a device.
     pub fn device_view(&self, snap: &Snapshot, d: &Device) -> DeviceView {
         let s = self.peer_stats(d.id);
-        let agent_latest_version = (d.kind == crate::db::DeviceKind::Agent
-            && warren_proto::valid_version(&d.agent_version))
-        .then(|| self.latest_agent_version(d.update_channel))
-        .flatten();
+        let agent_latest_version = (d.kind == DeviceKind::Agent && warren_proto::valid_version(&d.agent_version))
+            .then(|| self.latest_agent_version(d.update_channel))
+            .flatten();
         let agent_outdated = agent_latest_version
             .as_ref()
-            .is_some_and(|version| warren_proto::is_update_available(d.update_channel, version, &d.agent_version));
-        let routes = snap
-            .device_routes
-            .get(&d.id)
-            .map(|list| list.iter().map(|r| DeviceRouteView::from_parts(d, r.clone())).collect())
-            .unwrap_or_default();
-        let dns_fqdn = (!snap.settings.dns_domain.is_empty() && !d.dns_name.is_empty())
-            .then(|| format!("{}.{}", d.dns_name, snap.settings.dns_domain));
+            .is_some_and(|v| warren_proto::is_update_available(d.update_channel, v, &d.agent_version));
         DeviceView {
-            dns_fqdn,
-            routes,
+            dns_fqdn: (!snap.settings.dns_domain.is_empty() && !d.dns_name.is_empty())
+                .then(|| format!("{}.{}", d.dns_name, snap.settings.dns_domain)),
+            routes: snap
+                .device_routes
+                .get(&d.id)
+                .map(|list| list.iter().map(|r| DeviceRouteView::from_parts(d, r.clone())).collect())
+                .unwrap_or_default(),
             e2ee_peer_count: snap
                 .acl
                 .e2ee
@@ -884,8 +830,6 @@ async fn apply_snapshots<F: Future<Output = Result<(), crate::wg::WgError>>>(
                     notify();
                 }
                 Err(e) => {
-                    // A backend can fail after changing some of its peers.
-                    // Even a return to the last successful snapshot needs applying.
                     tracing::error!(error = %e, "applying tunnel configuration");
                     if matches!(tokio::time::timeout(Duration::from_secs(1), rx.changed()).await, Ok(Err(_))) {
                         return;
@@ -919,7 +863,6 @@ pub async fn stats_task(state: Arc<AppState>) {
             let Some(key) = codec::decode_key(&d.public_key) else { continue };
             let Some(s) = raw.get(&key) else { continue };
             by_device.insert(d.id, *s);
-            // Persist sightings at most once a minute per device.
             if let Some(hs) = s.last_handshake
                 && persisted.get(&d.id).is_none_or(|p| hs - p >= 60)
             {
@@ -948,6 +891,27 @@ pub async fn prune_task(state: Arc<AppState>) {
 mod tests {
     use super::*;
 
+    fn test_state() -> (AppState, User) {
+        let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
+        let certs = Arc::new(
+            CertStore::new(
+                crate::config::TlsMode::SelfSigned,
+                std::path::PathBuf::new(),
+                config.admin_host(),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let state = AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None);
+        let user = state.db.create_user("alice", "unused", "user").unwrap();
+        (state, user)
+    }
+
+    fn key(b: u8) -> String {
+        codec::encode_key(&x25519_dalek::x25519([b; 32], x25519_dalek::X25519_BASEPOINT_BYTES))
+    }
+
     #[tokio::test]
     async fn transient_backend_failure_retries_without_another_edit() {
         let (sender, receiver) = watch::channel(0);
@@ -958,8 +922,7 @@ mod tests {
         });
         let empty = Arc::new(Snapshot::default());
         let desired = std::sync::Mutex::new(Arc::clone(&old));
-        let mut attempts = 0;
-        let mut sender = Some(sender);
+        let (mut attempts, mut sender) = (0, Some(sender));
         let task = apply_snapshots(
             receiver,
             || Arc::clone(&desired.lock().unwrap()),
@@ -976,8 +939,6 @@ mod tests {
                     }
                     2 => {
                         assert!(Arc::ptr_eq(&snap, &empty));
-                        // Return to `old` before retrying: the cleared `installed` marker
-                        // must still force re-applying `old`.
                         *desired.lock().unwrap() = Arc::clone(&old);
                         std::future::ready(Err(crate::wg::WgError::Io {
                             what: "test backend",
@@ -986,7 +947,6 @@ mod tests {
                     }
                     3 => {
                         assert!(Arc::ptr_eq(&snap, &old));
-                        // Closing the watch lets the worker exit once our backend recovered.
                         sender.take();
                         std::future::ready(Ok(()))
                     }
@@ -1002,39 +962,21 @@ mod tests {
 
     #[test]
     fn rebuild_refreshes_installed_only_when_peers_match() {
-        let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
-        let certs = Arc::new(
-            CertStore::new(
-                crate::config::TlsMode::SelfSigned,
-                std::path::PathBuf::new(),
-                config.admin_host(),
-                None,
-                None,
-            )
-            .unwrap(),
-        );
-        let state = AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None);
-        let user = state.db.create_user("alice", "unused", "user").unwrap();
-        let key = |b| codec::encode_key(&x25519_dalek::x25519([b; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
+        let (state, user) = test_state();
         state.db.create_device(user.id, "a", &key(4), Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         state.rebuild().unwrap();
-
-        // An ACL-only rebuild before any backend apply must keep `installed` empty.
         state.db.create_acl_rule(crate::acl::Subject::Any, crate::acl::Subject::Any, "all").unwrap();
         state.rebuild().unwrap();
         assert!(lock(&state.relay).installed.is_none());
 
         let applied = state.snapshot();
         lock(&state.relay).installed = Some(Arc::clone(&applied));
-
-        // An ACL-only rebuild with unchanged peers refreshes `installed` to `Arc::ptr_eq`.
         state.db.create_acl_rule(crate::acl::Subject::User(user.id), crate::acl::Subject::Any, "u").unwrap();
         state.rebuild().unwrap();
         let acl_snap = state.snapshot();
         assert!(!Arc::ptr_eq(&applied, &acl_snap));
         assert!(lock(&state.relay).installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, &acl_snap)));
 
-        // Adding a peer changes `peers`, so `installed` stays on the prior snapshot until applied.
         state.db.create_device(user.id, "b", &key(5), Ipv4Addr::new(10, 77, 0, 3)).unwrap();
         state.rebuild().unwrap();
         let installed = lock(&state.relay).installed.clone().unwrap();
@@ -1043,45 +985,27 @@ mod tests {
 
     #[test]
     fn encrypted_config_and_route_view_suppress_ineligible_os_even_if_gateway_flag_set() {
-        let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
-        let certs = Arc::new(
-            CertStore::new(
-                crate::config::TlsMode::SelfSigned,
-                std::path::PathBuf::new(),
-                config.admin_host(),
-                None,
-                None,
-            )
-            .unwrap(),
-        );
-        let state = AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None);
-        let user = state.db.create_user("alice", "unused", "user").unwrap();
-        let key = |b| codec::encode_key(&x25519_dalek::x25519([b; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
+        let (state, user) = test_state();
         let mac_id = state.db.create_device(user.id, "mac", &key(4), Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         let peer_id = state.db.create_device(user.id, "peer", &key(5), Ipv4Addr::new(10, 77, 0, 3)).unwrap();
-        let route =
-            state.db.create_device_route(mac_id, "192.168.90.0/24", "Staged", true, state.network.cidr()).unwrap();
+        let route = state.db.create_device_route(mac_id, "192.168.90.0/24", "Staged", true, state.network).unwrap();
         state.rebuild().unwrap();
 
-        // Simulate a snapshot with an ineligible OS and a stale `gateway_enabled = true`.
+        let base = state.snapshot();
         let mut snap = Snapshot {
-            devices: state.snapshot().devices.clone(),
-            device_routes: state.snapshot().device_routes.clone(),
-            device_by_ip: state.snapshot().device_by_ip.clone(),
-            acl: state.snapshot().acl.clone(),
+            devices: base.devices.clone(),
+            device_routes: base.device_routes.clone(),
+            device_by_ip: base.device_by_ip.clone(),
+            acl: base.acl.clone(),
             ..Snapshot::default()
         };
         let mac = snap.devices.get_mut(&mac_id).unwrap();
-        mac.os = "macos-aarch64".to_string();
+        mac.os = "macos-aarch64".into();
         mac.gateway_enabled = true;
-        let mac_copy = mac.clone();
-        let peer = snap.devices.get(&peer_id).unwrap().clone();
+        let (mac_copy, peer) = (mac.clone(), snap.devices[&peer_id].clone());
 
         assert!(!DeviceRouteView::from_parts(&mac_copy, route).active);
-
-        let mac_cfg = state.encrypted_config(&snap, &mac_copy, [9; 32], true, false);
-        assert_eq!(mac_cfg.gateway_routes, []);
-
+        assert_eq!(state.encrypted_config(&snap, &mac_copy, [9; 32], true, false).gateway_routes, []);
         let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], true, false);
         let relay = peer_cfg.relay.as_ref().unwrap();
         assert_eq!(relay.routes, []);
@@ -1092,14 +1016,17 @@ mod tests {
     #[test]
     fn trim_dns_hosts_reserves_http_header_headroom_and_parses_cleanly() {
         let hosts: Vec<DnsHost> = (0u32..10_000)
-            .map(|i| {
-                let b = u8::try_from((i / 250) + 1).unwrap();
-                let c = u8::try_from((i % 250) + 2).unwrap();
-                DnsHost { name: format!("device-{i:05}"), address: Ipv4Addr::new(10, 77, b, c) }
+            .map(|i| DnsHost {
+                name: format!("device-{i:05}"),
+                address: Ipv4Addr::new(
+                    10,
+                    77,
+                    u8::try_from((i / 250) + 1).unwrap(),
+                    u8::try_from((i % 250) + 2).unwrap(),
+                ),
             })
             .collect();
         let mut cfg = AgentConfig {
-            version: 0,
             device_id: 1,
             name: "laptop".into(),
             address: "10.77.0.2/16".into(),
@@ -1110,25 +1037,16 @@ mod tests {
                 allowed_ips: vec!["10.77.0.0/16".into()],
                 keepalive: DEFAULT_KEEPALIVE,
             }],
-            relay: None,
-            gateway_routes: Vec::new(),
             dns: DnsConfig { domain: Some("warren.internal".into()), rules: Vec::new(), hosts },
-            update: String::new(),
-            update_generation: None,
+            ..AgentConfig::default()
         };
         assert!(cfg.to_kv().encode().len() > crate::agent_api::MAX_CONFIG_BYTES);
 
         trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
         cfg.version = u64::MAX >> 1;
         let encoded = cfg.to_kv().encode();
-        assert!(
-            encoded.len() <= crate::agent_api::MAX_CONFIG_BYTES - 1024,
-            "encoded length {} exceeded header headroom budget",
-            encoded.len()
-        );
-        assert!(cfg.dns.hosts.len() > 1000);
-        assert!(cfg.dns.hosts.len() < 10_000);
-        let parsed = AgentConfig::from_kv(&warren_proto::Kv::parse(&encoded).unwrap()).unwrap();
-        assert_eq!(parsed, cfg);
+        assert!(encoded.len() <= crate::agent_api::MAX_CONFIG_BYTES - 1024);
+        assert!((1001..10_000).contains(&cfg.dns.hosts.len()));
+        assert_eq!(AgentConfig::from_kv(&warren_proto::Kv::parse(&encoded).unwrap()).unwrap(), cfg);
     }
 }

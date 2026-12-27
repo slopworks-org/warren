@@ -2,7 +2,6 @@
 <resources>
     <string name="warren_ui_route_detail" translatable="false">%1$s · %2$s</string>
     <string name="warren_ui_external_route_gateway_named" translatable="false">%1$s (%2$s)</string>
-    <string name="warren_ui_brand" translatable="false">Warren</string>
     <string name="warren_ui_back">Back</string>
     <string name="warren_ui_close">Close</string>
     <string name="warren_ui_connected">Connected</string>
@@ -21,7 +20,6 @@
     <string name="warren_ui_relay">Via server</string>
     <string name="warren_ui_blind_relay">Blind relay</string>
     <string name="warren_ui_e2ee_path">%1$s · E2EE</string>
-    <string name="warren_ui_path_unavailable">Unavailable</string>
     <string name="warren_ui_expanded">Expanded</string>
     <string name="warren_ui_collapsed">Collapsed</string>
     <string name="warren_ui_connection">Connection</string>
@@ -33,7 +31,6 @@
     <string name="warren_ui_through_vpn">Through the VPN from all apps</string>
     <string name="warren_ui_through_vpn_with_external">Through the VPN, including active external networks</string>
     <string name="warren_ui_other_internet">Other internet traffic</string>
-    <string name="warren_ui_bypasses_vpn">Direct</string>
     <string name="warren_ui_accept_external_routes">Accept external routes</string>
     <string name="warren_ui_accept_external_routes_detail">Route remote networks advertised by gateway devices through the VPN</string>
     <string name="warren_ui_accept_dns">Private DNS &amp; device names</string>
@@ -41,14 +38,12 @@
     <string name="warren_ui_accept_dns_domain_active">Active for %1$s and configured private zones</string>
     <string name="warren_ui_private_dns">Private DNS</string>
     <string name="warren_ui_dns_internal_domain">Internal device naming domain</string>
-    <string name="warren_ui_dns_active">Active</string>
-    <string name="warren_ui_dns_opted_out">Disabled locally</string>
+    <string name="warren_ui_route_active">Active</string>
+    <string name="warren_ui_route_opted_out">Disabled locally</string>
     <string name="warren_ui_dns_private_dns_note">Android’s system Private DNS (strict mode) may bypass VPN DNS.</string>
     <string name="warren_ui_external_routes">External networks</string>
     <string name="warren_ui_devices">Devices</string>
     <string name="warren_ui_external_route_via">Via %1$s</string>
-    <string name="warren_ui_external_route_active">Active</string>
-    <string name="warren_ui_external_route_opted_out">Disabled locally</string>
     <string name="warren_ui_external_route_conflict">Conflicts with local network</string>
     <string name="warren_ui_auto_connect">Automatic reconnection</string>
     <string name="warren_ui_auto_connect_detail">After a network change or restart</string>

@@ -1,10 +1,10 @@
 package org.slopworks.warren.agent
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
@@ -36,90 +36,59 @@ internal class ProfileStore(
     private val writeReadyHint: (Boolean) -> Unit = {},
 ) {
     constructor(context: Context) : this(
-        File(context.noBackupFilesDir, "agent"),
-        context.getSharedPreferences("connection", Context.MODE_PRIVATE),
+        file = File(context.noBackupFilesDir, "agent"),
+        prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE),
     )
 
-    private constructor(file: File, prefs: SharedPreferences) :
-        this(
-            AtomicFile(file),
-            { prefs.getBoolean("connected", false) },
-            { file.exists() || File(file.parentFile, "${file.name}.bak").exists() },
-            { if (prefs.contains("ready")) prefs.getBoolean("ready", false) else null },
-            { ready -> prefs.edit().putBoolean("ready", ready).apply() },
-        )
-
-    private constructor(
-        atomic: AtomicFile,
-        legacyWantsVpn: () -> Boolean,
-        fileExists: () -> Boolean,
-        readReadyHint: () -> Boolean?,
-        writeReadyHint: (Boolean) -> Unit,
-    ) : this(
-        atomic::readFully,
-        { atomic.writeVerified(it) },
-        ::androidKey,
-        legacyWantsVpn,
-        fileExists,
-        readReadyHint,
-        writeReadyHint,
+    private constructor(file: File, prefs: android.content.SharedPreferences, atomic: AtomicFile = AtomicFile(file)) : this(
+        readBytes = atomic::readFully,
+        writeBytes = atomic::writeVerified,
+        key = ::androidKey,
+        legacyWantsVpn = { prefs.getBoolean("connected", false) },
+        fileExists = { file.exists() || File(file.parentFile, "${file.name}.bak").exists() },
+        readReadyHint = { if (prefs.contains("ready")) prefs.getBoolean("ready", false) else null },
+        writeReadyHint = { ready -> prefs.edit { putBoolean("ready", ready) } },
     )
 
     fun canConnectFast(): Boolean = readReadyHint() ?: fileExists()
 
     fun enableVpnIfEnrolled(): Boolean = synchronized(lock) {
         val json = read()
-        if (!json.has("key") || json.retiring()) return false
-        if (!json.wantsVpn()) {
-            write(json.put("connected", true))
-        }
+        if (!json.ready()) return false
+        if (!json.wantsVpn()) write(json.put("connected", true))
         true
     }
 
     var wantsVpn: Boolean
-        get() = synchronized(lock) {
-            val json = read()
-            json.wantsVpn()
-        }
+        get() = synchronized(lock) { read().wantsVpn() }
         set(value) = synchronized(lock) {
             val json = read()
-            if (value) check(json.has("key") && !json.retiring())
-            if (json.wantsVpn() != value) {
-                write(json.put("connected", value))
-            }
+            if (value) check(json.ready())
+            if (json.wantsVpn() != value) write(json.put("connected", value))
         }
 
     fun load(): Profile? = synchronized(lock) { read().profile() }
-
-    fun activeProfile(): Profile? = synchronized(lock) {
-        val json = read()
-        if (json.wantsVpn()) json.profile() else null
-    }
-
-    fun enrollmentState(): Pair<Profile?, Boolean> = synchronized(lock) {
-        val json = read()
-        json.profile() to json.has("pending")
-    }
+    fun activeProfile(): Profile? = synchronized(lock) { read().takeIf { it.wantsVpn() }?.profile() }
+    fun enrollmentState(): Pair<Profile?, Boolean> = synchronized(lock) { read().let { it.profile() to it.has("pending") } }
 
     fun beginEnrollment(pending: PendingEnrollment) = synchronized(lock) {
         val json = read()
         check(!json.has("pending"))
-        val transaction = JSONObject()
+        write(json.put("pending", JSONObject()
             .put("server", pending.server)
             .put("key", pending.privateKey)
             .put("token", Base64.getEncoder().encodeToString(pending.token))
             .put("nonce", pending.request.nonce)
-            .put("request", pending.request.body)
-        write(json.put("pending", transaction))
+            .put("request", pending.request.body)))
     }
 
     fun pendingEnrollment(): PendingEnrollment = synchronized(lock) {
-        val transaction = read().getJSONObject("pending")
+        val tx = read().getJSONObject("pending")
         PendingEnrollment(
-            transaction.getString("server"),
-            transaction.privateKey(),
-            Base64.getDecoder().decode(transaction.getString("token")),
-            SignedRequest(transaction.getString("nonce"), transaction.getString("request")),
+            tx.getString("server"),
+            tx.privateKey(),
+            Base64.getDecoder().decode(tx.getString("token")),
+            SignedRequest(tx.getString("nonce"), tx.getString("request")),
         )
     }
 
@@ -130,11 +99,9 @@ internal class ProfileStore(
 
     fun pauseForEnrollment(pending: PendingEnrollment) = synchronized(lock) {
         val json = read()
-        val transaction = json.transaction(pending)
-        if (json.has("key") && !json.retiring()) {
-            // Keep the receipt and old profile after an interrupted replacement.
-            // Neither a boot restore nor a tile tap may start it in this state.
-            transaction.put("retiring", true)
+        val tx = json.transaction(pending)
+        if (json.ready()) {
+            tx.put("retiring", true)
             write(json.put("connected", false))
         }
     }
@@ -159,23 +126,16 @@ internal class ProfileStore(
     private fun JSONObject.transaction(pending: PendingEnrollment): JSONObject =
         getJSONObject("pending").also { check(it.getString("request") == pending.request.body) }
 
-    private fun JSONObject.retiring(): Boolean = optJSONObject("pending")?.optBoolean("retiring") == true
-
-    private fun JSONObject.ready(): Boolean = has("key") && !retiring()
+    private fun JSONObject.retiring() = optJSONObject("pending")?.optBoolean("retiring") == true
+    private fun JSONObject.ready() = has("key") && !retiring()
+    private fun JSONObject.wantsVpn() = ready() && optBoolean("connected", legacyWantsVpn())
+    private fun JSONObject.privateKey() = getString("key").also { require(Regex("[0-9a-f]{64}").matches(it)) }
+    private fun JSONObject.profile(): Profile? =
+        if (has("key")) Profile(getString("server"), privateKey(), AgentConfig.parse(Pairs.parse(getString("config")))) else null
 
     private fun syncReadyHint(ready: Boolean) {
         if (readReadyHint() != ready) writeReadyHint(ready)
     }
-
-    private fun JSONObject.wantsVpn(): Boolean =
-        has("key") && !retiring() && optBoolean("connected", legacyWantsVpn())
-
-    private fun JSONObject.privateKey(): String =
-        getString("key").also { require(Regex("[0-9a-f]{64}").matches(it)) }
-
-    private fun JSONObject.profile(): Profile? =
-        if (has("key")) Profile(getString("server"), privateKey(), AgentConfig.parse(Pairs.parse(getString("config"))))
-        else null
 
     private fun read(): JSONObject {
         val bytes = try {
@@ -185,16 +145,11 @@ internal class ProfileStore(
             return JSONObject()
         }
         require(bytes.size in 29..(1024 * 1024))
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
-        val plain = cipher.doFinal(bytes, 12, bytes.size - 12)
-        val json = try {
-            JSONObject(String(plain, Charsets.UTF_8))
-        } finally {
-            plain.fill(0)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         }
-        // Rewrite legacy files before making them available to readers or writers.
-        // The store lock covers migration, intent changes and all config saves.
+        val plain = cipher.doFinal(bytes, 12, bytes.size - 12)
+        val json = try { JSONObject(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
         if (json.has("config")) {
             val wire = json.getString("config")
             val bootstrap = AgentConfig.bootstrapWire(wire)
@@ -205,15 +160,10 @@ internal class ProfileStore(
     }
 
     private fun write(json: JSONObject) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key(true))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(true)) }
         check(cipher.iv.size == 12)
         val plain = json.toString().toByteArray(Charsets.UTF_8)
-        val bytes = try {
-            cipher.iv + cipher.doFinal(plain)
-        } finally {
-            plain.fill(0)
-        }
+        val bytes = try { cipher.iv + cipher.doFinal(plain) } finally { plain.fill(0) }
         writeBytes(bytes)
         syncReadyHint(json.ready())
     }
@@ -248,7 +198,5 @@ private fun AtomicFile.writeVerified(bytes: ByteArray) {
         throw e
     }
     finishWrite(out)
-    // AtomicFile reports a failed rename in the log. Verify the committed
-    // bytes before allowing a request to consume its token.
     check(readFully().contentEquals(bytes))
 }

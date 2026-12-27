@@ -15,8 +15,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.slopworks.warren.TEST_RELAY_SESSION
 import org.slopworks.warren.agent.AgentClient
-import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.Endpoint
@@ -26,27 +26,25 @@ import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.RoutePage
 import org.slopworks.warren.agent.RoutePeer
-import java.net.InetAddress
+import org.slopworks.warren.loopbackConfig
+import org.slopworks.warren.loopbackServer
+import org.slopworks.warren.readRequestPath
+import org.slopworks.warren.writeHttp
 import java.net.ServerSocket
-import java.net.Socket
-
-internal const val TEST_RELAY_SESSION = "0123456789abcdef0123456789abcdef"
 
 class LiveRoutesTest {
     @Test
     fun consecutiveUnchangedCellularPollsRenewBeforeThePreviousLeaseExpires() = runBlocking {
         val poll = PeerPoll.NO_LAN
-        listener().use { server ->
+        loopbackServer().use { server ->
             val config = config(server, revision)
             val replies = async(Dispatchers.IO) {
                 repeat(4) {
                     server.accept().use { socket ->
-                        val path = socket.request()
-                        assertTrue(path.contains("&wait=${poll.waitSeconds}&"))
-                        assertTrue(path.contains("&subnets=1&"))
-                        assertTrue(path.contains("&dns=1&"))
-                        assertTrue(path.contains("&session=$TEST_RELAY_SESSION&"))
-                        socket.respond("304 Not Modified")
+                        val path = socket.readRequestPath(assertLoopback = true)
+                        assertTrue(path.contains("&wait=${poll.waitSeconds}&") && path.contains("&subnets=1&") &&
+                            path.contains("&dns=1&") && path.contains("&session=$TEST_RELAY_SESSION&"))
+                        socket.writeHttp("304 Not Modified")
                     }
                 }
             }
@@ -72,27 +70,26 @@ class LiveRoutesTest {
 
     @Test
     fun directoryDenialRetiresPendingPollBeforeBackoffAndPreservesIntentUntilStop() = runBlocking {
-        listener().use { server ->
+        loopbackServer().use { server ->
             val profile = Profile("https://hub.example", "f".repeat(64), config(server, revision, next = null))
             val staleStarted = Channel<Unit>()
             val replies = async(Dispatchers.IO) {
                 repeat(2) {
                     server.accept().use { socket ->
-                        assertTrue(socket.request().startsWith("/agent/v1/config?v=42&wait=0&"))
-                        socket.respond("304 Not Modified")
+                        assertTrue(socket.readRequestPath(assertLoopback = true).startsWith("/agent/v1/config?v=42&wait=0&"))
+                        socket.writeHttp("304 Not Modified")
                     }
                     server.accept().use { stale ->
-                        assertEquals(path(staleRevision), stale.request())
+                        assertEquals(path(staleRevision), stale.readRequestPath(assertLoopback = true))
                         staleStarted.send(Unit)
                         server.accept().use { first ->
                             server.accept().use { second ->
-                                val requests = listOf(first, second).associateBy { it.request() }
+                                val requests = listOf(first, second).associateBy { it.readRequestPath(assertLoopback = true) }
                                 val pending = requests.entries.single { it.key.startsWith("/agent/v1/config?v=42&wait=50&") }.value
-                                requests.getValue(path(revision)).respond("403 Forbidden")
-                                // The pending poll receives no response. Retirement closes its socket.
+                                requests.getValue(path(revision)).writeHttp("403 Forbidden")
                                 assertEquals(-1, pending.getInputStream().read())
                                 assertEquals(-1, stale.getInputStream().read())
-                                runCatching { stale.respond("200 OK", pageBody(staleRevision, "obsolete")) }
+                                runCatching { stale.writeHttp("200 OK", pageBody(staleRevision, "obsolete")) }
                             }
                         }
                     }
@@ -170,7 +167,7 @@ class LiveRoutesTest {
 
     @Test
     fun directoryConflictRetriesWithoutWithdrawingHealthyForwarding() = runBlocking {
-        listener().use { server ->
+        loopbackServer().use { server ->
             val current = config(server, revision)
             val replies = async(Dispatchers.IO) {
                 for ((expected, status, body) in listOf(
@@ -180,8 +177,8 @@ class LiveRoutesTest {
                     Triple("/agent/v1/config?v=42&wait=0&", "304 Not Modified", ""),
                 )) {
                     server.accept().use { socket ->
-                        assertTrue(socket.request().startsWith(expected))
-                        socket.respond(status, body)
+                        assertTrue(socket.readRequestPath(assertLoopback = true).startsWith(expected))
+                        socket.writeHttp(status, body)
                     }
                 }
             }
@@ -207,16 +204,13 @@ class LiveRoutesTest {
 
     @Test
     fun truncatedAndMalformed403OnRouteDirectoryStillRevoke() = runBlocking {
-        listener().use { server ->
+        loopbackServer().use { server ->
             val current = config(server, revision)
-            val rawReplies = listOf(
-                "HTTP/1.0 403 Forbidden\r\n",
-                "HTTP/1.0 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n",
-            )
+            val rawReplies = listOf("HTTP/1.0 403 Forbidden\r\n", "HTTP/1.0 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n")
             val replies = async(Dispatchers.IO) {
                 for (raw in rawReplies) {
                     server.accept().use { socket ->
-                        assertEquals(path(revision), socket.request())
+                        assertEquals(path(revision), socket.readRequestPath(assertLoopback = true))
                         socket.getOutputStream().write(raw.toByteArray())
                     }
                 }
@@ -229,31 +223,12 @@ class LiveRoutesTest {
         }
     }
 
-    private fun listener() = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
-
-    private fun Socket.request(): String {
-        soTimeout = 5000
-        assertEquals("127.0.0.1", inetAddress.hostAddress)
-        val input = getInputStream().bufferedReader()
-        val first = input.readLine()
-        while (!input.readLine().isNullOrEmpty()) { /* Consume request headers. */ }
-        return first.split(' ')[1]
-    }
-
-    private fun Socket.respond(status: String, body: String = "") {
-        getOutputStream().write("HTTP/1.0 $status\r\nContent-Length: ${body.length}\r\n\r\n$body".toByteArray())
-    }
-
-    private fun config(server: ServerSocket, revision: String, next: String? = "127.0.0.3") = AgentConfig(
-        wire = "", version = 42u, deviceId = 7u, name = "Android",
-        address = Prefix.parse("127.0.0.1/8"), control = Endpoint("127.0.0.1", server.localPort),
-        hub = Peer("hub-key", Endpoint("hub.example", 51820), listOf(Prefix.parse("127.0.0.0/8")), 25),
-        lan = listOf(lanPeer), routePeers = null,
+    private fun config(server: ServerSocket, revision: String, next: String? = "127.0.0.3") = loopbackConfig(
+        server.localPort, lan = listOf(lanPeer),
         routePage = RoutePage(revision, listOf(RoutePeer("1".repeat(32), Ipv4.parse("127.0.0.3"), "cached")), next),
     )
 
     private fun path(revision: String) = "/agent/v1/routes?revision=$revision&after=127.0.0.3"
-
     private fun pageBody(revision: String, name: String) =
         "route_peers=2\nroute_revision=$revision\nroute_next=end\nroute_peer=${"2".repeat(32)} 127.0.0.4 $name\n"
 

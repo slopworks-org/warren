@@ -16,17 +16,11 @@ use warren_proto::{DnsConfig, DnsRule};
 
 /// Default per-upstream UDP read timeout.
 pub const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Consecutive upstream failures before entering cooldown.
 const FAILURE_THRESHOLD: u32 = 3;
-/// Cooldown duration after hitting [`FAILURE_THRESHOLD`].
 const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(10);
-/// Maximum concurrent in-flight upstream forwarding threads across all zones.
 const MAX_IN_FLIGHT: usize = 32;
-/// Maximum concurrent in-flight upstream forwarding threads per rule zone.
 const MAX_IN_FLIGHT_PER_ZONE: usize = 8;
-/// Maximum UDP DNS payload size accepted (supports EDNS0).
 const MAX_UDP_PACKET: usize = 4096;
-/// Listener poll slice so shutdown is noticed even if a wake packet is lost.
 const LISTENER_POLL: Duration = Duration::from_millis(200);
 
 /// Live DNS routing table served by [`DnsServer`].
@@ -61,20 +55,19 @@ impl DnsTable {
                 if !prefix.contains('.')
                     && let Some(&ip) = self.hosts.get(prefix)
                 {
-                    let is_a_query = (query.qclass == CLASS_IN || query.qclass == CLASS_ANY)
+                    let is_a = (query.qclass == CLASS_IN || query.qclass == CLASS_ANY)
                         && (query.qtype == TYPE_A || query.qtype == TYPE_ANY);
-                    let packet = if is_a_query {
+                    return Resolution::Local(if is_a {
                         wire::encode_a_response(query, ip, INTERNAL_TTL)
                     } else {
                         wire::encode_empty_response(query, ResponseCode::NoError, true)
-                    };
-                    return Resolution::Local(packet);
+                    });
                 }
                 return Resolution::Local(wire::encode_empty_response(query, ResponseCode::NxDomain, true));
             }
         }
         for rule in &self.rules {
-            if matches_zone(&query.qname, &rule.domain) {
+            if query.qname == rule.domain || strip_domain_suffix(&query.qname, &rule.domain).is_some() {
                 return Resolution::Forward { zone: rule.domain.clone(), nameservers: rule.nameservers.clone() };
             }
         }
@@ -89,20 +82,12 @@ enum Resolution {
 
 fn strip_domain_suffix<'a>(qname: &'a str, domain: &str) -> Option<&'a str> {
     let prefix_len = qname.len().checked_sub(domain.len() + 1)?;
-    if qname.as_bytes().get(prefix_len) == Some(&b'.') && qname.ends_with(domain) {
-        Some(&qname[..prefix_len])
-    } else {
-        None
-    }
+    (qname.as_bytes().get(prefix_len) == Some(&b'.') && qname.ends_with(domain)).then(|| &qname[..prefix_len])
 }
 
-fn matches_zone(qname: &str, zone: &str) -> bool {
-    qname == zone || strip_domain_suffix(qname, zone).is_some()
-}
-
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 struct UpstreamState {
-    consecutive_failures: u32,
+    failures: u32,
     cooldown_until: Option<Instant>,
 }
 
@@ -116,19 +101,14 @@ impl HealthTracker {
         Self { states: Mutex::new(HashMap::new()), cooldown }
     }
 
-    /// Returns eligible nameservers (not in cooldown), ordered healthiest-first.
     fn select_candidates(&self, nameservers: &[SocketAddrV4], now: Instant) -> Vec<SocketAddrV4> {
         let states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut eligible: Vec<(u32, usize, SocketAddrV4)> = nameservers
+        let mut eligible: Vec<_> = nameservers
             .iter()
             .enumerate()
             .filter_map(|(idx, &ns)| {
-                let state = states.get(&ns).copied().unwrap_or_default();
-                if state.cooldown_until.is_some_and(|until| now < until) {
-                    None
-                } else {
-                    Some((state.consecutive_failures, idx, ns))
-                }
+                let s = states.get(&ns).copied().unwrap_or_default();
+                s.cooldown_until.is_none_or(|until| now >= until).then_some((s.failures, idx, ns))
             })
             .collect();
         eligible.sort_by_key(|&(failures, idx, _)| (failures, idx));
@@ -136,68 +116,48 @@ impl HealthTracker {
     }
 
     fn record_success(&self, addr: SocketAddrV4) {
-        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-        states.remove(&addr);
+        self.states.lock().unwrap_or_else(PoisonError::into_inner).remove(&addr);
     }
 
     fn record_failure(&self, addr: SocketAddrV4, now: Instant) {
         let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = states.entry(addr).or_default();
-        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= FAILURE_THRESHOLD {
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= FAILURE_THRESHOLD {
             entry.cooldown_until = Some(now + self.cooldown);
         }
     }
 
     fn prune(&self, rules: &[DnsRule]) {
         let active: HashSet<SocketAddrV4> = rules.iter().flat_map(|r| r.nameservers.iter().copied()).collect();
-        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-        states.retain(|addr, _| active.contains(addr));
+        self.states.lock().unwrap_or_else(PoisonError::into_inner).retain(|addr, _| active.contains(addr));
     }
 }
 
-#[derive(Default)]
-struct InFlightState {
-    total: usize,
-    per_zone: HashMap<String, usize>,
-}
-
-struct InFlightLimiter {
-    state: Mutex<InFlightState>,
-}
+struct InFlightLimiter(Mutex<(usize, HashMap<String, usize>)>);
 
 impl InFlightLimiter {
-    fn new() -> Self {
-        Self { state: Mutex::new(InFlightState::default()) }
-    }
-
     fn try_acquire(self: &Arc<Self>, zone: String) -> Option<InFlightGuard> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.total >= MAX_IN_FLIGHT {
+        let mut st = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.0 >= MAX_IN_FLIGHT || st.1.get(&zone).copied().unwrap_or(0) >= MAX_IN_FLIGHT_PER_ZONE {
             return None;
         }
-        if state.per_zone.get(&zone).copied().unwrap_or(0) >= MAX_IN_FLIGHT_PER_ZONE {
-            return None;
-        }
-        state.total += 1;
-        *state.per_zone.entry(zone.clone()).or_insert(0) += 1;
-        Some(InFlightGuard { limiter: Arc::clone(self), zone })
+        st.0 += 1;
+        *st.1.entry(zone.clone()).or_insert(0) += 1;
+        Some(InFlightGuard(Arc::clone(self), zone))
     }
 }
 
-struct InFlightGuard {
-    limiter: Arc<InFlightLimiter>,
-    zone: String,
-}
+struct InFlightGuard(Arc<InFlightLimiter>, String);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut state = self.limiter.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.total = state.total.saturating_sub(1);
-        if let Some(count) = state.per_zone.get_mut(&self.zone) {
+        let mut st = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        st.0 = st.0.saturating_sub(1);
+        if let Some(count) = st.1.get_mut(&self.1) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                state.per_zone.remove(&self.zone);
+                st.1.remove(&self.1);
             }
         }
     }
@@ -215,15 +175,10 @@ fn bind_first(addrs: &[SocketAddrV4]) -> io::Result<(UdpSocket, SocketAddrV4)> {
     let mut last_err = io::Error::new(io::ErrorKind::InvalidInput, "no listen addresses provided");
     for &addr in addrs {
         match UdpSocket::bind(addr) {
-            Ok(sock) => {
-                let bound = match sock.local_addr()? {
-                    SocketAddr::V4(v4) => v4,
-                    SocketAddr::V6(_) => {
-                        return Err(io::Error::other("unexpected IPv6 socket bound for IPv4 address"));
-                    }
-                };
-                return Ok((sock, bound));
-            }
+            Ok(sock) => match sock.local_addr()? {
+                SocketAddr::V4(v4) => return Ok((sock, v4)),
+                SocketAddr::V6(_) => return Err(io::Error::other("unexpected IPv6 socket bound for IPv4 address")),
+            },
             Err(e) => last_err = e,
         }
     }
@@ -251,28 +206,25 @@ impl DnsServer {
         upstream_timeout: Duration,
         cooldown: Duration,
     ) -> Result<Self> {
-        let (sock, bound) = bind_first(preferred_addrs).map_err(Error::io("binding local DNS resolver socket"))?;
+        let (sock, addr) = bind_first(preferred_addrs).map_err(Error::io("binding local DNS resolver socket"))?;
         sock.set_read_timeout(Some(LISTENER_POLL)).map_err(Error::io("configuring local DNS socket timeout"))?;
 
-        let listen_sock = Arc::new(sock);
         let shared_table = Arc::new(RwLock::new(table));
         let health = Arc::new(HealthTracker::new(cooldown));
         let stop = Arc::new(AtomicBool::new(false));
         let ctx = Arc::new(ForwardContext {
-            listen_sock: Arc::clone(&listen_sock),
+            listen_sock: Arc::new(sock),
             health: Arc::clone(&health),
             stop: Arc::clone(&stop),
-            in_flight: Arc::new(InFlightLimiter::new()),
+            in_flight: Arc::new(InFlightLimiter(Mutex::default())),
             upstream_timeout,
         });
-
-        let table_for_thread = Arc::clone(&shared_table);
+        let table_ref = Arc::clone(&shared_table);
         let thread = thread::Builder::new()
             .name("warren-dns".into())
-            .spawn(move || serve_loop(&table_for_thread, &ctx))
+            .spawn(move || serve_loop(&table_ref, &ctx))
             .map_err(Error::io("starting local DNS resolver thread"))?;
-
-        Ok(Self { addr: bound, table: shared_table, health, stop, thread: Some(thread) })
+        Ok(Self { addr, table: shared_table, health, stop, thread: Some(thread) })
     }
 
     /// Returns the local IPv4 socket address this resolver is listening on.
@@ -284,8 +236,7 @@ impl DnsServer {
     /// Updates the live DNS table in-place without rebinding the UDP socket.
     pub fn update_table(&self, table: DnsTable) {
         self.health.prune(&table.rules);
-        let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
-        *guard = table;
+        *self.table.write().unwrap_or_else(PoisonError::into_inner) = table;
     }
 }
 
@@ -329,50 +280,31 @@ fn serve_loop(table: &RwLock<DnsTable>, ctx: &Arc<ForwardContext>) {
             ParseResult::FormErr { id, rd } => {
                 let _ = ctx.listen_sock.send_to(&wire::encode_formerr(id, rd), peer);
             }
-            ParseResult::Query(query) => {
-                let resolution = {
-                    let guard = table.read().unwrap_or_else(PoisonError::into_inner);
-                    guard.resolve(&query)
-                };
-                match resolution {
-                    Resolution::Local(reply) => {
-                        let _ = ctx.listen_sock.send_to(&reply, peer);
-                    }
-                    Resolution::Forward { zone, nameservers } => {
-                        dispatch_forward(ctx, peer, packet.to_vec(), &query, zone, &nameservers);
+            ParseResult::Query(query) => match table.read().unwrap_or_else(PoisonError::into_inner).resolve(&query) {
+                Resolution::Local(reply) => {
+                    let _ = ctx.listen_sock.send_to(&reply, peer);
+                }
+                Resolution::Forward { zone, nameservers } => {
+                    let servfail = wire::encode_empty_response(&query, ResponseCode::ServFail, false);
+                    let candidates = ctx.health.select_candidates(&nameservers, Instant::now());
+                    let Some(slot) = (!candidates.is_empty()).then(|| ctx.in_flight.try_acquire(zone)).flatten() else {
+                        let _ = ctx.listen_sock.send_to(&servfail, peer);
+                        continue;
+                    };
+                    let (fwd_ctx, raw_query, fallback) = (Arc::clone(ctx), packet.to_vec(), servfail.clone());
+                    if thread::Builder::new()
+                        .name("warren-dns-fwd".into())
+                        .spawn(move || {
+                            let _slot = slot;
+                            forward_to_upstream(&fwd_ctx, peer, &raw_query, &servfail, &candidates);
+                        })
+                        .is_err()
+                    {
+                        let _ = ctx.listen_sock.send_to(&fallback, peer);
                     }
                 }
-            }
+            },
         }
-    }
-}
-
-fn dispatch_forward(
-    ctx: &Arc<ForwardContext>,
-    peer: SocketAddr,
-    raw_query: Vec<u8>,
-    query: &DnsQuery,
-    zone: String,
-    nameservers: &[SocketAddrV4],
-) {
-    let servfail = wire::encode_empty_response(query, ResponseCode::ServFail, false);
-    let candidates = ctx.health.select_candidates(nameservers, Instant::now());
-    if candidates.is_empty() {
-        let _ = ctx.listen_sock.send_to(&servfail, peer);
-        return;
-    }
-    let Some(slot) = ctx.in_flight.try_acquire(zone) else {
-        let _ = ctx.listen_sock.send_to(&servfail, peer);
-        return;
-    };
-    let fwd_ctx = Arc::clone(ctx);
-    let fallback = servfail.clone();
-    let spawned = thread::Builder::new().name("warren-dns-fwd".into()).spawn(move || {
-        let _slot = slot;
-        forward_to_upstream(&fwd_ctx, peer, &raw_query, &servfail, &candidates);
-    });
-    if spawned.is_err() {
-        let _ = ctx.listen_sock.send_to(&fallback, peer);
     }
 }
 
@@ -388,9 +320,7 @@ fn forward_to_upstream(
         if ctx.stop.load(Ordering::Acquire) {
             return;
         }
-        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            continue;
-        };
+        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { continue };
         let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
         if sock.connect(ns).is_err() || sock.send(raw_query).is_err() {
             ctx.health.record_failure(ns, Instant::now());
@@ -418,13 +348,7 @@ fn forward_to_upstream(
                     if matches!(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    if Instant::now() >= deadline {
-                        ctx.health.record_failure(ns, Instant::now());
-                        break;
-                    }
-                }
+                    ) && Instant::now() < deadline => {}
                 Err(_) => {
                     ctx.health.record_failure(ns, Instant::now());
                     break;
@@ -444,8 +368,7 @@ mod tests {
     fn send_dns(server: SocketAddrV4, id: u16, name: &str, qtype: u16) -> Vec<u8> {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let req = encode_query(id, name, qtype);
-        sock.send_to(&req, server).unwrap();
+        sock.send_to(&encode_query(id, name, qtype), server).unwrap();
         let mut buf = [0u8; MAX_UDP_PACKET];
         let n = sock.recv(&mut buf).unwrap();
         buf[..n].to_vec()
@@ -460,11 +383,12 @@ mod tests {
     }
 
     fn last_a_record(resp: &[u8]) -> Option<Ipv4Addr> {
-        if ancount(resp) == 0 || resp.len() < 4 {
-            return None;
-        }
         let n = resp.len();
-        Some(Ipv4Addr::new(resp[n - 4], resp[n - 3], resp[n - 2], resp[n - 1]))
+        (ancount(resp) > 0 && n >= 4).then(|| Ipv4Addr::new(resp[n - 4], resp[n - 3], resp[n - 2], resp[n - 1]))
+    }
+
+    fn rule(domain: &str, ns: SocketAddrV4) -> DnsRule {
+        DnsRule { domain: domain.into(), nameservers: vec![ns], label: domain.into() }
     }
 
     struct MockDns {
@@ -474,30 +398,24 @@ mod tests {
     }
 
     impl MockDns {
-        fn start(records: Vec<(&'static str, Ipv4Addr)>) -> Self {
+        fn start(records: &[(&'static str, Ipv4Addr)]) -> Self {
             let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-            let SocketAddr::V4(addr) = sock.local_addr().unwrap() else {
-                panic!("expected IPv4");
-            };
-            let map: HashMap<String, Ipv4Addr> = records.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let SocketAddr::V4(addr) = sock.local_addr().unwrap() else { unreachable!() };
+            let map: HashMap<String, Ipv4Addr> = records.iter().map(|&(k, v)| (k.to_string(), v)).collect();
             let stop = Arc::new(AtomicBool::new(false));
-            let stop_flag = Arc::clone(&stop);
+            let flag = Arc::clone(&stop);
             let handle = thread::spawn(move || {
                 let mut buf = [0u8; MAX_UDP_PACKET];
-                while !stop_flag.load(Ordering::Acquire) {
-                    let Ok((n, peer)) = sock.recv_from(&mut buf) else {
-                        continue;
-                    };
+                while !flag.load(Ordering::Acquire) {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
                     if let ParseResult::Query(q) = wire::parse_query(&buf[..n]) {
-                        let resp = if let Some(&ip) = map.get(&q.qname) {
-                            if q.qtype == TYPE_A || q.qtype == TYPE_ANY {
+                        let resp = match map.get(&q.qname) {
+                            Some(&ip) if q.qtype == TYPE_A || q.qtype == TYPE_ANY => {
                                 wire::encode_a_response(&q, ip, 30)
-                            } else {
-                                wire::encode_empty_response(&q, ResponseCode::NoError, true)
                             }
-                        } else {
-                            wire::encode_empty_response(&q, ResponseCode::NxDomain, true)
+                            Some(_) => wire::encode_empty_response(&q, ResponseCode::NoError, true),
+                            None => wire::encode_empty_response(&q, ResponseCode::NxDomain, true),
                         };
                         let _ = sock.send_to(&resp, peer);
                     }
@@ -529,95 +447,70 @@ mod tests {
         let srv = DnsServer::start(&[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)], DnsTable::from_config(&cfg)).unwrap();
         let addr = srv.local_addr();
 
-        // Known internal host A -> 10.77.0.2.
         let r = send_dns(addr, 1, "nas.warren.internal", TYPE_A);
-        assert_eq!(rcode(&r), ResponseCode::NoError as u8);
-        assert_eq!(ancount(&r), 1);
-        assert_eq!(last_a_record(&r), Some(Ipv4Addr::new(10, 77, 0, 2)));
+        assert_eq!(
+            (rcode(&r), ancount(&r), last_a_record(&r)),
+            (ResponseCode::NoError as u8, 1, Some(Ipv4Addr::new(10, 77, 0, 2)))
+        );
+        for (id, name, qtype, rc, ans) in [
+            (2, "nas.warren.internal", TYPE_AAAA, ResponseCode::NoError as u8, 0),
+            (3, "warren.internal", TYPE_A, ResponseCode::NoError as u8, 0),
+            (4, "missing.warren.internal", TYPE_A, ResponseCode::NxDomain as u8, 0),
+            (5, "sub.nas.warren.internal", TYPE_A, ResponseCode::NxDomain as u8, 0),
+            (6, "example.com", TYPE_A, ResponseCode::Refused as u8, 0),
+        ] {
+            let r = send_dns(addr, id, name, qtype);
+            assert_eq!((rcode(&r), ancount(&r)), (rc, ans));
+        }
 
-        // Known internal host AAAA -> NODATA (NOERROR, 0 answers), NOT NXDOMAIN.
-        let r = send_dns(addr, 2, "nas.warren.internal", TYPE_AAAA);
-        assert_eq!(rcode(&r), ResponseCode::NoError as u8);
-        assert_eq!(ancount(&r), 0);
-
-        // Apex domain -> NODATA.
-        let r = send_dns(addr, 3, "warren.internal", TYPE_A);
-        assert_eq!(rcode(&r), ResponseCode::NoError as u8);
-        assert_eq!(ancount(&r), 0);
-
-        // Unknown host under internal domain -> NXDOMAIN.
-        let r = send_dns(addr, 4, "missing.warren.internal", TYPE_A);
-        assert_eq!(rcode(&r), ResponseCode::NxDomain as u8);
-
-        // Multi-label under internal domain -> NXDOMAIN.
-        let r = send_dns(addr, 5, "sub.nas.warren.internal", TYPE_A);
-        assert_eq!(rcode(&r), ResponseCode::NxDomain as u8);
-
-        // Unmatched public domain -> REFUSED.
-        let r = send_dns(addr, 6, "example.com", TYPE_A);
-        assert_eq!(rcode(&r), ResponseCode::Refused as u8);
-
-        // Live table update without restarting socket.
-        let updated = DnsConfig {
+        srv.update_table(DnsTable::from_config(&DnsConfig {
             domain: Some("warren.internal".into()),
             rules: Vec::new(),
             hosts: vec![DnsHost { name: "laptop".into(), address: Ipv4Addr::new(10, 77, 0, 9) }],
-        };
-        srv.update_table(DnsTable::from_config(&updated));
+        }));
         assert_eq!(srv.local_addr(), addr);
-        let r = send_dns(addr, 7, "laptop.warren.internal", TYPE_A);
-        assert_eq!(last_a_record(&r), Some(Ipv4Addr::new(10, 77, 0, 9)));
-        let r = send_dns(addr, 8, "nas.warren.internal", TYPE_A);
-        assert_eq!(rcode(&r), ResponseCode::NxDomain as u8);
+        assert_eq!(
+            last_a_record(&send_dns(addr, 7, "laptop.warren.internal", TYPE_A)),
+            Some(Ipv4Addr::new(10, 77, 0, 9))
+        );
+        assert_eq!(rcode(&send_dns(addr, 8, "nas.warren.internal", TYPE_A)), ResponseCode::NxDomain as u8);
     }
 
     #[test]
     fn simultaneous_split_dns_zones_and_longest_suffix_match() {
-        let dns1 = MockDns::start(vec![
+        let dns1 = MockDns::start(&[
             ("app.corp1.local", Ipv4Addr::new(10, 50, 0, 10)),
             ("api.sub.corp1.local", Ipv4Addr::new(10, 50, 0, 99)),
         ]);
-        let dns_sub = MockDns::start(vec![("api.sub.corp1.local", Ipv4Addr::new(10, 55, 0, 55))]);
-        let dns2 = MockDns::start(vec![("db.corp2.local", Ipv4Addr::new(10, 60, 0, 20))]);
-
+        let dns_sub = MockDns::start(&[("api.sub.corp1.local", Ipv4Addr::new(10, 55, 0, 55))]);
+        let dns2 = MockDns::start(&[("db.corp2.local", Ipv4Addr::new(10, 60, 0, 20))]);
         let cfg = DnsConfig {
             domain: Some("warren.internal".into()),
             rules: vec![
-                DnsRule { domain: "corp1.local".into(), nameservers: vec![dns1.addr], label: "Corp1".into() },
-                DnsRule { domain: "sub.corp1.local".into(), nameservers: vec![dns_sub.addr], label: "Sub".into() },
-                DnsRule { domain: "corp2.local".into(), nameservers: vec![dns2.addr], label: "Corp2".into() },
+                rule("corp1.local", dns1.addr),
+                rule("sub.corp1.local", dns_sub.addr),
+                rule("corp2.local", dns2.addr),
             ],
             hosts: vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }],
         };
         let srv = DnsServer::start(&[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)], DnsTable::from_config(&cfg)).unwrap();
         let addr = srv.local_addr();
-
-        let r1 = send_dns(addr, 10, "app.corp1.local", TYPE_A);
-        assert_eq!(last_a_record(&r1), Some(Ipv4Addr::new(10, 50, 0, 10)));
-
-        let r2 = send_dns(addr, 11, "db.corp2.local", TYPE_A);
-        assert_eq!(last_a_record(&r2), Some(Ipv4Addr::new(10, 60, 0, 20)));
-
-        // Longest-suffix match picks sub.corp1.local over corp1.local.
-        let r_sub = send_dns(addr, 12, "api.sub.corp1.local", TYPE_A);
-        assert_eq!(last_a_record(&r_sub), Some(Ipv4Addr::new(10, 55, 0, 55)));
+        assert_eq!(last_a_record(&send_dns(addr, 10, "app.corp1.local", TYPE_A)), Some(Ipv4Addr::new(10, 50, 0, 10)));
+        assert_eq!(last_a_record(&send_dns(addr, 11, "db.corp2.local", TYPE_A)), Some(Ipv4Addr::new(10, 60, 0, 20)));
+        assert_eq!(
+            last_a_record(&send_dns(addr, 12, "api.sub.corp1.local", TYPE_A)),
+            Some(Ipv4Addr::new(10, 55, 0, 55))
+        );
     }
 
     #[test]
-    fn dead_upstream_does_not_stall_healthy_zones_and_triggers_circuit_breaker() {
-        // Silent UDP socket that never replies (simulates blackholed gateway).
+    fn dead_upstream_circuit_breaker_and_zone_isolation() {
         let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let SocketAddr::V4(dead_addr) = blackhole.local_addr().unwrap() else {
-            panic!("expected IPv4");
-        };
-        let dns2 = MockDns::start(vec![("db.corp2.local", Ipv4Addr::new(10, 60, 0, 20))]);
-
+        let SocketAddr::V4(dead_addr) = blackhole.local_addr().unwrap() else { unreachable!() };
+        let healthy = MockDns::start(&[("db.corp2.local", Ipv4Addr::new(10, 60, 0, 20))]);
         let cfg = DnsConfig {
             domain: Some("warren.internal".into()),
-            rules: vec![
-                DnsRule { domain: "corp1.local".into(), nameservers: vec![dead_addr], label: "Dead".into() },
-                DnsRule { domain: "corp2.local".into(), nameservers: vec![dns2.addr], label: "Healthy".into() },
-            ],
+            rules: vec![rule("corp1.local", dead_addr), rule("corp2.local", healthy.addr)],
             hosts: vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }],
         };
         let srv = DnsServer::start_with_options(
@@ -629,79 +522,48 @@ mod tests {
         .unwrap();
         let addr = srv.local_addr();
 
-        // Fire an async query at the dead zone while simultaneously querying healthy & internal zones.
+        // Dead upstream does not stall healthy & internal zones, and enters cooldown after 3 failures.
         let dead_thread = thread::spawn(move || send_dns(addr, 100, "app.corp1.local", TYPE_A));
         thread::sleep(Duration::from_millis(20));
-
         let start = Instant::now();
-        let healthy = send_dns(addr, 101, "db.corp2.local", TYPE_A);
-        let internal = send_dns(addr, 102, "nas.warren.internal", TYPE_A);
-        assert!(start.elapsed() < Duration::from_millis(100), "healthy zones stalled: {:?}", start.elapsed());
-        assert_eq!(last_a_record(&healthy), Some(Ipv4Addr::new(10, 60, 0, 20)));
-        assert_eq!(last_a_record(&internal), Some(Ipv4Addr::new(10, 77, 0, 2)));
-
-        let r1 = dead_thread.join().unwrap();
-        assert_eq!(rcode(&r1), ResponseCode::ServFail as u8);
-
-        // Two more failures reach FAILURE_THRESHOLD (3) and enter cooldown.
+        assert_eq!(last_a_record(&send_dns(addr, 101, "db.corp2.local", TYPE_A)), Some(Ipv4Addr::new(10, 60, 0, 20)));
+        assert_eq!(
+            last_a_record(&send_dns(addr, 102, "nas.warren.internal", TYPE_A)),
+            Some(Ipv4Addr::new(10, 77, 0, 2))
+        );
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(rcode(&dead_thread.join().unwrap()), ResponseCode::ServFail as u8);
         assert_eq!(rcode(&send_dns(addr, 103, "app.corp1.local", TYPE_A)), ResponseCode::ServFail as u8);
         assert_eq!(rcode(&send_dns(addr, 104, "app.corp1.local", TYPE_A)), ResponseCode::ServFail as u8);
-
-        // Fourth query must fail fast (< 50 ms) due to cooldown without waiting for the 250 ms timeout.
         let fast_start = Instant::now();
-        let fast = send_dns(addr, 105, "app.corp1.local", TYPE_A);
-        assert_eq!(rcode(&fast), ResponseCode::ServFail as u8);
-        assert!(
-            fast_start.elapsed() < Duration::from_millis(50),
-            "cooldown did not fail fast: {:?}",
-            fast_start.elapsed()
-        );
-    }
+        assert_eq!(rcode(&send_dns(addr, 105, "app.corp1.local", TYPE_A)), ResponseCode::ServFail as u8);
+        assert!(fast_start.elapsed() < Duration::from_millis(50));
 
-    #[test]
-    fn dead_zone_burst_cannot_starve_healthy_zone() {
-        let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let SocketAddr::V4(dead_addr) = blackhole.local_addr().unwrap() else {
-            panic!("expected IPv4");
-        };
-        let healthy_dns = MockDns::start(vec![("api.healthy.local", Ipv4Addr::new(10, 88, 0, 42))]);
-
-        let cfg = DnsConfig {
-            domain: None,
-            rules: vec![
-                DnsRule { domain: "dead.local".into(), nameservers: vec![dead_addr], label: "Dead".into() },
-                DnsRule {
-                    domain: "healthy.local".into(),
-                    nameservers: vec![healthy_dns.addr],
-                    label: "Healthy".into(),
-                },
-            ],
-            hosts: Vec::new(),
-        };
-        let srv = DnsServer::start_with_options(
+        // Burst of 40 queries on a dead zone cannot starve a healthy zone.
+        let srv2 = DnsServer::start_with_options(
             &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
-            DnsTable::from_config(&cfg),
+            DnsTable::from_config(&DnsConfig {
+                domain: None,
+                rules: vec![rule("dead.local", dead_addr), rule("corp2.local", healthy.addr)],
+                hosts: Vec::new(),
+            }),
             Duration::from_millis(400),
             Duration::from_secs(5),
         )
         .unwrap();
-        let addr = srv.local_addr();
-
-        // Flood the dead zone with 40 concurrent queries (above MAX_IN_FLIGHT = 32).
+        let addr2 = srv2.local_addr();
         let burst: Vec<_> =
-            (0u16..40).map(|i| thread::spawn(move || send_dns(addr, 1000 + i, "slow.dead.local", TYPE_A))).collect();
+            (0u16..40).map(|i| thread::spawn(move || send_dns(addr2, 1000 + i, "slow.dead.local", TYPE_A))).collect();
         thread::sleep(Duration::from_millis(40));
-
-        // Healthy zone must continue resolving cleanly without SERVFAIL while dead zone is saturated.
         for i in 0u16..8 {
-            let resp = send_dns(addr, 2000 + i, "api.healthy.local", TYPE_A);
-            assert_eq!(rcode(&resp), ResponseCode::NoError as u8);
-            assert_eq!(last_a_record(&resp), Some(Ipv4Addr::new(10, 88, 0, 42)));
+            let r = send_dns(addr2, 2000 + i, "db.corp2.local", TYPE_A);
+            assert_eq!(
+                (rcode(&r), last_a_record(&r)),
+                (ResponseCode::NoError as u8, Some(Ipv4Addr::new(10, 60, 0, 20)))
+            );
         }
-
         for h in burst {
-            let resp = h.join().unwrap();
-            assert_eq!(rcode(&resp), ResponseCode::ServFail as u8);
+            assert_eq!(rcode(&h.join().unwrap()), ResponseCode::ServFail as u8);
         }
     }
 }

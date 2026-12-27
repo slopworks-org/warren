@@ -40,15 +40,7 @@ import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import org.slopworks.warren.ui.WarrenAction
 import org.slopworks.warren.ui.WarrenApp
-import org.slopworks.warren.ui.WarrenConnectionDetails
-import org.slopworks.warren.ui.WarrenDns
-import org.slopworks.warren.ui.WarrenDnsRule
-import org.slopworks.warren.ui.WarrenDnsStatus
 import org.slopworks.warren.ui.WarrenError
-import org.slopworks.warren.ui.WarrenExternalRoute
-import org.slopworks.warren.ui.WarrenExternalRouteStatus
-import org.slopworks.warren.ui.WarrenPath
-import org.slopworks.warren.ui.WarrenPeer
 import org.slopworks.warren.ui.WarrenRoutes
 import org.slopworks.warren.ui.WarrenUiState
 import org.slopworks.warren.ui.WarrenUpdateAction
@@ -67,14 +59,11 @@ import org.slopworks.warren.updates.markPermissionAsked
 import org.slopworks.warren.updates.permissionAsked
 import org.slopworks.warren.updates.setAutomaticChecks
 import org.slopworks.warren.updates.setUpdateChannel
-import org.slopworks.warren.updates.toDomain
 import org.slopworks.warren.updates.updateChannel
 import org.slopworks.warren.updates.updateNotificationsEnabled
-import org.slopworks.warren.vpn.DnsPrefs
-import org.slopworks.warren.vpn.DnsRuleStatus
+import org.slopworks.warren.vpn.ConnectionPrefs
 import org.slopworks.warren.vpn.ExternalRouteStatus
 import org.slopworks.warren.vpn.Phase
-import org.slopworks.warren.vpn.RoutePrefs
 import org.slopworks.warren.vpn.VpnStatus
 import org.slopworks.warren.vpn.WarrenTile
 import org.slopworks.warren.vpn.WarrenVpnService
@@ -104,8 +93,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val screen = model.screen.collectAsStateWithLifecycle().value
             val vpn = WarrenVpnService.status.collectAsStateWithLifecycle().value
-            val acceptExternalRoutes = RoutePrefs.acceptExternalRoutes(this).collectAsStateWithLifecycle().value
-            val acceptDns = DnsPrefs.acceptDns(this).collectAsStateWithLifecycle().value
+            val acceptExternalRoutes = ConnectionPrefs.acceptExternalRoutes.flow(this).collectAsStateWithLifecycle().value
+            val acceptDns = ConnectionPrefs.acceptDns.flow(this).collectAsStateWithLifecycle().value
             val updates = model.updates.state.collectAsStateWithLifecycle().value
             SideEffect {
                 // The live preview can show a still-valid enrollment token.
@@ -153,9 +142,7 @@ class MainActivity : ComponentActivity() {
                 if (!model.screen.value.canReadCode) return
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                     model.update { copy(scanner = true, torch = null, error = null) }
-                } else {
-                    permission.launch(Manifest.permission.CAMERA)
-                }
+                } else permission.launch(Manifest.permission.CAMERA)
             }
             WarrenAction.CHOOSE_PHOTO -> {
                 if (!model.screen.value.canReadCode) return
@@ -168,10 +155,10 @@ class MainActivity : ComponentActivity() {
             WarrenAction.REPLACE_PROFILE -> model.replaceProfile()
             WarrenAction.RETRY_ENROLLMENT -> model.retryEnrollment()
             WarrenAction.CANCEL_ENROLLMENT -> model.cancelEnrollment()
-            WarrenAction.ENABLE_EXTERNAL_ROUTES -> RoutePrefs.setAcceptExternalRoutes(this, true)
-            WarrenAction.DISABLE_EXTERNAL_ROUTES -> RoutePrefs.setAcceptExternalRoutes(this, false)
-            WarrenAction.ENABLE_DNS -> DnsPrefs.setAcceptDns(this, true)
-            WarrenAction.DISABLE_DNS -> DnsPrefs.setAcceptDns(this, false)
+            WarrenAction.ENABLE_EXTERNAL_ROUTES -> ConnectionPrefs.acceptExternalRoutes.set(this, true)
+            WarrenAction.DISABLE_EXTERNAL_ROUTES -> ConnectionPrefs.acceptExternalRoutes.set(this, false)
+            WarrenAction.ENABLE_DNS -> ConnectionPrefs.acceptDns.set(this, true)
+            WarrenAction.DISABLE_DNS -> ConnectionPrefs.acceptDns.set(this, false)
         }
     }
 
@@ -184,17 +171,12 @@ class MainActivity : ComponentActivity() {
                 model.updates.setAutomatic(action.enabled)
                 val notificationsEnabled = updateNotificationsEnabled()
                 model.updates.setNotificationsEnabled(notificationsEnabled)
-                if (
-                    action.enabled &&
-                    Build.VERSION.SDK_INT >= 33 &&
-                    !notificationsEnabled &&
-                    !permissionAsked(this)
-                ) {
+                if (action.enabled && Build.VERSION.SDK_INT >= 33 && !notificationsEnabled && !permissionAsked(this)) {
                     markPermissionAsked(this)
                     notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
-            is WarrenUpdateAction.SelectChannel -> model.updates.selectChannel(action.channel.toDomain())
+            is WarrenUpdateAction.SelectChannel -> model.updates.selectChannel(action.channel)
         }
     }
 
@@ -209,8 +191,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openNotificationSettings() {
-        val appIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        val appIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
         if (!appNotificationsEnabled()) {
             runCatching { startActivity(appIntent) }
             return
@@ -218,23 +199,19 @@ class MainActivity : ComponentActivity() {
         val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             .putExtra(Settings.EXTRA_CHANNEL_ID, UPDATE_NOTIFICATION_CHANNEL)
-        try {
-            startActivity(channelIntent)
-        } catch (_: ActivityNotFoundException) {
-            runCatching { startActivity(appIntent) }
-        }
+        if (runCatching { startActivity(channelIntent) }.isFailure) runCatching { startActivity(appIntent) }
     }
 
     private fun connect() {
-        if (!model.screen.value.canConnect) return
-        if (runCatching { WarrenVpnService.connect(this) }.isFailure) model.error(WarrenError.VPN_FAILED)
+        if (model.screen.value.canConnect && runCatching { WarrenVpnService.connect(this) }.isFailure) {
+            model.error(WarrenError.VPN_FAILED)
+        }
     }
 
     private fun addTile() {
         if (Build.VERSION.SDK_INT < 33) return
         model.error(null)
-        val statusBar = getSystemService(StatusBarManager::class.java)
-        statusBar.requestAddTileService(
+        getSystemService(StatusBarManager::class.java).requestAddTileService(
             ComponentName(this, WarrenTile::class.java), getString(R.string.app_name),
             Icon.createWithResource(this, R.drawable.ic_warren_vpn), mainExecutor,
         ) { result ->
@@ -266,76 +243,20 @@ internal data class Screen(
             return if (scanner) WarrenUiState.Scanner(torch, busy, error)
             else WarrenUiState.Enrollment(busy, error, replacing, pending)
         }
-        val paths = vpn.peers?.map { peer ->
-            WarrenPeer(
-                id = peer.id,
-                name = peer.name,
-                address = peer.address,
-                path = when {
-                    peer.direct && peer.wifi -> WarrenPath.DIRECT_WIFI
-                    peer.direct -> WarrenPath.DIRECT
-                    else -> WarrenPath.RELAY
-                },
-                encrypted = peer.encrypted,
-                hostname = peer.hostname,
-            )
-        }
-        val externalRoutes = vpn.externalRoutes.map { route ->
-            WarrenExternalRoute(
-                id = "${route.gatewayIp}/${route.cidr}",
-                cidr = route.cidr,
-                label = route.label,
-                gatewayName = route.gatewayName,
-                gatewayAddress = route.gatewayIp,
-                path = when {
-                    route.direct && route.wifi -> WarrenPath.DIRECT_WIFI
-                    route.direct -> WarrenPath.DIRECT
-                    else -> WarrenPath.RELAY
-                },
-                status = when (route.status) {
-                    ExternalRouteStatus.ACTIVE -> WarrenExternalRouteStatus.ACTIVE
-                    ExternalRouteStatus.OPTED_OUT -> WarrenExternalRouteStatus.OPTED_OUT
-                    ExternalRouteStatus.LOCAL_CONFLICT -> WarrenExternalRouteStatus.LOCAL_CONFLICT
-                },
-            )
-        }
-        val dns = vpn.dns?.takeIf { it.hasContent }?.let { snapshot ->
-            WarrenDns(
-                domain = snapshot.domain,
-                active = snapshot.active,
-                rules = snapshot.rules.map { rule ->
-                    WarrenDnsRule(
-                        id = rule.domain,
-                        domain = rule.domain,
-                        nameservers = rule.nameservers.joinToString(", "),
-                        label = rule.label,
-                        status = when (rule.status) {
-                            DnsRuleStatus.ACTIVE -> WarrenDnsStatus.ACTIVE
-                            DnsRuleStatus.OPTED_OUT -> WarrenDnsStatus.OPTED_OUT
-                        },
-                    )
-                },
-            )
-        }
+        val dns = vpn.dns?.takeIf { it.hasContent }
         return WarrenUiState.Home(
             status = vpn.phase,
+            server = profile.server,
             routes = when {
-                paths != null -> WarrenRoutes.Ready(paths, externalRoutes, dns)
+                vpn.peers != null -> WarrenRoutes.Ready(vpn.peers, vpn.externalRoutes, dns)
                 vpn.routesLoading || vpn.phase == Phase.CONNECTING || vpn.phase == Phase.RECOVERING -> WarrenRoutes.Loading
                 else -> WarrenRoutes.Unavailable
             },
-            details = WarrenConnectionDetails(
-                profile.server,
-                splitTunnel = true,
-                reconnects = true,
-                acceptExternalRoutes = acceptExternalRoutes,
-                hasActiveExternalRoutes = vpn.externalRoutes.any { it.status == ExternalRouteStatus.ACTIVE },
-                acceptDns = acceptDns,
-                dnsDomain = dns?.domain,
-                hasActiveDns = dns?.active == true,
-            ),
             acceptExternalRoutes = acceptExternalRoutes,
             acceptDns = acceptDns,
+            hasActiveExternalRoutes = vpn.externalRoutes.any { it.status == ExternalRouteStatus.ACTIVE },
+            dnsDomain = dns?.domain,
+            hasActiveDns = dns?.active == true,
             canAddTile = !tileAdded && Build.VERSION.SDK_INT >= 33,
             error = error ?: if (vpn.failed) WarrenError.VPN_FAILED else null,
         )
@@ -346,11 +267,10 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
     private val store = ProfileStore(application)
     internal val screen = MutableStateFlow(Screen())
     private val installedVersion = application.installedVersion()
-    private val installedVersionCode = application.installedVersionCode()
     internal val updates = UpdateController(
         scope = viewModelScope,
         installedVersion = installedVersion,
-        installedVersionCode = installedVersionCode,
+        installedVersionCode = application.installedVersionCode(),
         initialChannel = updateChannel(application, installedVersion),
         initialAutomatic = automaticChecks(application),
         initialNotificationsEnabled = application.updateNotificationsEnabled(),
@@ -372,8 +292,10 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) { runCatching { store.enrollmentState() } }
             val (profile, pending) = loaded.getOrNull() ?: (null to false)
-            update { copy(profile = profile, busy = pending, pending = pending, replacing = pending && profile != null,
-                error = if (loaded.isFailure) WarrenError.ENROLLMENT_FAILED else null) }
+            update {
+                copy(profile = profile, busy = pending, pending = pending, replacing = pending && profile != null,
+                    error = if (loaded.isFailure) WarrenError.ENROLLMENT_FAILED else null)
+            }
             if (profile != null && WarrenVpnService.status.value.phase == Phase.OFF) {
                 withContext(Dispatchers.IO) { runCatching { WarrenVpnService.restore(application) } }
             }
@@ -399,11 +321,8 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
         update { copy(busy = true) }
         viewModelScope.launch {
             val cleared = withContext(Dispatchers.IO) { runCatching { store.cancelEnrollment() } }
-            if (cleared.isSuccess) {
-                update { copy(busy = false, pending = false, replacing = false, error = null) }
-            } else {
-                enrollmentFailed(WarrenError.ENROLLMENT_FAILED)
-            }
+            if (cleared.isSuccess) update { copy(busy = false, pending = false, replacing = false, error = null) }
+            else enrollmentFailed(WarrenError.ENROLLMENT_FAILED)
         }
     }
 
@@ -433,7 +352,7 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
     private suspend fun enroll(code: String) {
         val data = runCatching { Enrollment.parse(code) }.getOrNull()
         if (data == null) {
-            update { copy(busy = false, scanner = false, torch = null, error = WarrenError.INVALID_CODE) }
+            enrollmentFailed(WarrenError.INVALID_CODE)
             return
         }
         try {
@@ -457,8 +376,7 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
             pending = transaction
             val profile = AgentClient.enroll(transaction)
             WarrenVpnService.replaceProfile(store, transaction, profile)
-            update { copy(profile = profile, busy = false, pending = false, replacing = false,
-                error = null) }
+            update { copy(profile = profile, busy = false, pending = false, replacing = false, error = null) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: AgentException) {

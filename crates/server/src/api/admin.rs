@@ -1,9 +1,10 @@
 //! Administration: users, roles, invites, settings, ACL rules, audit log.
 
 use super::session::hash_password;
-use super::{ApiError, ApiResult, Auth, Caller, JsonResult, PendingAuth, ServerState, rebuild, valid_username};
+use super::{ApiError, ApiResult, Auth, Caller, JsonResult, PendingAuth, ServerState, ok, rebuild, valid_username};
 use crate::acl::Subject;
 use crate::auth::{Perm, password_ok};
+use crate::config::server_ip;
 use crate::db::{Registration, Settings};
 use crate::state::AppState;
 use crate::util::{now, sha256_hex, token};
@@ -14,7 +15,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use warren_proto::UpdateChannel;
 use warren_proto::codec::b64url_encode;
-use warren_proto::dns::normalize_internal_domain;
 
 /// `GET /api/v1/server`: facts about this server.
 pub async fn server_info(State(state): ServerState, _auth: PendingAuth) -> Json<Value> {
@@ -31,7 +31,7 @@ pub async fn server_info(State(state): ServerState, _auth: PendingAuth) -> Json<
         "admin_url": c.https_origin(c.admin_host()),
         "wg_endpoint": c.wg_endpoint(),
         "network": state.network.to_string(),
-        "server_ip": state.network.server_ip().to_string(),
+        "server_ip": server_ip(state.network).to_string(),
         "public_key": state.server_public_key,
         "backend": state.backend.name(),
         "tls_mode": format!("{:?}", c.tls.mode).to_lowercase(),
@@ -191,7 +191,7 @@ pub async fn delete_user(caller: Caller, Path(id): Path<i64>) -> JsonResult {
     caller.state.db.delete_user(id)?;
     rebuild(&caller.state)?;
     caller.audit("user.delete", &format!("user:{id} {}", target.username), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 #[derive(Deserialize)]
@@ -251,7 +251,7 @@ pub async fn delete_invite(caller: Caller, Path(id): Path<String>) -> JsonResult
         return Err(ApiError::NotFound);
     }
     caller.audit("invite.delete", &format!("invite:{}", id.chars().take(12).collect::<String>()), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 /// `GET /api/v1/settings`.
@@ -260,7 +260,7 @@ pub async fn settings(State(state): ServerState, auth: Auth) -> ApiResult<Json<S
     Ok(Json(state.db.settings()?))
 }
 
-fn save_settings(caller: &Caller, mut new: Settings) -> ApiResult<Json<Settings>> {
+fn save_settings(caller: &Caller, new: &Settings) -> ApiResult<Json<Settings>> {
     caller.auth.require(Perm::ManageSettings)?;
     if !(1..=24 * 90).contains(&new.session_ttl_hours) {
         return Err(ApiError::bad("session lifetime must be between 1 hour and 90 days"));
@@ -273,29 +273,24 @@ fn save_settings(caller: &Caller, mut new: Settings) -> ApiResult<Json<Settings>
             "turn on two-factor authentication for your own account before requiring it".into(),
         ));
     }
-    let trimmed_domain = new.dns_domain.trim();
-    new.dns_domain = if trimmed_domain.is_empty() {
-        String::new()
-    } else {
-        normalize_internal_domain(trimmed_domain).ok_or_else(|| {
-            ApiError::bad("internal DNS domain must have at least two valid DNS labels (e.g. warren.internal)")
-        })?
-    };
     let old = caller.state.db.settings()?;
-    caller.state.db.set_settings(&new)?;
+    let saved = caller.state.db.set_settings(new)?;
     rebuild(&caller.state)?;
-    let details = serde_json::to_string(&new).unwrap_or_default();
     caller.audit(
         "settings.update",
         "settings",
-        &format!("{} → {details}", serde_json::to_string(&old).unwrap_or_default()),
+        &format!(
+            "{} → {}",
+            serde_json::to_string(&old).unwrap_or_default(),
+            serde_json::to_string(&saved).unwrap_or_default()
+        ),
     );
-    Ok(Json(new))
+    Ok(Json(saved))
 }
 
 /// `PUT /api/v1/settings`.
 pub async fn update_settings(caller: Caller, Json(new): Json<Settings>) -> ApiResult<Json<Settings>> {
-    save_settings(&caller, new)
+    save_settings(&caller, &new)
 }
 
 #[derive(Deserialize)]
@@ -311,23 +306,17 @@ pub struct PatchSettingsReq {
 /// `PATCH /api/v1/settings`.
 pub async fn patch_settings(caller: Caller, Json(req): Json<PatchSettingsReq>) -> ApiResult<Json<Settings>> {
     caller.auth.require(Perm::ManageSettings)?;
-    let mut merged = caller.state.db.settings()?;
-    if let Some(registration) = req.registration {
-        merged.registration = registration;
-    }
-    if let Some(require_2fa) = req.require_2fa {
-        merged.require_2fa = require_2fa;
-    }
-    if let Some(session_ttl_hours) = req.session_ttl_hours {
-        merged.session_ttl_hours = session_ttl_hours;
-    }
-    if let Some(token_ttl_minutes) = req.token_ttl_minutes {
-        merged.token_ttl_minutes = token_ttl_minutes;
-    }
-    if let Some(dns_domain) = req.dns_domain {
-        merged.dns_domain = dns_domain;
-    }
-    save_settings(&caller, merged)
+    let cur = caller.state.db.settings()?;
+    save_settings(
+        &caller,
+        &Settings {
+            registration: req.registration.unwrap_or(cur.registration),
+            require_2fa: req.require_2fa.unwrap_or(cur.require_2fa),
+            session_ttl_hours: req.session_ttl_hours.unwrap_or(cur.session_ttl_hours),
+            token_ttl_minutes: req.token_ttl_minutes.unwrap_or(cur.token_ttl_minutes),
+            dns_domain: req.dns_domain.unwrap_or(cur.dns_domain),
+        },
+    )
 }
 
 /// `GET /api/v1/acl`.
@@ -363,7 +352,7 @@ pub async fn delete_acl(caller: Caller, Path(id): Path<i64>) -> JsonResult {
     }
     rebuild(&caller.state)?;
     caller.audit("acl.delete", &format!("acl:{id}"), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }
 
 #[derive(Deserialize)]

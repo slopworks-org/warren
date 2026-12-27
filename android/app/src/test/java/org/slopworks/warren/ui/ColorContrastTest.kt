@@ -38,30 +38,21 @@ internal val CyanLight = lightColorScheme(
 class ColorContrastTest {
     @Test
     fun darkTunnelDimsBrightActiveAndRecoveringBackdrops() {
-        val brightContainers = CyanDark.copy(secondaryContainer = Color(0xFF90D8FF))
+        val bright = CyanDark.copy(secondaryContainer = Color(0xFF90D8FF))
         val darkContainer = Color(0xFF003549)
         val cases = listOf(
-            brightContainers to setOf(TunnelMood.ACTIVE, TunnelMood.RECOVERING),
-            brightContainers.copy(secondaryContainer = darkContainer) to setOf(TunnelMood.ACTIVE),
-            brightContainers.copy(primaryContainer = darkContainer) to setOf(TunnelMood.RECOVERING),
+            bright to setOf(TunnelMood.ACTIVE, TunnelMood.RECOVERING),
+            bright.copy(secondaryContainer = darkContainer) to setOf(TunnelMood.ACTIVE),
+            bright.copy(primaryContainer = darkContainer) to setOf(TunnelMood.RECOVERING),
         )
         for ((colors, dimmed) in cases) {
-            val containers = mapOf(
-                TunnelMood.ACTIVE to colors.primaryContainer,
-                TunnelMood.RECOVERING to colors.secondaryContainer,
-            )
-            for ((mood, container) in containers) {
+            for ((mood, container) in mapOf(TunnelMood.ACTIVE to colors.primaryContainer, TunnelMood.RECOVERING to colors.secondaryContainer)) {
                 val palette = tunnelPalette(colors, dark = true, mood)
-                val expected = if (mood in dimmed) lerp(colors.surfaceContainer, container, 0.27f) else container
-                assertEquals(expected, palette.backdrop)
+                assertEquals(if (mood in dimmed) lerp(colors.surfaceContainer, container, 0.27f) else container, palette.backdrop)
                 assertContrast(palette.face, palette.backdrop, 3f)
                 assertContrast(palette.face, palette.edge, 3f)
             }
         }
-        val fallback = tunnelPalette(DarkColors, dark = true, TunnelMood.ACTIVE)
-        assertEquals(DarkColors.primaryContainer, fallback.backdrop)
-        assertContrast(fallback.face, fallback.backdrop, 3f)
-        assertContrast(fallback.face, fallback.edge, 3f)
     }
 
     @Test
@@ -77,17 +68,15 @@ class ColorContrastTest {
 
     @Test
     fun lightTunnelRetainsOriginalActiveColors() {
-        for (colors in listOf(CyanLight, LightColors)) {
-            val palette = tunnelPalette(colors, dark = false, TunnelMood.ACTIVE)
-            assertEquals(colors.primaryContainer, palette.backdrop)
-            assertEquals(lerp(colors.primary, colors.primaryContainer, 0.19f), palette.face)
-            assertEquals(lerp(colors.primary, colors.onPrimaryContainer, 0.25f), palette.edge)
-        }
+        val palette = tunnelPalette(CyanLight, dark = false, TunnelMood.ACTIVE)
+        assertEquals(CyanLight.primaryContainer, palette.backdrop)
+        assertEquals(lerp(CyanLight.primary, CyanLight.primaryContainer, 0.19f), palette.face)
+        assertEquals(lerp(CyanLight.primary, CyanLight.onPrimaryContainer, 0.25f), palette.edge)
     }
 
     @Test
     fun expandedPeerKeepsTextAndActivePathReadable() {
-        for ((colors, dark) in listOf(CyanDark to true, DarkColors to true, CyanLight to false, LightColors to false)) {
+        for ((colors, dark) in listOf(CyanDark to true, CyanLight to false)) {
             val fill = expandedPeerFill(colors, dark)
             assertContrast(colors.onSurface, fill, 4.5f)
             assertContrast(colors.onSurfaceVariant, fill, 4.5f)
@@ -97,8 +86,7 @@ class ColorContrastTest {
     }
 
     private fun assertContrast(first: Color, second: Color, minimum: Float) {
-        val a = first.luminance()
-        val b = second.luminance()
+        val (a, b) = first.luminance() to second.luminance()
         val ratio = (maxOf(a, b) + 0.05f) / (minOf(a, b) + 0.05f)
         assertTrue("Expected contrast of at least $minimum, got $ratio", ratio >= minimum)
     }

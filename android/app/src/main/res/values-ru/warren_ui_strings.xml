@@ -18,7 +18,6 @@
     <string name="warren_ui_relay">Через сервер</string>
     <string name="warren_ui_blind_relay">Через ретранслятор</string>
     <string name="warren_ui_e2ee_path">%1$s · E2EE</string>
-    <string name="warren_ui_path_unavailable">Недоступен</string>
     <string name="warren_ui_expanded">Развёрнуто</string>
     <string name="warren_ui_collapsed">Свёрнуто</string>
     <string name="warren_ui_connection">Подключение</string>
@@ -30,7 +29,6 @@
     <string name="warren_ui_through_vpn">Через VPN из всех приложений</string>
     <string name="warren_ui_through_vpn_with_external">Через VPN, включая активные внешние сети</string>
     <string name="warren_ui_other_internet">Остальной интернет</string>
-    <string name="warren_ui_bypasses_vpn">Напрямую</string>
     <string name="warren_ui_accept_external_routes">Принимать внешние маршруты</string>
     <string name="warren_ui_accept_external_routes_detail">Направлять удалённые сети, объявленные шлюзами, через VPN</string>
     <string name="warren_ui_accept_dns">Приватный DNS и имена устройств</string>
@@ -38,14 +36,12 @@
     <string name="warren_ui_accept_dns_domain_active">Активен для %1$s и настроенных приватных зон</string>
     <string name="warren_ui_private_dns">Приватный DNS</string>
     <string name="warren_ui_dns_internal_domain">Внутренний домен имён устройств</string>
-    <string name="warren_ui_dns_active">Активен</string>
-    <string name="warren_ui_dns_opted_out">Отключён на этом устройстве</string>
+    <string name="warren_ui_route_active">Активен</string>
+    <string name="warren_ui_route_opted_out">Отключён на этом устройстве</string>
     <string name="warren_ui_dns_private_dns_note">Системный «Персональный DNS-сервер» Android в строгом режиме может обходить DNS в VPN.</string>
     <string name="warren_ui_external_routes">Внешние сети</string>
     <string name="warren_ui_devices">Устройства</string>
     <string name="warren_ui_external_route_via">Через %1$s</string>
-    <string name="warren_ui_external_route_active">Активен</string>
-    <string name="warren_ui_external_route_opted_out">Отключён на этом устройстве</string>
     <string name="warren_ui_external_route_conflict">Конфликт с локальной сетью</string>
     <string name="warren_ui_auto_connect">Автоподключение</string>
     <string name="warren_ui_auto_connect_detail">После смены сети и перезагрузки</string>

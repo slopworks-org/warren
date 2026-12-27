@@ -1,6 +1,7 @@
 package org.slopworks.warren.vpn
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -17,33 +18,37 @@ import org.junit.Test
 import java.io.IOException
 
 class TunnelLifetimeTest {
+    private fun CoroutineScope.startWorker(
+        lifetime: TunnelLifetime,
+        record: Replacement,
+        entered: CompletableDeferred<Unit>,
+        finishClose: CompletableDeferred<Unit>,
+        onClosing: () -> Unit = {},
+    ) = launch {
+        lifetime.run {
+            entered.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    onClosing()
+                    finishClose.await()
+                    record.forwarding = false
+                }
+            }
+        }
+    }
+
     @Test
     fun failedStopSignalStillClosesOldWorkerAndKeepsReceiptForRetry() = runBlocking {
         withTimeout(5000) {
             val record = Replacement()
             val lifetime = TunnelLifetime()
-            val entered = CompletableDeferred<Unit>()
-            val closing = CompletableDeferred<Unit>()
-            val finishClose = CompletableDeferred<Unit>()
-            val worker = launch {
-                lifetime.run {
-                    entered.complete(Unit)
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        withContext(NonCancellable) {
-                            closing.complete(Unit)
-                            finishClose.await()
-                            record.forwarding = false
-                        }
-                    }
-                }
-            }
+            val (entered, closing, finishClose) = Triple(CompletableDeferred<Unit>(), CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
+            val worker = startWorker(lifetime, record, entered, finishClose) { closing.complete(Unit) }
             entered.await()
             val fault = IOException("stop dispatch failed")
-            val first = async {
-                runCatching { lifetime.replace(record::pause, { throw fault }, record::commit) }
-            }
+            val first = async { runCatching { lifetime.replace(record::pause, { throw fault }, record::commit) } }
             try {
                 closing.await()
                 assertTrue(record.forwarding)
@@ -57,11 +62,8 @@ class TunnelLifetimeTest {
             assertFalse(record.forwarding)
             record.assertPendingOld()
 
-            // The Android service may still be bound, with no worker to stop.
             lifetime.replace(record::pause, {}, record::commit)
-            assertEquals("new", record.current)
-            assertFalse(record.pending)
-            assertFalse(record.desired)
+            record.assertCommittedNew()
         }
     }
 
@@ -70,26 +72,10 @@ class TunnelLifetimeTest {
         withTimeout(5000) {
             val record = Replacement()
             val oldProcess = TunnelLifetime()
-            val entered = CompletableDeferred<Unit>()
-            val stopping = CompletableDeferred<Unit>()
-            val finishClose = CompletableDeferred<Unit>()
-            val worker = launch {
-                oldProcess.run {
-                    entered.complete(Unit)
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        withContext(NonCancellable) {
-                            finishClose.await()
-                            record.forwarding = false
-                        }
-                    }
-                }
-            }
+            val (entered, stopping, finishClose) = Triple(CompletableDeferred<Unit>(), CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
+            val worker = startWorker(oldProcess, record, entered, finishClose)
             entered.await()
-            val replacement = launch {
-                oldProcess.replace(record::pause, { stopping.complete(Unit) }, record::commit)
-            }
+            val replacement = launch { oldProcess.replace(record::pause, { stopping.complete(Unit) }, record::commit) }
             try {
                 stopping.await()
                 replacement.cancelAndJoin()
@@ -101,42 +87,23 @@ class TunnelLifetimeTest {
 
             val restarted = TunnelLifetime()
             val diskFault = IOException("atomic install failed")
-            val failed = runCatching { restarted.replace(record::pause, {}, { throw diskFault }) }
-            assertSame(diskFault, failed.exceptionOrNull())
+            assertSame(diskFault, runCatching { restarted.replace(record::pause, {}, { throw diskFault }) }.exceptionOrNull())
             assertFalse(record.forwarding)
             record.assertPendingOld()
             restarted.replace(record::pause, {}, record::commit)
-            assertEquals("new", record.current)
-            assertFalse(record.pending)
-            assertFalse(record.desired)
+            record.assertCommittedNew()
         }
     }
 
     private class Replacement {
-        var current = "old"
-            private set
-        var desired = true
-            private set
-        var pending = true
-            private set
+        var current = "old"; private set
+        var desired = true; private set
+        var pending = true; private set
         var forwarding = true
 
-        fun pause() {
-            assertTrue(pending)
-            desired = false
-        }
-
-        fun commit() {
-            assertFalse(forwarding)
-            assertTrue(pending)
-            current = "new"
-            pending = false
-        }
-
-        fun assertPendingOld() {
-            assertEquals("old", current)
-            assertFalse(desired)
-            assertTrue(pending)
-        }
+        fun pause() { assertTrue(pending); desired = false }
+        fun commit() { assertFalse(forwarding); assertTrue(pending); current = "new"; pending = false }
+        fun assertPendingOld() { assertEquals("old", current); assertFalse(desired); assertTrue(pending) }
+        fun assertCommittedNew() { assertEquals("new", current); assertFalse(pending); assertFalse(desired) }
     }
 }

@@ -1,7 +1,7 @@
 //! Per-user device groups: CRUD and device membership management.
 
 use super::devices::owner_for;
-use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, rebuild, required_name};
+use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, ok, rebuild, required_name};
 use crate::db::DeviceGroup;
 use crate::state::{AppState, Snapshot};
 use axum::Json;
@@ -103,5 +103,5 @@ pub async fn remove(caller: Caller, Path(id): Path<i64>) -> JsonResult {
     caller.state.db.delete_device_group(id)?;
     rebuild(&caller.state)?;
     caller.audit("group.delete", &format!("group:{id} {}", existing.name), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }

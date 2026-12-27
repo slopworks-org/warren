@@ -2,7 +2,7 @@
 
 use super::profile::qr_svg;
 use super::routes::map_route_db_err;
-use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, rebuild, required_name};
+use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, ok, rebuild, required_name};
 use crate::agent_api::clean_name;
 use crate::auth::Perm;
 use crate::db::{Device, DeviceKind, RegTokenRow, UpdateRequest};
@@ -14,7 +14,6 @@ use axum::response::IntoResponse;
 use http::header::CACHE_CONTROL;
 use serde::Deserialize;
 use serde_json::json;
-use warren_proto::dns::normalize_dns_label;
 use warren_proto::register::{RegToken, TOKEN_ID_LEN, TOKEN_SECRET_LEN};
 
 /// A device the caller may see: their own, or any with `devices.all`.
@@ -140,30 +139,20 @@ pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateR
         return Err(ApiError::Conflict("legacy manual devices cannot be enabled; enroll with the Warren agent".into()));
     }
     let name = req.name.as_deref().map(|name| required_name(name, "device")).transpose()?;
-    let dns_name = req
-        .dns_name
-        .as_deref()
-        .map(|raw| {
-            normalize_dns_label(raw).ok_or_else(|| {
-                ApiError::bad(
-                    "DNS name must be 1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
-                )
-            })
-        })
-        .transpose()?;
     let groups = req.group_ids.as_deref().map(|ids| (d.user_id, ids));
     caller
         .state
         .db
-        .edit_device(id, name.as_deref(), dns_name.as_deref(), req.enabled, groups, Some(caller.state.network.cidr()))
+        .edit_device(id, name.as_deref(), req.dns_name.as_deref(), req.enabled, groups, Some(caller.state.network))
         .map_err(|e| map_route_db_err(&caller.auth, e))?;
     rebuild(&caller.state)?;
+    let updated = caller.state.db.device(id)?.ok_or(ApiError::NotFound)?;
     let mut what = Vec::new();
     if let Some(n) = &name {
         what.push(format!("renamed {:?} to {n:?}", d.name));
     }
-    if let Some(dns) = &dns_name {
-        what.push(format!("dns_name {:?} → {dns:?}", d.dns_name));
+    if req.dns_name.is_some() {
+        what.push(format!("dns_name {:?} → {:?}", d.dns_name, updated.dns_name));
     }
     if let Some(e) = req.enabled {
         what.push(if e { "enabled".into() } else { "disabled".into() });
@@ -172,8 +161,7 @@ pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateR
         what.push("groups updated".into());
     }
     caller.audit("device.update", &format!("device:{id} {}", d.name), &what.join(", "));
-    let d = caller.state.db.device(id)?.ok_or(ApiError::NotFound)?;
-    Ok(Json(json!(caller.state.device_view(&caller.state.snapshot(), &d))))
+    Ok(Json(json!(caller.state.device_view(&caller.state.snapshot(), &updated))))
 }
 
 /// `DELETE /api/v1/devices/{id}`: revokes the device; its key leaves the hub
@@ -183,5 +171,5 @@ pub async fn remove(caller: Caller, Path(id): Path<i64>) -> JsonResult {
     caller.state.db.delete_device(id)?;
     rebuild(&caller.state)?;
     caller.audit("device.revoke", &format!("device:{id} {}", d.name), "");
-    Ok(Json(json!({ "ok": true })))
+    Ok(ok())
 }

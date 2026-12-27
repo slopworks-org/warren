@@ -21,63 +21,33 @@ import org.slopworks.warren.MainActivity
 import org.slopworks.warren.R
 import org.slopworks.warren.agent.ProfileStore
 
-internal enum class TileToggleAction {
-    CONNECT,
-    DISCONNECT,
-}
+internal enum class TileToggleAction { CONNECT, DISCONNECT }
 
-internal fun tileStateFor(phase: Phase): Int = when (phase) {
-    Phase.OFF, Phase.DISCONNECTING -> Tile.STATE_INACTIVE
-    Phase.CONNECTING, Phase.CONNECTED, Phase.RECOVERING -> Tile.STATE_ACTIVE
-}
-
-internal fun tileToggleActionFor(phase: Phase): TileToggleAction = when (phase) {
-    Phase.OFF, Phase.DISCONNECTING -> TileToggleAction.CONNECT
-    Phase.CONNECTING, Phase.CONNECTED, Phase.RECOVERING -> TileToggleAction.DISCONNECT
-}
+private fun Phase.isActiveTile() = this != Phase.OFF && this != Phase.DISCONNECTING
+internal fun tileStateFor(phase: Phase) = if (phase.isActiveTile()) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+internal fun tileToggleActionFor(phase: Phase) = if (phase.isActiveTile()) TileToggleAction.DISCONNECT else TileToggleAction.CONNECT
 
 internal class WarrenTile : TileService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val listener = TilePhaseListener(scope, WarrenVpnService.status, ::render)
 
-    override fun onTileAdded() {
-        render(WarrenVpnService.status.value.phase)
-    }
-
-    override fun onStartListening() {
-        listener.stop()
-        listener.start()
-    }
-
+    override fun onTileAdded() = render(WarrenVpnService.status.value.phase)
+    override fun onStartListening() { listener.stop(); listener.start() }
     override fun onStopListening() = listener.stop()
-
-    override fun onDestroy() {
-        listener.stop()
-        scope.cancel()
-        super.onDestroy()
-    }
-
-    override fun onClick() {
-        if (isLocked) unlockAndRun(::toggle) else toggle()
-    }
+    override fun onDestroy() { listener.stop(); scope.cancel(); super.onDestroy() }
+    override fun onClick() { if (isLocked) unlockAndRun(::toggle) else toggle() }
 
     private fun toggle() {
-        val phase = WarrenVpnService.status.value.phase
-        when (tileToggleActionFor(phase)) {
+        when (tileToggleActionFor(WarrenVpnService.status.value.phase)) {
             TileToggleAction.DISCONNECT -> {
                 WarrenVpnService.disconnect(this)
                 render(WarrenVpnService.status.value.phase)
             }
             TileToggleAction.CONNECT -> {
-                if (ProfileStore(this).canConnectFast() && VpnService.prepare(this) == null) {
-                    if (runCatching { WarrenVpnService.connect(this) }.isSuccess) {
-                        render(WarrenVpnService.status.value.phase)
-                    } else {
-                        launchApp()
-                    }
-                } else {
-                    launchApp()
-                }
+                if (ProfileStore(this).canConnectFast() && VpnService.prepare(this) == null &&
+                    runCatching { WarrenVpnService.connect(this) }.isSuccess
+                ) render(WarrenVpnService.status.value.phase)
+                else launchApp()
             }
         }
     }
@@ -103,17 +73,13 @@ internal class WarrenTile : TileService() {
         val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= 34) {
             startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE))
-        } else {
-            startActivityAndCollapse(intent)
-        }
+        } else startActivityAndCollapse(intent)
     }
 
     companion object {
         fun requestUpdate(context: Context) {
-            val appContext = context.applicationContext
-            runCatching {
-                requestListeningState(appContext, ComponentName(appContext, WarrenTile::class.java))
-            }
+            val app = context.applicationContext
+            runCatching { requestListeningState(app, ComponentName(app, WarrenTile::class.java)) }
         }
     }
 }

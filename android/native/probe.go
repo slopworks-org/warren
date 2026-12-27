@@ -50,11 +50,12 @@ func probePacket(src, dst uint32, kind byte, nonce []byte) []byte {
 	binary.BigEndian.PutUint16(packet[44:], probeUDP)
 	packet[48] = kind
 	copy(packet[49:], nonce)
-	checksum := udpChecksum(packet)
-	if checksum == 0 {
-		checksum = 0xffff
+	// UDP's IPv6 pseudo-header: 32 address bytes at [8:40] run into the UDP datagram.
+	csum := rfc1071(probeUDP+17, packet[8:])
+	if csum == 0 {
+		csum = 0xffff
 	}
-	binary.BigEndian.PutUint16(packet[46:], checksum)
+	binary.BigEndian.PutUint16(packet[46:], csum)
 	return packet
 }
 
@@ -66,23 +67,5 @@ func validProbe(packet []byte, dst uint32) bool {
 		binary.BigEndian.Uint16(packet[40:]) == probePort &&
 		binary.BigEndian.Uint16(packet[42:]) == probePort &&
 		binary.BigEndian.Uint16(packet[44:]) == probeUDP &&
-		binary.BigEndian.Uint16(packet[46:]) != 0 && udpChecksum(packet) == 0
-}
-
-func udpChecksum(packet []byte) uint16 {
-	// UDP's IPv6 pseudo-header consists of both addresses, length and protocol.
-	sum := uint32(probeUDP + 17)
-	// The 32 address bytes at [8:40] run directly into the UDP datagram.
-	part := packet[8:]
-	for len(part) >= 2 {
-		sum += uint32(binary.BigEndian.Uint16(part))
-		part = part[2:]
-	}
-	if len(part) != 0 {
-		sum += uint32(part[0]) << 8
-	}
-	for sum > 0xffff {
-		sum = (sum & 0xffff) + (sum >> 16)
-	}
-	return ^uint16(sum)
+		binary.BigEndian.Uint16(packet[46:]) != 0 && rfc1071(probeUDP+17, packet[8:]) == 0
 }

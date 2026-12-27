@@ -9,7 +9,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.slopworks.warren.BuildConfig
 import org.slopworks.warren.vpn.WireGuard
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -35,9 +34,8 @@ internal data class Reply(val status: Int, val body: String, val routePageHeader
         return AgentConfig.parse(Pairs.parse(body + fields))
     }
 }
+
 internal const val MAX_RESPONSE = 256 * 1024
-// Exceed WireGuard's 5 s (+334 ms jitter) RekeyTimeout so a single lost
-// handshake UDP packet on cellular can retransmit before TCP connect gives up.
 internal const val CONTROL_CONNECT_TIMEOUT_MS = 8_000
 internal const val CONTROL_READ_MARGIN_SECS = 10
 
@@ -54,10 +52,8 @@ internal object AgentClient {
     suspend fun enroll(pending: PendingEnrollment): Profile = runInterruptible(Dispatchers.IO) {
         try {
             val request = pending.request
-            // Warren's public registration listener uses HTTP port 80. The
-            // token secret is only a MAC key, and the reply must prove it.
-            val url = URL("http", URI(pending.server).host, 80, "/agent/v1/register-resumable")
-            val conn = url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+            val conn = URL("http", URI(pending.server).host, 80, "/agent/v1/register-resumable")
+                .openConnection(Proxy.NO_PROXY) as HttpURLConnection
             val reply = try {
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 8000
@@ -69,7 +65,7 @@ internal object AgentClient {
                 conn.setFixedLengthStreamingMode(body.size)
                 conn.outputStream.use { it.write(body) }
                 val status = conn.responseCode
-                Reply(status, if (status == 200) conn.inputStream.use { it.readBounded() } else "")
+                Reply(status, if (status == 200) conn.inputStream.use { it.readAgentBody() } else "")
             } finally {
                 conn.disconnect()
             }
@@ -77,17 +73,13 @@ internal object AgentClient {
             if (reply.status in setOf(403, 409, 410)) throw AgentException(AgentFailure.TOKEN)
             if (reply.status != 200) throw AgentException(AgentFailure.PROTOCOL)
             val fields = Pairs.parse(reply.body)
-            if (!Registration.verifyReceipt(pending.token, request, fields)) {
-                throw AgentException(AgentFailure.PROTOCOL)
-            }
+            if (!Registration.verifyReceipt(pending.token, request, fields)) throw AgentException(AgentFailure.PROTOCOL)
             Profile(pending.server, pending.privateKey, AgentConfig.parse(fields))
         } catch (e: AgentException) {
             throw e
         } catch (_: IOException) {
             throw AgentException(AgentFailure.NETWORK)
-        } catch (_: IllegalArgumentException) {
-            throw AgentException(AgentFailure.PROTOCOL)
-        } catch (_: NoSuchElementException) {
+        } catch (_: RuntimeException) {
             throw AgentException(AgentFailure.PROTOCOL)
         }
     }
@@ -101,9 +93,7 @@ internal object AgentClient {
         readMarginSecs: Int = CONTROL_READ_MARGIN_SECS,
         onForbidden: () -> Unit,
     ): AgentConfig? {
-        val lanReport = if (lan.isNotEmpty() && port > 0) {
-            "&mesh=2&port=$port&lan=${encode(lan.joinToString(","))}"
-        } else ""
+        val lanReport = if (lan.isNotEmpty() && port > 0) "&mesh=2&port=$port&lan=${encode(lan.joinToString(","))}" else ""
         val path = "/agent/v1/config?v=${config.version}&wait=$wait&agent=${BuildConfig.VERSION_NAME}" +
             "&hostname=${encode(name)}&os=${encode(os)}&route_peers=1&route_pages=true&e2ee=1&subnets=1&dns=1&session=$session&direct_port=$port$lanReport"
         val reply = exchange(config, path, wait, readMarginSecs)
@@ -113,10 +103,7 @@ internal object AgentClient {
                 if (config.requiresEncryption && it.relay == null) throw AgentException(AgentFailure.PROTOCOL)
             }
             204, 304 -> null
-            403 -> {
-                onForbidden()
-                throw AgentException(AgentFailure.REVOKED)
-            }
+            403 -> { onForbidden(); throw AgentException(AgentFailure.REVOKED) }
             else -> throw AgentException(AgentFailure.PROTOCOL)
         }
     }
@@ -146,61 +133,56 @@ internal object AgentClient {
         path: String,
         wait: Int,
         readMarginSecs: Int = CONTROL_READ_MARGIN_SECS,
-    ): Reply =
-        suspendCancellableCoroutine { continuation ->
-            val socket = Socket(Proxy.NO_PROXY)
-            continuation.invokeOnCancellation { runCatching { socket.close() } }
-            Dispatchers.IO.asExecutor().execute {
-                try {
-                    val response = socket.use {
-                        val readTimeoutMs = (wait + readMarginSecs).coerceAtLeast(1) * 1000L
-                        it.soTimeout = readTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                        it.bind(InetSocketAddress(config.address.ip.inet(), 0))
-                        it.connect(InetSocketAddress(Ipv4.parse(config.control.host).inet(), config.control.port), CONTROL_CONNECT_TIMEOUT_MS)
-                        val deadlineNanos = System.nanoTime() + readTimeoutMs * 1_000_000L
-                        it.getOutputStream().write(
-                            "GET $path HTTP/1.0\r\nHost: ${config.control}\r\n\r\n".toByteArray(Charsets.US_ASCII),
-                        )
-                        val input = BufferedInputStream(it.getInputStream())
-                        it.applyRemainingTimeout(deadlineNanos)
-                        val statusLine = input.line()
-                        val status = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
-                            ?: throw AgentException(AgentFailure.PROTOCOL)
-                        // Recognize revocation as soon as the status line arrives so truncated
-                        // or malformed headers cannot downgrade a 403 into a transient retry.
-                        if (status == 403) return@use Reply(403, "")
-                        it.applyRemainingTimeout(deadlineNanos)
-                        var header = input.line()
-                        var count = 0
-                        var length: Int? = null
-                        var routePageHeader: String? = null
-                        while (header.isNotEmpty()) {
-                            if (++count > 64 || header.startsWith("transfer-encoding:", ignoreCase = true)) {
-                                throw AgentException(AgentFailure.PROTOCOL)
-                            }
-                            if (header.startsWith("content-length:", ignoreCase = true)) {
-                                length = header.substringAfter(':').trim().toIntOrNull()
-                                    ?: throw AgentException(AgentFailure.PROTOCOL)
-                            }
-                            if (header.startsWith("warren-route-page:", ignoreCase = true)) {
-                                if (routePageHeader != null) throw AgentException(AgentFailure.PROTOCOL)
-                                routePageHeader = header.substringAfter(':').trim()
-                            }
-                            it.applyRemainingTimeout(deadlineNanos)
-                            header = input.line()
+    ): Reply = suspendCancellableCoroutine { continuation ->
+        val socket = Socket(Proxy.NO_PROXY)
+        continuation.invokeOnCancellation { runCatching { socket.close() } }
+        Dispatchers.IO.asExecutor().execute {
+            try {
+                val response = socket.use {
+                    val readTimeoutMs = (wait + readMarginSecs).coerceAtLeast(1) * 1000L
+                    it.soTimeout = readTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    it.bind(InetSocketAddress(config.address.ip.inet(), 0))
+                    it.connect(InetSocketAddress(Ipv4.parse(config.control.host).inet(), config.control.port), CONTROL_CONNECT_TIMEOUT_MS)
+                    val deadlineNanos = System.nanoTime() + readTimeoutMs * 1_000_000L
+                    it.getOutputStream().write("GET $path HTTP/1.0\r\nHost: ${config.control}\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    val input = BufferedInputStream(it.getInputStream())
+                    it.applyRemainingTimeout(deadlineNanos)
+                    val status = input.line().split(' ').getOrNull(1)?.toIntOrNull()
+                        ?: throw AgentException(AgentFailure.PROTOCOL)
+                    // Recognize revocation immediately on the status line.
+                    if (status == 403) return@use Reply(403, "")
+                    it.applyRemainingTimeout(deadlineNanos)
+                    var header = input.line()
+                    var count = 0
+                    var length: Int? = null
+                    var routePageHeader: String? = null
+                    while (header.isNotEmpty()) {
+                        if (++count > 64 || header.startsWith("transfer-encoding:", ignoreCase = true)) {
+                            throw AgentException(AgentFailure.PROTOCOL)
                         }
-                        Reply(
-                            status,
-                            if (status == 200) input.readBounded(length) { it.applyRemainingTimeout(deadlineNanos) } else "",
-                            routePageHeader,
-                        )
+                        if (header.startsWith("content-length:", ignoreCase = true)) {
+                            length = header.substringAfter(':').trim().toIntOrNull()
+                                ?: throw AgentException(AgentFailure.PROTOCOL)
+                        }
+                        if (header.startsWith("warren-route-page:", ignoreCase = true)) {
+                            if (routePageHeader != null) throw AgentException(AgentFailure.PROTOCOL)
+                            routePageHeader = header.substringAfter(':').trim()
+                        }
+                        it.applyRemainingTimeout(deadlineNanos)
+                        header = input.line()
                     }
-                    continuation.resume(response)
-                } catch (e: Exception) {
-                    continuation.resumeWithException(e)
+                    Reply(
+                        status,
+                        if (status == 200) input.readAgentBody(length) { it.applyRemainingTimeout(deadlineNanos) } else "",
+                        routePageHeader,
+                    )
                 }
+                continuation.resume(response)
+            } catch (e: Exception) {
+                continuation.resumeWithException(e)
             }
         }
+    }
 
     private fun Socket.applyRemainingTimeout(deadlineNanos: Long) {
         val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
@@ -222,19 +204,8 @@ internal object AgentClient {
         throw AgentException(AgentFailure.PROTOCOL)
     }
 
-    private fun InputStream.readBounded(length: Int? = null, beforeRead: () -> Unit = {}): String {
-        if (length != null && length !in 0..MAX_RESPONSE) throw AgentException(AgentFailure.PROTOCOL)
-        val max = length ?: MAX_RESPONSE + 1
-        val bytes = ByteArrayOutputStream()
-        val buffer = ByteArray(4096)
-        while (bytes.size() < max) {
-            beforeRead()
-            val count = read(buffer, 0, minOf(buffer.size, max - bytes.size()))
-            if (count == -1) break
-            bytes.write(buffer, 0, count)
+    private fun InputStream.readAgentBody(length: Int? = null, beforeRead: () -> Unit = {}): String =
+        readBoundedUtf8(MAX_RESPONSE, exactLength = length, beforeRead = beforeRead) {
+            throw AgentException(AgentFailure.PROTOCOL)
         }
-        if (bytes.size() > MAX_RESPONSE) throw AgentException(AgentFailure.PROTOCOL)
-        if (length != null && bytes.size() != length) throw IOException()
-        return String(bytes.toByteArray(), Charsets.UTF_8)
-    }
 }

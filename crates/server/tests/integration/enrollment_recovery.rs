@@ -1,30 +1,24 @@
-//! Exercise registration over the same plain HTTP listener used by Android.
-
-#![allow(clippy::unwrap_used, reason = "test fixtures and wire responses must satisfy the protocol")]
-
+use super::common::*;
 use axum::body::{Body, to_bytes};
 use http::{Request, StatusCode, header::CACHE_CONTROL};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use warren_proto::register::{RegToken, sign_request, sign_resumable_request, verify_reply};
 use warren_proto::{AgentConfig, Kv, REGISTER_PATH, codec};
-use warren_server::{
-    config::{Config, TlsMode},
-    db::{Db, RegTokenRow},
-    state::AppState,
-    tls::CertStore,
-    util::now,
-    wg::Backend,
-};
+use warren_server::db::RegTokenRow;
+use warren_server::state::AppState;
+use warren_server::util::now;
 
 const RESUMABLE: &str = "/agent/v1/register-resumable";
 const NONCE: &str = "00112233445566778899aabbccddeeff";
 
 async fn request(addr: SocketAddr, path: &str, body: &str) -> (StatusCode, String) {
     let client = Client::builder(TokioExecutor::new()).build_http();
-    let request = Request::post(format!("http://{addr}{path}")).body(Body::from(body.to_owned())).unwrap();
-    let response = client.request(request).await.unwrap();
+    let response = client
+        .request(Request::post(format!("http://{addr}{path}")).body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
     if path == RESUMABLE && response.status() == StatusCode::OK {
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
     }
@@ -54,23 +48,22 @@ fn signed_key(token: &RegToken, key: &str, resumable: bool) -> String {
 }
 
 async fn listener(tokens: &[&RegToken]) -> (Arc<AppState>, SocketAddr, tokio::task::JoinHandle<()>) {
-    let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
-    let db = Db::memory().unwrap();
-    let user = db.create_user("alice", "unused", "user").unwrap();
+    let state = make_state("");
+    let user = add_user(&state, "alice", "user", None);
     for token in tokens {
-        db.create_reg_token(&RegTokenRow {
-            id: token.id_hex(),
-            user_id: user.id,
-            secret: token.secret.to_vec(),
-            name: "Lab phone".into(),
-            group_ids: None,
-            expires_at: now() + 600,
-            used_at: None,
-        })
-        .unwrap();
+        state
+            .db
+            .create_reg_token(&RegTokenRow {
+                id: token.id_hex(),
+                user_id: user,
+                secret: token.secret.to_vec(),
+                name: "Lab phone".into(),
+                group_ids: None,
+                expires_at: now() + 600,
+                used_at: None,
+            })
+            .unwrap();
     }
-    let certs = Arc::new(CertStore::new(TlsMode::SelfSigned, PathBuf::new(), config.admin_host(), None, None).unwrap());
-    let state = Arc::new(AppState::new(config, db, &[2; 32], [3; 32], certs, Backend::None));
     state.rebuild().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -123,22 +116,20 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     })
     .await
     .unwrap();
-    drop(abandoned); // The client never reads the committed response.
+    drop(abandoned);
 
     let device = state.db.devices().unwrap().pop().unwrap();
-    state.db.update_device(device.id, Some("Renamed"), None).unwrap();
+    edit_dev(&state, device.id, Some("Renamed"), None);
     assert_eq!(request(addr, RESUMABLE, &signed(&token, 43, true)).await.0, StatusCode::FORBIDDEN);
     assert_eq!(request(addr, RESUMABLE, enrollment.split("mac=").next().unwrap()).await.0, StatusCode::FORBIDDEN);
     let (status, receipt) = request(addr, RESUMABLE, &enrollment).await;
     assert_eq!(status, StatusCode::OK);
     let reply = Kv::parse(&receipt).unwrap();
     assert!(verify_reply(&token.secret, NONCE, &reply));
-    assert_eq!(reply.get("e2ee"), Some("1"));
-    assert!(reply.get("relay_secret").is_none());
+    assert_eq!((reply.get("e2ee"), reply.get("relay_secret")), (Some("1"), None));
     assert!(!verify_reply(&token.secret, NONCE, &Kv::parse(&receipt.replace("e2ee=1\n", "")).unwrap()));
     let config = AgentConfig::from_kv(&reply).unwrap();
-    assert_eq!(config.name, "Lab phone");
-    assert_eq!(i64::try_from(config.device_id).unwrap(), device.id);
+    assert_eq!((config.name.as_str(), i64::try_from(config.device_id).unwrap()), ("Lab phone", device.id));
     assert_eq!(state.db.devices().unwrap().len(), 1);
     assert_eq!(state.db.reg_token(&token.id_hex()).unwrap().unwrap().secret, Vec::<u8>::new());
 
@@ -147,18 +138,18 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     assert_eq!(status, StatusCode::OK);
     let second = Kv::parse(&body).unwrap();
     assert!(verify_reply(&legacy.secret, NONCE, &second));
-    assert_eq!(second.get("e2ee"), Some("1"));
-    assert!(second.get("relay_secret").is_none());
+    assert_eq!((second.get("e2ee"), second.get("relay_secret")), (Some("1"), None));
     let snapshot = state.snapshot();
     let peer = snapshot.devices.get(&second.parse_field("device_id").unwrap()).unwrap();
-    // Neither client has polled. Both directions already require peer encryption.
-    assert!(snapshot.acl.e2ee.contains(&(peer.address, device.address)));
-    assert!(snapshot.acl.e2ee.contains(&(device.address, peer.address)));
+    assert!(
+        snapshot.acl.e2ee.contains(&(peer.address, device.address))
+            && snapshot.acl.e2ee.contains(&(device.address, peer.address))
+    );
     assert_eq!(request(addr, REGISTER_PATH, &once).await.0, StatusCode::FORBIDDEN);
 
-    state.db.update_device(device.id, None, Some(false)).unwrap();
+    edit_dev(&state, device.id, None, Some(false));
     assert_eq!(request(addr, RESUMABLE, &enrollment).await.0, StatusCode::FORBIDDEN);
-    state.db.update_device(device.id, None, Some(true)).unwrap();
+    edit_dev(&state, device.id, None, Some(true));
     assert_eq!(request(addr, RESUMABLE, &enrollment).await, (StatusCode::OK, receipt));
     state.db.delete_device(device.id).unwrap();
     assert_eq!(request(addr, RESUMABLE, &enrollment).await.0, StatusCode::FORBIDDEN);

@@ -9,23 +9,23 @@ import org.slopworks.warren.agent.Prefix
 import java.net.InetAddress
 
 class UnderlayTest {
-    private val ipv4 = InetAddress.getByName("192.168.1.7") to 24
-    private val ipv6 = InetAddress.getByName("2001:db8::1") to 64
-    private val links = UnderlayLinks("wlan0", setOf(ipv4, ipv6), emptySet(), 1500)
+    private fun ip(s: String) = InetAddress.getByName(s)
+    private fun route(address: String, bits: Int, gateway: String? = null) = Route(ip(address), bits, gateway)
+    private data class Route(override val destination: InetAddress, override val prefixLength: Int, val gateway: String?) : UnderlayRoute {
+        override val unicast = true
+    }
 
+    private val ipv4 = ip("192.168.1.7") to 24
+    private val ipv6 = ip("2001:db8::1") to 64
+    private val links = UnderlayLinks("wlan0", setOf(ipv4, ipv6), emptySet(), 1500)
     private val wifiV4 = route("0.0.0.0", 0, "10.0.2.2")
     private val wifiV6 = route("::", 0, "fe80::2")
     private val wifi = UnderlayLinks(
-        "wlan0",
-        setOf(InetAddress.getByName("10.0.2.16") to 24, InetAddress.getByName("fe80::5161:8a83:6339:b377") to 64),
-        setOf(wifiV4, route("10.0.2.0", 24), route("fe80::", 64)),
-        0,
+        "wlan0", setOf(ip("10.0.2.16") to 24, ip("fe80::5161:8a83:6339:b377") to 64),
+        setOf(wifiV4, route("10.0.2.0", 24), route("fe80::", 64)), 0,
     )
     private val dualStack = wifi.copy(
-        addresses = wifi.addresses + setOf(
-            InetAddress.getByName("fec0::5b65:12f0:a261:6b86") to 64,
-            InetAddress.getByName("fec0::6dd5:ce85:5529:3822") to 64,
-        ),
+        addresses = wifi.addresses + setOf(ip("fec0::5b65:12f0:a261:6b86") to 64, ip("fec0::6dd5:ce85:5529:3822") to 64),
         routes = wifi.routes + setOf(wifiV6, route("fec0::", 64)),
     )
 
@@ -34,33 +34,22 @@ class UnderlayTest {
         val changes = mutableListOf<UnderlaySnapshot<Int>?>()
         val tracker = UnderlayTracker<Int> { changes.add(it) }
         val cellular = links.copy(interfaceName = "rmnet0")
-        tracker.available(101)
-        tracker.capabilities(101, Transport.OTHER)
-        tracker.properties(101, cellular)
-        tracker.available(105)
-        tracker.capabilities(105, Transport.WIFI)
-        tracker.properties(105, wifi)
-        tracker.capabilities(105, Transport.WIFI) // Validation callback.
-        tracker.lost(101)
-        tracker.properties(105, dualStack)
-        tracker.properties(105, dualStack)
+        tracker.available(101); tracker.capabilities(101, Transport.OTHER); tracker.properties(101, cellular)
+        tracker.available(105); tracker.capabilities(105, Transport.WIFI); tracker.properties(105, wifi)
+        tracker.capabilities(105, Transport.WIFI); tracker.lost(101)
+        tracker.properties(105, dualStack); tracker.properties(105, dualStack)
 
-        assertEquals(listOf(
-            UnderlaySnapshot(101, Transport.OTHER, cellular),
-            null,
-            UnderlaySnapshot(105, Transport.WIFI, wifi),
-        ), changes)
+        assertEquals(listOf(UnderlaySnapshot(101, Transport.OTHER, cellular), null, UnderlaySnapshot(105, Transport.WIFI, wifi)), changes)
         assertEquals(listOf(Prefix.parse("10.0.2.16/24")), changes.last()?.lan)
     }
 
     @Test
     fun removalOrReplacementAfterSuppressedAdditionStillRebinds() {
         val changedLinks = listOf(
-            wifi, // All newly provisioned IPv6 paths disappear.
-            dualStack.copy(addresses = dualStack.addresses - (InetAddress.getByName("fec0::5b65:12f0:a261:6b86") to 64)),
-            dualStack.copy(addresses = dualStack.addresses.filterNot { it.first == InetAddress.getByName("10.0.2.16") }.toSet()),
-            dualStack.copy(addresses = dualStack.addresses - (InetAddress.getByName("10.0.2.16") to 24) +
-                (InetAddress.getByName("10.0.2.16") to 25)),
+            wifi,
+            dualStack.copy(addresses = dualStack.addresses - (ip("fec0::5b65:12f0:a261:6b86") to 64)),
+            dualStack.copy(addresses = dualStack.addresses.filterNot { it.first == ip("10.0.2.16") }.toSet()),
+            dualStack.copy(addresses = dualStack.addresses - (ip("10.0.2.16") to 24) + (ip("10.0.2.16") to 25)),
             dualStack.copy(routes = dualStack.routes - wifiV6),
             dualStack.copy(routes = dualStack.routes - wifiV4 + wifiV4.copy(gateway = "10.0.2.1")),
             dualStack.copy(routes = dualStack.routes + wifiV6.copy(gateway = "fe80::3")),
@@ -69,15 +58,9 @@ class UnderlayTest {
         for (changed in changedLinks) {
             val changes = mutableListOf<UnderlaySnapshot<Int>?>()
             val tracker = UnderlayTracker<Int> { changes.add(it) }
-            tracker.available(105)
-            tracker.capabilities(105, Transport.WIFI)
-            tracker.properties(105, wifi)
-            tracker.properties(105, dualStack)
-            tracker.properties(105, changed)
-            assertEquals(changed.toString(), listOf(
-                UnderlaySnapshot(105, Transport.WIFI, wifi),
-                UnderlaySnapshot(105, Transport.WIFI, changed),
-            ), changes)
+            tracker.available(105); tracker.capabilities(105, Transport.WIFI)
+            tracker.properties(105, wifi); tracker.properties(105, dualStack); tracker.properties(105, changed)
+            assertEquals(changed.toString(), listOf(UnderlaySnapshot(105, Transport.WIFI, wifi), UnderlaySnapshot(105, Transport.WIFI, changed)), changes)
         }
     }
 
@@ -87,12 +70,9 @@ class UnderlayTest {
         val tracker = UnderlayTracker<Int> { changes.add(it) }
         val noDefault = wifi.copy(routes = wifi.routes - wifiV4)
         val ipv6Ready = dualStack.copy(routes = dualStack.routes - wifiV4)
-        tracker.available(105)
-        tracker.capabilities(105, Transport.WIFI)
-        tracker.properties(105, noDefault)
-        tracker.properties(105, ipv6Ready)
-        tracker.capabilities(105, Transport.ETHERNET)
-        tracker.lost(105)
+        tracker.available(105); tracker.capabilities(105, Transport.WIFI)
+        tracker.properties(105, noDefault); tracker.properties(105, ipv6Ready)
+        tracker.capabilities(105, Transport.ETHERNET); tracker.lost(105)
         assertEquals(listOf(
             UnderlaySnapshot(105, Transport.WIFI, noDefault),
             UnderlaySnapshot(105, Transport.WIFI, ipv6Ready),
@@ -104,14 +84,11 @@ class UnderlayTest {
     @Test
     fun preservedSessionCanResolveNewAaaaAfterItsSavedAFails() {
         val hub = Endpoint("hub.example", 51820)
-        val a = InetAddress.getByName("192.0.2.1")
-        val aaaa = InetAddress.getByName("2001:db8::1")
+        val (a, aaaa) = ip("192.0.2.1") to ip("2001:db8::1")
         var answers = arrayOf(a)
         val sequences = mutableListOf<HubEndpoints>()
         val tracker = UnderlayTracker<Int> { if (it != null) sequences.add(HubEndpoints { answers }) }
-        tracker.available(105)
-        tracker.capabilities(105, Transport.WIFI)
-        tracker.properties(105, wifi)
+        tracker.available(105); tracker.capabilities(105, Transport.WIFI); tracker.properties(105, wifi)
         val endpoints = sequences.single()
         assertEquals(a.hostAddress, endpoints.select(hub).host)
 
@@ -126,16 +103,11 @@ class UnderlayTest {
     fun duplicateCallbacksAndAddressOrderPreserveTheSession() {
         val changes = mutableListOf<UnderlaySnapshot<Int>?>()
         val tracker = UnderlayTracker<Int> { changes.add(it) }
-
-        tracker.available(1)
-        tracker.capabilities(1, Transport.WIFI)
-        tracker.properties(1, links)
+        tracker.available(1); tracker.capabilities(1, Transport.WIFI); tracker.properties(1, links)
         repeat(4) {
-            tracker.available(1)
-            tracker.capabilities(1, Transport.WIFI)
+            tracker.available(1); tracker.capabilities(1, Transport.WIFI)
             tracker.properties(1, links.copy(addresses = setOf(ipv6, ipv4)))
         }
-
         assertEquals(listOf(UnderlaySnapshot(1, Transport.WIFI, links)), changes)
         assertEquals(listOf(Prefix.parse("192.168.1.7/24")), changes.single()?.lan)
     }
@@ -144,89 +116,58 @@ class UnderlayTest {
     fun realLinkChangesAndHandoverPublishNewSessions() {
         val changes = mutableListOf<UnderlaySnapshot<Int>?>()
         val tracker = UnderlayTracker<Int> { changes.add(it) }
-        val changedAddress = links.copy(addresses = setOf(ipv4, InetAddress.getByName("2001:db8::2") to 64))
+        val changedAddress = links.copy(addresses = setOf(ipv4, ip("2001:db8::2") to 64))
         val changedLink = changedAddress.copy(mtu = 1440)
-
-        tracker.available(1)
-        tracker.properties(1, links)
-        tracker.capabilities(1, Transport.WIFI)
-        tracker.properties(1, changedAddress)
-        tracker.properties(1, changedLink)
-        tracker.available(2)
-        tracker.lost(1)
-        tracker.capabilities(1, Transport.OTHER)
-        tracker.properties(1, links)
-        tracker.properties(2, changedLink)
-        tracker.capabilities(2, Transport.WIFI)
-        tracker.lost(2)
+        tracker.available(1); tracker.properties(1, links); tracker.capabilities(1, Transport.WIFI)
+        tracker.properties(1, changedAddress); tracker.properties(1, changedLink)
+        tracker.available(2); tracker.lost(1); tracker.capabilities(1, Transport.OTHER); tracker.properties(1, links)
+        tracker.properties(2, changedLink); tracker.capabilities(2, Transport.WIFI); tracker.lost(2)
 
         assertEquals(listOf(
-            UnderlaySnapshot(1, Transport.WIFI, links),
-            UnderlaySnapshot(1, Transport.WIFI, changedAddress),
-            UnderlaySnapshot(1, Transport.WIFI, changedLink),
-            null,
-            UnderlaySnapshot(2, Transport.WIFI, changedLink),
-            null,
+            UnderlaySnapshot(1, Transport.WIFI, links), UnderlaySnapshot(1, Transport.WIFI, changedAddress),
+            UnderlaySnapshot(1, Transport.WIFI, changedLink), null, UnderlaySnapshot(2, Transport.WIFI, changedLink), null,
         ), changes)
     }
 
     @Test
     fun underlayDnsOnlyChangesUpdateInPlaceWithoutTransportRebuild() {
-        val dns1 = InetAddress.getByName("1.1.1.1")
-        val dns2 = InetAddress.getByName("8.8.8.8")
-        val dnsV6 = InetAddress.getByName("2001:4860:4860::8888")
-        val loopback = InetAddress.getByName("127.0.0.1")
-        val any = InetAddress.getByName("0.0.0.0")
-
-        assertEquals(listOf(dns1, dnsV6), sanitizeUnderlayDns(listOf(loopback, dns1, any, dns1, dnsV6)))
+        val (dns1, dns2, dnsV6) = Triple(ip("1.1.1.1"), ip("8.8.8.8"), ip("2001:4860:4860::8888"))
+        assertEquals(listOf(dns1, dnsV6), sanitizeUnderlayDns(listOf(ip("127.0.0.1"), dns1, ip("0.0.0.0"), dns1, dnsV6)))
 
         val s1 = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns1))
         val s2 = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns2, dns1))
         val s3 = UnderlaySnapshot(105, Transport.WIFI, dualStack, listOf(dns2, dnsV6))
         val s4 = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns2))
-
         assertTrue(s1.sameTransportAs(s2))
         assertFalse(s2.sameTransportAs(s3))
 
         val observedDns = mutableListOf<List<InetAddress>>()
         val transportEmissions = mutableListOf<UnderlaySnapshot<Int>?>()
-        val tracker = UnderlayTracker<Int>(onDnsServers = { observedDns.add(it) }) {
-            transportEmissions.add(it)
-        }
-        tracker.available(105)
-        tracker.capabilities(105, Transport.WIFI)
+        val tracker = UnderlayTracker<Int>(onDnsServers = observedDns::add) { transportEmissions.add(it) }
+        tracker.available(105); tracker.capabilities(105, Transport.WIFI)
         tracker.properties(105, wifi, listOf(dns1))
         tracker.properties(105, wifi, listOf(dns2, dns1))
         tracker.properties(105, dualStack, listOf(dns2, dnsV6))
         tracker.properties(105, wifi, listOf(dns2))
         tracker.lost(105)
 
-        // s2 (DNS-only) and s3 (Wi-Fi IPv6 addition + IPv6 DNS) must NOT trigger a transport rebuild,
-        // while s4 (IPv6 removal) and null (network lost) MUST trigger a transport rebuild.
         assertEquals(listOf(s1, s4, null), transportEmissions)
-        assertEquals(
-            listOf(listOf(dns1), listOf(dns2, dns1), listOf(dns2, dnsV6), listOf(dns2), emptyList()),
-            observedDns,
-        )
+        assertEquals(listOf(listOf(dns1), listOf(dns2, dns1), listOf(dns2, dnsV6), listOf(dns2), emptyList()), observedDns)
     }
 
     @Test
     fun wifiIpv6RemovalWithUnchangedDnsStillRebinds() {
-        val dns1 = InetAddress.getByName("1.1.1.1")
+        val dns1 = ip("1.1.1.1")
         val observedDns = mutableListOf<List<InetAddress>>()
         val transportEmissions = mutableListOf<UnderlaySnapshot<Int>?>()
-        val tracker = UnderlayTracker<Int>(onDnsServers = { observedDns.add(it) }) {
-            transportEmissions.add(it)
-        }
-
-        tracker.available(105)
-        tracker.capabilities(105, Transport.WIFI)
+        val tracker = UnderlayTracker<Int>(onDnsServers = observedDns::add) { transportEmissions.add(it) }
+        tracker.available(105); tracker.capabilities(105, Transport.WIFI)
         tracker.properties(105, wifi, listOf(dns1))
         tracker.properties(105, dualStack, listOf(dns1))
         tracker.properties(105, wifi, listOf(dns1))
 
-        val expectedWifi = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns1))
-        assertEquals(listOf(expectedWifi, expectedWifi), transportEmissions)
+        val expected = UnderlaySnapshot(105, Transport.WIFI, wifi, listOf(dns1))
+        assertEquals(listOf(expected, expected), transportEmissions)
         assertEquals(listOf(listOf(dns1), listOf(dns1), listOf(dns1)), observedDns)
     }
 
@@ -236,48 +177,17 @@ class UnderlayTest {
         val tracker = UnderlayTracker<Int> { changes.add(it) }
         val cellularV4 = wifi.copy(interfaceName = "rmnet_data0", mtu = 1420)
         val cellularDualStack = dualStack.copy(interfaceName = "rmnet_data0", mtu = 1420)
-        val privacyAddr = InetAddress.getByName("2001:db8::cafe") to 64
-        val cellularIpv6Only = UnderlayLinks(
-            "rmnet_data1",
-            setOf(InetAddress.getByName("2001:db8::1") to 64),
-            setOf(wifiV6, route("2001:db8::", 64)),
-            1420,
-        )
-        val cellularIpv6WithPrivacy = cellularIpv6Only.copy(
-            addresses = cellularIpv6Only.addresses + privacyAddr,
-        )
+        val cellularIpv6Only = UnderlayLinks("rmnet_data1", setOf(ip("2001:db8::1") to 64), setOf(wifiV6, route("2001:db8::", 64)), 1420)
+        val cellularIpv6WithPrivacy = cellularIpv6Only.copy(addresses = cellularIpv6Only.addresses + (ip("2001:db8::cafe") to 64))
 
-        tracker.available(201)
-        tracker.capabilities(201, Transport.OTHER)
-        tracker.properties(201, cellularV4)
-        tracker.properties(201, cellularDualStack)
+        tracker.available(201); tracker.capabilities(201, Transport.OTHER)
+        tracker.properties(201, cellularV4); tracker.properties(201, cellularDualStack)
+        tracker.available(202); tracker.capabilities(202, Transport.OTHER)
+        tracker.properties(202, cellularIpv6Only); tracker.properties(202, cellularIpv6WithPrivacy); tracker.properties(202, cellularIpv6Only)
 
-        tracker.available(202)
-        tracker.capabilities(202, Transport.OTHER)
-        tracker.properties(202, cellularIpv6Only)
-        tracker.properties(202, cellularIpv6WithPrivacy)
-        // Removing the previously added privacy address must still rebind.
-        tracker.properties(202, cellularIpv6Only)
-
-        assertEquals(
-            listOf(
-                UnderlaySnapshot(201, Transport.OTHER, cellularV4),
-                null,
-                UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only),
-                UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only),
-            ),
-            changes,
-        )
+        assertEquals(listOf(
+            UnderlaySnapshot(201, Transport.OTHER, cellularV4), null,
+            UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only), UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only),
+        ), changes)
     }
-
-    private data class Route(
-        override val destination: InetAddress,
-        override val prefixLength: Int,
-        val gateway: String?,
-    ) : UnderlayRoute {
-        override val unicast = true
-    }
-
-    private fun route(address: String, bits: Int, gateway: String? = null) =
-        Route(InetAddress.getByName(address), bits, gateway)
 }

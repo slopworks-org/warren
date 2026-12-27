@@ -42,27 +42,12 @@ impl AllowedIp {
     /// Returns this prefix with all host bits cleared.
     #[must_use]
     pub fn network(self) -> Self {
+        let mask = |bits: u8| if self.cidr == 0 { 0 } else { !0u128 << (bits - self.cidr.min(bits)) };
         let addr = match self.addr {
-            IpAddr::V4(v) => {
-                let mask = if self.cidr == 0 {
-                    0
-                } else if self.cidr >= 32 {
-                    u32::MAX
-                } else {
-                    !0u32 << (32 - self.cidr)
-                };
-                IpAddr::V4(Ipv4Addr::from(u32::from(v) & mask))
-            }
-            IpAddr::V6(v) => {
-                let mask = if self.cidr == 0 {
-                    0
-                } else if self.cidr >= 128 {
-                    u128::MAX
-                } else {
-                    !0u128 << (128 - self.cidr)
-                };
-                IpAddr::V6(Ipv6Addr::from(u128::from(v) & mask))
-            }
+            IpAddr::V4(v) => IpAddr::V4(Ipv4Addr::from(
+                u32::from(v) & u32::try_from(mask(32) & u128::from(u32::MAX)).unwrap_or(u32::MAX),
+            )),
+            IpAddr::V6(v) => IpAddr::V6(Ipv6Addr::from(u128::from(v) & mask(128))),
         };
         Self { addr, cidr: self.cidr }
     }
@@ -437,19 +422,6 @@ interface_operations! {
         /// # Errors
         /// When the interface is absent or the operating system rejects the route.
         fn set_route(prefix: AllowedIp, source: IpAddr, present: bool) -> () => "updating route on";
-
-        /// Lists static IPv4 host routes through the interface and their preferred source on Linux.
-        ///
-        /// # Errors
-        /// When the routing table cannot be read.
-        fn host_routes() -> BTreeMap<Ipv4Addr, Option<Ipv4Addr>> => "reading host routes on";
-
-        /// Installs or removes a host route through the interface, using `source` locally.
-        /// Removing a route that is already absent succeeds.
-        ///
-        /// # Errors
-        /// When the interface is absent or the operating system rejects the route.
-        fn host_route(destination: IpAddr, source: IpAddr, present: bool) -> () => "updating host route on";
     }
 }
 
@@ -462,11 +434,11 @@ interface_operations! {
 pub fn wireguard_supported() -> Result<bool> {
     let probe = format!("wgprobe{}", std::process::id() % 100_000);
     match create_wireguard_link(&probe) {
+        // A probe left behind by a crashed run proves support too.
         Ok(()) => {
             let _ = delete_link(&probe);
             Ok(true)
         }
-        // A probe left behind by a crashed run proves support too.
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
             let _ = delete_link(&probe);
             Ok(true)
@@ -486,23 +458,7 @@ pub fn wireguard_supported() -> Result<bool> {
 /// # Errors
 /// When any of the underlying address or link operations fails.
 pub fn ensure_address(name: &str, addr: AllowedIp, mtu: u32) -> Result<()> {
-    ensure_addresses(name, &[addr], mtu)
-}
-
-/// Brings `name` up at `mtu` and makes sure it carries exactly `addresses`.
-///
-/// # Errors
-/// When any address or link operation fails.
-pub fn ensure_addresses(name: &str, addresses: &[AllowedIp], mtu: u32) -> Result<()> {
-    Interface::lookup(name)?.ensure_addresses(addresses, mtu)
-}
-
-/// Lists the addresses on `name`, except IPv6 link-local ones.
-///
-/// # Errors
-/// When the interface disappears or its state cannot be read.
-pub fn list_addresses(name: &str) -> Result<Vec<AllowedIp>> {
-    Ok(network_state(name)?.addresses)
+    Interface::lookup(name)?.ensure_addresses(&[addr], mtu)
 }
 
 #[cfg(test)]

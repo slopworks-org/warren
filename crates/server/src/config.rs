@@ -8,10 +8,13 @@
 //! ```
 
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use warren_proto::{DEFAULT_CTL_PORT, DEFAULT_WG_PORT, UpdateChannel};
+use warren_proto::dns::normalize_dns_domain;
+use warren_proto::{DEFAULT_CTL_PORT, DEFAULT_WG_PORT, Ipv4Cidr, UpdateChannel};
 
 /// Why the configuration cannot be used.
 #[derive(Debug, Error)]
@@ -238,88 +241,30 @@ fn default_https() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 443))
 }
 
-/// An IPv4 network in CIDR form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Net4 {
-    /// Network address (host bits zero).
-    pub addr: Ipv4Addr,
-    /// Prefix length.
-    pub prefix: u8,
+/// Parses an overlay tunnel network `a.b.c.d/n`; host bits must be zero and the prefix `8..=30`.
+///
+/// # Errors
+/// [`ConfigError::Invalid`] on malformed or unusable networks.
+pub fn parse_network(s: &str) -> Result<Ipv4Cidr, ConfigError> {
+    Ipv4Cidr::parse_cidr(s).ok().filter(|n| (8..=30).contains(&n.prefix())).ok_or_else(|| {
+        ConfigError::Invalid(format!("wireguard.network {s:?} must look like 10.77.0.0/16 (prefix 8..30)"))
+    })
 }
 
-impl Net4 {
-    /// Parses `a.b.c.d/n`; host bits must be zero and the prefix 8..=30.
-    ///
-    /// # Errors
-    /// [`ConfigError::Invalid`] on malformed or unusable networks.
-    pub fn parse(s: &str) -> Result<Net4, ConfigError> {
-        let bad =
-            || ConfigError::Invalid(format!("wireguard.network {s:?} must look like 10.77.0.0/16 (prefix 8..30)"));
-        let (a, p) = s.split_once('/').ok_or_else(bad)?;
-        let addr: Ipv4Addr = a.parse().map_err(|_| bad())?;
-        let prefix: u8 = p.parse().map_err(|_| bad())?;
-        if !(8..=30).contains(&prefix) || u32::from(addr) & !Self::mask_of(prefix) != 0 {
-            return Err(bad());
-        }
-        Ok(Net4 { addr, prefix })
-    }
-
-    fn mask_of(prefix: u8) -> u32 {
-        u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
-    }
-
-    /// Netmask as an integer.
-    #[must_use]
-    pub fn mask(&self) -> u32 {
-        Self::mask_of(self.prefix)
-    }
-
-    /// True if `ip` lies inside the network.
-    #[must_use]
-    pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        u32::from(ip) & self.mask() == u32::from(self.addr)
-    }
-
-    /// The server's own address: the first host of the network.
-    #[must_use]
-    pub fn server_ip(&self) -> Ipv4Addr {
-        Ipv4Addr::from(u32::from(self.addr) + 1)
-    }
-
-    /// Converts this overlay network to a canonical [`warren_proto::Ipv4Cidr`].
-    #[must_use]
-    pub fn cidr(&self) -> warren_proto::Ipv4Cidr {
-        const FALLBACK: warren_proto::Ipv4Cidr = match warren_proto::Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0) {
-            Ok(c) => c,
-            Err(_) => unreachable!(),
-        };
-        let prefix = self.prefix.min(32);
-        let mask = Self::mask_of(prefix);
-        let addr = Ipv4Addr::from_bits(self.addr.to_bits() & mask);
-        warren_proto::Ipv4Cidr::new(addr, prefix).unwrap_or(FALLBACK)
-    }
-}
-
-impl std::fmt::Display for Net4 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix)
-    }
-}
-
-/// Lower-cases a host name and checks it is a plausible DNS name.
+/// The server's own address: the first host of the tunnel network.
 #[must_use]
-pub fn normalize_host(host: &str) -> Option<String> {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let ok = !h.is_empty()
-        && h.len() <= 253
-        && h.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    ok.then_some(h)
+pub const fn server_ip(net: Ipv4Cidr) -> Ipv4Addr {
+    Ipv4Addr::from_bits(net.addr().to_bits() + 1)
+}
+
+/// Returns the lowest free device address in `net`.
+///
+/// The network address, the server's address (first host) and the broadcast
+/// address are never handed out.
+pub fn allocate_ip<S: BuildHasher>(net: Ipv4Cidr, used: &HashSet<Ipv4Addr, S>) -> Option<Ipv4Addr> {
+    let base = net.addr().to_bits();
+    let broadcast = base | !net.mask();
+    (base + 2..broadcast).map(Ipv4Addr::from_bits).find(|ip| !used.contains(ip))
 }
 
 impl Config {
@@ -343,13 +288,15 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
         let mut cfg: Config = toml::from_str(text)
             .map_err(|e| ConfigError::Parse { path: PathBuf::from("<config>"), source: Box::new(e) })?;
-        cfg.domain = normalize_host(&cfg.domain)
+        cfg.domain = normalize_dns_domain(&cfg.domain)
             .ok_or_else(|| ConfigError::Invalid(format!("domain {:?} is not a valid host name", cfg.domain)))?;
         if let Some(h) = &cfg.admin_host {
-            cfg.admin_host =
-                Some(normalize_host(h).ok_or_else(|| ConfigError::Invalid(format!("admin_host {h:?} is not valid")))?);
+            cfg.admin_host = Some(
+                normalize_dns_domain(h)
+                    .ok_or_else(|| ConfigError::Invalid(format!("admin_host {h:?} is not valid")))?,
+            );
         }
-        Net4::parse(&cfg.wireguard.network)?;
+        parse_network(&cfg.wireguard.network)?;
         if cfg.wireguard.backend != WgBackendKind::None {
             if cfg.wireguard.port == u16::MAX && cfg.wireguard.relay_port.is_none() {
                 return Err(ConfigError::Invalid("set wireguard.relay_port when wireguard.port is 65535".into()));
@@ -389,9 +336,13 @@ impl Config {
 
     /// The tunnel network.
     #[must_use]
-    pub fn network(&self) -> Net4 {
+    pub fn network(&self) -> Ipv4Cidr {
+        const FALLBACK: Ipv4Cidr = match Ipv4Cidr::new(Ipv4Addr::new(10, 77, 0, 0), 16) {
+            Ok(c) => c,
+            Err(_) => unreachable!(),
+        };
         // Validated in `from_toml`; the fallback is never used.
-        Net4::parse(&self.wireguard.network).unwrap_or(Net4 { addr: Ipv4Addr::new(10, 77, 0, 0), prefix: 16 })
+        parse_network(&self.wireguard.network).unwrap_or(FALLBACK)
     }
 
     /// `host:port` that devices use to reach the hub.
@@ -447,7 +398,7 @@ mod tests {
         assert_eq!(c.domain, "w.example.com");
         assert_eq!(c.admin_host(), "w.example.com");
         assert_eq!(c.wg_endpoint(), "w.example.com:51820");
-        assert_eq!(c.network().server_ip(), Ipv4Addr::new(10, 77, 0, 1));
+        assert_eq!(server_ip(c.network()), Ipv4Addr::new(10, 77, 0, 1));
         assert_eq!(c.https_origin("x.w.example.com"), "https://x.w.example.com");
         assert!(c.update.check);
     }
@@ -477,11 +428,22 @@ mod tests {
     }
 
     #[test]
-    fn net4() {
-        let n = Net4::parse("192.168.8.0/24").unwrap();
-        assert!(n.contains(Ipv4Addr::new(192, 168, 8, 77)));
-        assert!(!n.contains(Ipv4Addr::new(192, 168, 9, 1)));
-        assert_eq!(n.mask(), 0xffff_ff00);
-        assert_eq!(n.to_string(), "192.168.8.0/24");
+    fn ip_allocation() {
+        let net = |s| parse_network(s).unwrap();
+        let small = net("255.255.255.248/29");
+        let ip = |offset: u8| Ipv4Addr::new(255, 255, 255, 248 + offset);
+        for mask in 0_u16..256 {
+            let used: HashSet<_> = (0..8).filter(|i| mask & (1 << i) != 0).map(ip).collect();
+            let free = (2..7).find(|i| mask & (1 << i) == 0).map(ip);
+            assert_eq!(allocate_ip(small, &used), free);
+        }
+        let n = net("10.77.0.0/16");
+        let mut used: HashSet<_> = (2..=255).map(|i| Ipv4Addr::new(10, 77, 0, i)).collect();
+        assert_eq!(allocate_ip(n, &used), Some(Ipv4Addr::new(10, 77, 1, 0)));
+        used.remove(&Ipv4Addr::new(10, 77, 0, 9));
+        assert_eq!(allocate_ip(n, &used), Some(Ipv4Addr::new(10, 77, 0, 9)));
+        let tiny = net("192.168.5.0/30");
+        assert_eq!(allocate_ip(tiny, &HashSet::new()), Some(Ipv4Addr::new(192, 168, 5, 2)));
+        assert_eq!(allocate_ip(tiny, &HashSet::from([Ipv4Addr::new(192, 168, 5, 2)])), None);
     }
 }

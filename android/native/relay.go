@@ -17,8 +17,10 @@ import (
 
 // Same envelope and direction labels as warren-proto::relay. Device IDs on
 // this socket are overlay IPv4 addresses. WireGuard owns the inner packet.
-const relayHeader = 32
-const maxWG = 1440
+const (
+	relayHeader = 32
+	maxWG       = 1440
+)
 
 func wireguardPacket(p []byte) bool {
 	if len(p) < 4 || len(p) > maxWG {
@@ -127,12 +129,8 @@ func (b *relayBind) ParseEndpoint(text string) (conn.Endpoint, error) {
 
 // First line: resolved relay endpoint and key. Remaining lines: overlay
 // address, optional locally reachable LAN endpoint, and peer public key.
-// The engine holds mu while configuring routes and publishing their lease.
 func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
-	pins := make(map[uint32]bool)
-	peers := make(map[uint32]*transportPeer)
-	direct := make(map[string]*transportPeer)
-	legacy := make(map[string]bool)
+	pins, peers, direct, legacy := make(map[uint32]bool), make(map[uint32]*transportPeer), make(map[string]*transportPeer), make(map[string]bool)
 	for line := range strings.SplitSeq(uapi, "\n") {
 		if addr, ok := strings.CutPrefix(line, "endpoint="); ok && !strings.HasPrefix(addr, "e2ee/") {
 			ep, err := b.Bind.ParseEndpoint(addr)
@@ -143,8 +141,7 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 		}
 	}
 	if spec == "" {
-		b.server = nil
-		b.peers, b.direct, b.legacy = peers, direct, legacy
+		b.server, b.peers, b.direct, b.legacy = nil, peers, direct, legacy
 		return pins, nil
 	}
 	lines := strings.Split(strings.TrimSpace(spec), "\n")
@@ -172,12 +169,10 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 		virt := ep.(*meshEndpoint)
 		p := &transportPeer{endpoint: virt}
 		if f[1] != "-" {
-			p.direct, err = b.Bind.ParseEndpoint(f[1])
-			if err != nil {
+			if p.direct, err = b.Bind.ParseEndpoint(f[1]); err != nil {
 				return nil, err
 			}
-			p.shared, err = directKey(uapi, f[2])
-			if err != nil {
+			if p.shared, err = directKey(uapi, f[2]); err != nil {
 				return nil, err
 			}
 			addr := p.direct.DstToString()
@@ -186,15 +181,12 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 			}
 			direct[addr] = p
 		}
-		pins[virt.ip] = true
-		peers[virt.ip] = p
+		pins[virt.ip], peers[virt.ip] = true, p
 	}
 	if b.key != [32]byte(key) {
-		b.key = [32]byte(key)
-		b.seq, b.window = 0, replayWindow{}
+		b.key, b.seq, b.window = [32]byte(key), 0, replayWindow{}
 	}
-	b.server, b.peers, b.direct, b.legacy = server, peers, direct, legacy
-	b.nextRegister = 0
+	b.server, b.peers, b.direct, b.legacy, b.nextRegister = server, peers, direct, legacy, 0
 	return pins, nil
 }
 
@@ -277,7 +269,6 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 func (b *relayBind) tick(now time.Duration) {
-	// Called with the engine lock held, like proved and configure.
 	if b.server == nil || !b.authorized(now) {
 		return
 	}
@@ -350,7 +341,7 @@ func (b *relayBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	for i, recv := range fns {
 		fns[i] = func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 			n, err := recv(bufs, sizes, eps)
-			for j := 0; j < n; j++ {
+			for j := range n {
 				if sizes[j] > 0 {
 					sizes[j], eps[j] = b.receive(bufs[j][:sizes[j]], eps[j])
 				}

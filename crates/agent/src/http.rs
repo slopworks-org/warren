@@ -18,12 +18,29 @@ pub struct Response {
     pub body: String,
 }
 
-fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "stopping")
+fn check_interrupt(interrupt_on_reload: bool) -> io::Result<()> {
+    if crate::stopping() {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"))
+    } else if interrupt_on_reload && crate::reloading() {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "reloading"))
+    } else {
+        Ok(())
+    }
 }
 
-fn reloading_err() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "reloading")
+/// Applies Linux `SO_MARK` (`fwmark`) to an open socket file descriptor; no-op on other OSes.
+#[cfg(target_os = "linux")]
+pub fn set_so_mark(fd: std::os::fd::RawFd, mark: u32) -> io::Result<()> {
+    let len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `mark` is a valid `u32` and `len` matches `size_of::<u32>()`.
+    let ret = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_MARK, std::ptr::from_ref(&mark).cast(), len) };
+    if ret == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unnecessary_wraps, reason = "matches Linux SO_MARK helper signature")]
+pub fn set_so_mark(_fd: std::os::fd::RawFd, _mark: u32) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn request_with_fwmark(
@@ -48,10 +65,7 @@ pub fn request_poll(addr: &str, host: &str, method: &str, path: &str, timeout: D
 fn connect_with_fwmark(addr: SocketAddr, timeout: Duration, fwmark: u32) -> io::Result<TcpStream> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let family = match addr {
-        SocketAddr::V4(_) => libc::AF_INET,
-        SocketAddr::V6(_) => libc::AF_INET6,
-    };
+    let family = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     // SAFETY: `socket` has no memory-safety preconditions.
     let raw = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
@@ -59,15 +73,7 @@ fn connect_with_fwmark(addr: SocketAddr, timeout: Duration, fwmark: u32) -> io::
     }
     // SAFETY: `raw` is a freshly created descriptor owned solely by `fd`.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-    let mark_len = libc::socklen_t::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
-    // SAFETY: `fwmark` is a valid `u32` and `mark_len` matches its size.
-    let ret = unsafe {
-        libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, std::ptr::from_ref(&fwmark).cast(), mark_len)
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    set_so_mark(fd.as_raw_fd(), fwmark)?;
 
     let connect_res = match addr {
         SocketAddr::V4(v4) => {
@@ -180,12 +186,7 @@ fn exchange(
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{addr} did not resolve"));
     let mut stream = None;
     for a in addrs {
-        if crate::stopping() {
-            return Err(stopped());
-        }
-        if interrupt_on_reload && crate::reloading() {
-            return Err(reloading_err());
-        }
+        check_interrupt(interrupt_on_reload)?;
         match connect_tcp(a, CONNECT_TIMEOUT, fwmark) {
             Ok(s) => {
                 stream = Some(s);
@@ -210,12 +211,7 @@ fn exchange(
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        if crate::stopping() {
-            return Err(stopped());
-        }
-        if interrupt_on_reload && crate::reloading() {
-            return Err(reloading_err());
-        }
+        check_interrupt(interrupt_on_reload)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "no response in time"));

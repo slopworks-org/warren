@@ -13,13 +13,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 
-/**
- * Warren's UI. The host owns permission, picker and VPN interactions and reflects their results
- * in [state]. Provide the live [cameraPreview] for [WarrenUiState.Scanner]. Its container fills
- * the scanner viewfinder and clips to the viewfinder shape.
- */
 @Composable
-fun WarrenApp(
+internal fun WarrenApp(
     state: WarrenUiState,
     onAction: (WarrenAction) -> Unit,
     updates: WarrenUpdates,
@@ -36,25 +31,11 @@ fun WarrenApp(
         Surface(modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
                 if (updatesOpen && state !is WarrenUiState.Scanner) {
-                    UpdatesScreen(
-                        updates = updates,
-                        onAction = onUpdateAction,
-                        onBack = { updatesOpen = false },
-                    )
-                } else {
-                    when (state) {
-                        is WarrenUiState.Enrollment -> EnrollmentScreen(
-                            state = state,
-                            onAction = onAction,
-                            onUpdates = { updatesOpen = true },
-                        )
-                        is WarrenUiState.Scanner -> ScannerScreen(state, onAction, cameraPreview)
-                        is WarrenUiState.Home -> PairedScreens(
-                            state = state,
-                            onAction = onAction,
-                            onUpdates = { updatesOpen = true },
-                        )
-                    }
+                    UpdatesScreen(updates, onUpdateAction, onBack = { updatesOpen = false })
+                } else when (state) {
+                    is WarrenUiState.Enrollment -> EnrollmentScreen(state, onAction, onUpdates = { updatesOpen = true })
+                    is WarrenUiState.Scanner -> ScannerScreen(state, onAction, cameraPreview)
+                    is WarrenUiState.Home -> PairedScreens(state, onAction, onUpdates = { updatesOpen = true })
                 }
             }
         }
@@ -75,13 +56,7 @@ private fun PairedScreens(
     BackHandler(enabled = showRoutes) { routesOpen = false }
 
     if (showRoutes) {
-        RoutesScreen(
-            routes = state.routes,
-            acceptExternalRoutes = state.acceptExternalRoutes,
-            acceptDns = state.acceptDns,
-            onAction = onAction,
-            onBack = { routesOpen = false },
-        )
+        RoutesScreen(state.routes, state.acceptExternalRoutes, state.acceptDns, onAction, onBack = { routesOpen = false })
     } else {
         HomeScreen(state, onAction, onRoutes = { routesOpen = true }, onUpdates = onUpdates)
     }

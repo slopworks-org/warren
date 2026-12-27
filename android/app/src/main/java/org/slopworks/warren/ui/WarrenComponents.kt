@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -42,6 +43,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
 
@@ -51,13 +53,28 @@ internal fun WarrenIcon(
     modifier: Modifier = Modifier,
     label: String? = null,
     tint: Color = LocalContentColor.current,
+) = Icon(painter = painterResource(icon), contentDescription = label, modifier = modifier, tint = tint)
+
+@Composable
+internal fun IconTile(
+    icon: Int,
+    containerColor: Color,
+    contentColor: Color,
+    size: Dp = 37.dp,
+    iconSize: Dp = 21.dp,
+    corner: Dp = 13.dp,
 ) {
-    Icon(
-        painter = painterResource(icon),
-        contentDescription = label,
-        modifier = modifier,
-        tint = tint,
-    )
+    Surface(shape = RoundedCornerShape(corner), color = containerColor, contentColor = contentColor) {
+        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+            WarrenIcon(icon, Modifier.size(iconSize))
+        }
+    }
+}
+
+internal fun groupedShape(index: Int, lastIndex: Int): Shape {
+    val top = if (index == 0) 26.dp else 7.dp
+    val bottom = if (index == lastIndex) 26.dp else 7.dp
+    return RoundedCornerShape(top, top, bottom, bottom)
 }
 
 @Composable
@@ -68,7 +85,7 @@ internal fun BrandBar(action: @Composable () -> Unit = {}) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         WarrenIcon(R.drawable.warren_ui_arch, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
-        Text(stringResource(R.string.warren_ui_brand), style = MaterialTheme.typography.titleLarge)
+        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.weight(1f))
         action()
     }
@@ -96,11 +113,10 @@ internal fun Landing(
     dock: @Composable ColumnScope.() -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        val viewportHeight = maxHeight
         Column(
             Modifier.widthIn(max = 480.dp).fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .heightIn(min = viewportHeight)
+                .heightIn(min = maxHeight)
                 .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -119,9 +135,8 @@ internal fun Landing(
             Column(
                 Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 106.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                dock()
-            }
+                content = dock,
+            )
         }
     }
 }
@@ -148,11 +163,7 @@ internal fun MainAction(
 
 @Composable
 internal fun SecondaryAction(label: String, icon: Int, onClick: () -> Unit, enabled: Boolean = true) {
-    TextButton(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        enabled = enabled,
-    ) {
+    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled) {
         WarrenIcon(icon, Modifier.size(20.dp))
         Text(label, Modifier.padding(start = 8.dp), textAlign = TextAlign.Center)
     }
@@ -175,17 +186,26 @@ internal fun WarrenSheet(title: String, onDismiss: () -> Unit, content: @Composa
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    title,
-                    Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge,
-                )
+                Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
                 IconButton(onClick = onDismiss) {
                     WarrenIcon(R.drawable.warren_ui_close, label = stringResource(R.string.warren_ui_close))
                 }
             }
             content()
         }
+    }
+}
+
+@Composable
+internal fun ErrorBanner(text: String, modifier: Modifier = Modifier, corner: Dp = 12.dp) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(corner),
+        color = colors.errorContainer,
+        contentColor = colors.onErrorContainer,
+    ) {
+        Text(text, Modifier.padding(horizontal = 13.dp, vertical = 10.dp), style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -205,15 +225,5 @@ internal fun ErrorMessage(error: WarrenError, modifier: Modifier = Modifier) {
         WarrenError.VPN_FAILED -> R.string.warren_ui_error_vpn_failed
         WarrenError.TILE_FAILED -> R.string.warren_ui_error_tile_failed
     }
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
-        shape = RoundedCornerShape(12.dp),
-        color = colors.errorContainer,
-        contentColor = colors.onErrorContainer,
-    ) {
-        Box(Modifier.padding(horizontal = 13.dp, vertical = 10.dp)) {
-            Text(stringResource(message), style = MaterialTheme.typography.bodyMedium)
-        }
-    }
+    ErrorBanner(stringResource(message), modifier)
 }

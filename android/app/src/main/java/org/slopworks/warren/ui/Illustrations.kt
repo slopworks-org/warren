@@ -56,54 +56,30 @@ internal data class TunnelPalette(
 )
 
 internal fun tunnelPalette(colors: ColorScheme, dark: Boolean, mood: TunnelMood): TunnelPalette {
-    if (mood == TunnelMood.OFF) {
-        return TunnelPalette(
-            colors.surfaceContainer, colors.outline, colors.outlineVariant,
-            colors.surfaceContainerHigh, colors.outline, colors.outlineVariant,
-            colors.onSurface, colors.outline, 0.06f, 0.14f,
-        )
-    }
-
+    if (mood == TunnelMood.OFF) return TunnelPalette(
+        colors.surfaceContainer, colors.outline, colors.outlineVariant, colors.surfaceContainerHigh,
+        colors.outline, colors.outlineVariant, colors.onSurface, colors.outline, 0.06f, 0.14f,
+    )
     val container = if (mood == TunnelMood.ACTIVE) colors.primaryContainer else colors.secondaryContainer
     val primary = colors.primary
     if (dark) {
-        val backdrop = if (container.luminance() > 0.22f) {
-            lerp(colors.surfaceContainer, container, 0.27f)
-        } else {
-            container
-        }
+        val backdrop = if (container.luminance() > 0.22f) lerp(colors.surfaceContainer, container, 0.27f) else container
         return TunnelPalette(
-            backdrop = backdrop,
-            face = lerp(primary, colors.onSurface, 0.14f),
-            middle = lerp(primary, backdrop, 0.36f),
-            back = lerp(primary, backdrop, 0.60f),
-            edge = lerp(backdrop, colors.surface, 0.32f),
-            line = lerp(primary, backdrop, 0.24f),
-            shadow = colors.surface,
-            packet = colors.tertiary,
-            archShadowAlpha = 0.24f,
-            packetShadowAlpha = 0.28f,
+            backdrop, lerp(primary, colors.onSurface, 0.14f), lerp(primary, backdrop, 0.36f),
+            lerp(primary, backdrop, 0.60f), lerp(backdrop, colors.surface, 0.32f),
+            lerp(primary, backdrop, 0.24f), colors.surface, colors.tertiary, 0.24f, 0.28f,
         )
     }
-
     val middle = lerp(primary, colors.primaryContainer, 0.52f)
     return TunnelPalette(
-        backdrop = container,
-        face = lerp(primary, colors.primaryContainer, 0.19f),
-        middle = middle,
-        back = lerp(middle, colors.primaryContainer, 0.5f),
-        edge = lerp(primary, colors.onPrimaryContainer, 0.25f),
-        line = lerp(primary, colors.outline, 0.35f),
-        shadow = colors.onPrimaryContainer,
-        packet = colors.tertiaryContainer,
-        archShadowAlpha = 0.11f,
-        packetShadowAlpha = 0.14f,
+        container, lerp(primary, colors.primaryContainer, 0.19f), middle,
+        lerp(middle, colors.primaryContainer, 0.5f), lerp(primary, colors.onPrimaryContainer, 0.25f),
+        lerp(primary, colors.outline, 0.35f), colors.onPrimaryContainer, colors.tertiaryContainer, 0.11f, 0.14f,
     )
 }
 
 private val ActiveFrame = GenericShape { size, _ ->
-    val w = size.width
-    val h = size.height
+    val (w, h) = size.width to size.height
     moveTo(0f, 0.54f * h)
     cubicTo(0f, 0.17f * h, 0.22f * w, 0f, 0.46f * w, 0f)
     cubicTo(0.74f * w, 0f, w, 0.17f * h, w, 0.49f * h)
@@ -127,44 +103,27 @@ internal fun TunnelIllustration(status: WarrenVpnStatus) {
         TunnelMood.ACTIVE -> ActiveFrame
     }
     val transition = updateTransition(mood, label = "Tunnel")
-    @Composable
-    fun color(label: String, select: (TunnelPalette) -> Color) =
-        transition.animateColor(label = label) { select(tunnelPalette(colors, dark, it)) }
+    @Composable fun col(label: String, sel: (TunnelPalette) -> Color) =
+        transition.animateColor(label = label) { sel(tunnelPalette(colors, dark, it)) }
+    @Composable fun flt(label: String, sel: (TunnelMood) -> Float) =
+        transition.animateFloat(label = label) { sel(it) }
 
-    val backdrop by color("Backdrop", TunnelPalette::backdrop)
-    val face by color("Front arch", TunnelPalette::face)
-    val middle by color("Middle arch", TunnelPalette::middle)
-    val back by color("Rear arch", TunnelPalette::back)
-    val edge by color("Arch edge", TunnelPalette::edge)
-    val line by color("Ground line", TunnelPalette::line)
-    val shadow by color("Shadow", TunnelPalette::shadow)
-    val packet by color("Packet", TunnelPalette::packet)
-    val archShadowAlpha by transition.animateFloat(label = "Arch shadow alpha") {
-        tunnelPalette(colors, dark, it).archShadowAlpha
-    }
-    val packetShadowAlpha by transition.animateFloat(label = "Packet shadow alpha") {
-        tunnelPalette(colors, dark, it).packetShadowAlpha
-    }
-    val spread by transition.animateFloat(label = "Arch spacing") { if (it == TunnelMood.RECOVERING) 1f else 0f }
-    val packetX by transition.animateFloat(label = "Packet position X") {
-        when (it) {
-            TunnelMood.ACTIVE -> 121f
-            TunnelMood.RECOVERING -> 93f
-            TunnelMood.OFF -> 77f
-        }
-    }
-    val packetY by transition.animateFloat(label = "Packet position Y") {
-        when (it) {
-            TunnelMood.ACTIVE -> 124f
-            TunnelMood.RECOVERING -> 138f
-            TunnelMood.OFF -> 145f
-        }
-    }
+    val backdrop by col("Backdrop", TunnelPalette::backdrop)
+    val face by col("Front arch", TunnelPalette::face)
+    val middle by col("Middle arch", TunnelPalette::middle)
+    val back by col("Rear arch", TunnelPalette::back)
+    val edge by col("Arch edge", TunnelPalette::edge)
+    val line by col("Ground line", TunnelPalette::line)
+    val shadow by col("Shadow", TunnelPalette::shadow)
+    val packet by col("Packet", TunnelPalette::packet)
+    val archShadowAlpha by flt("Arch shadow alpha") { tunnelPalette(colors, dark, it).archShadowAlpha }
+    val packetShadowAlpha by flt("Packet shadow alpha") { tunnelPalette(colors, dark, it).packetShadowAlpha }
+    val spread by flt("Arch spacing") { if (it == TunnelMood.RECOVERING) 1f else 0f }
+    val packetX by flt("Packet X") { when (it) { TunnelMood.ACTIVE -> 121f; TunnelMood.RECOVERING -> 93f; TunnelMood.OFF -> 77f } }
+    val packetY by flt("Packet Y") { when (it) { TunnelMood.ACTIVE -> 124f; TunnelMood.RECOVERING -> 138f; TunnelMood.OFF -> 145f } }
     val off = mood == TunnelMood.OFF
-    Canvas(
-        Modifier.widthIn(max = 294.dp).fillMaxWidth().aspectRatio(1.48f)
-            .clip(frame).background(backdrop),
-    ) {
+
+    Canvas(Modifier.widthIn(max = 294.dp).fillMaxWidth().aspectRatio(1.48f).clip(frame).background(backdrop)) {
         val scale = minOf(size.width / 330f, size.height / 170f)
         withTransform({
             translate((size.width - 330f * scale) / 2f, (size.height - 170f * scale) / 2f)
@@ -176,11 +135,7 @@ internal fun TunnelIllustration(status: WarrenVpnStatus) {
             tunnelArch(168f + 7f * spread, 114f, 45f, 22f, middle, edge, shadow, archShadowAlpha)
             tunnelArch(124f - frontShift, 135f, 49f, 23f, face, edge, shadow, archShadowAlpha)
             val radius = if (off) 7.5f else 10f
-            drawOval(
-                shadow.copy(alpha = packetShadowAlpha),
-                topLeft = Offset(packetX + 3f - radius, packetY + radius - 4f),
-                size = Size(radius * 2.2f, 6f),
-            )
+            drawOval(shadow.copy(alpha = packetShadowAlpha), Offset(packetX + 3f - radius, packetY + radius - 4f), Size(radius * 2.2f, 6f))
             drawCircle(packet, radius, Offset(packetX, packetY))
             drawCircle(Color.White.copy(alpha = 0.22f), radius * 0.28f, Offset(packetX - 2f, packetY - 3f))
         }
@@ -188,16 +143,13 @@ internal fun TunnelIllustration(status: WarrenVpnStatus) {
 }
 
 private fun DrawScope.tunnelGround(line: Color, dashed: Boolean, off: Boolean) {
-    // The cable and the dots lie on the same isometric ground plane.
-    for (i in -9..13) {
-        for (j in -9..9) {
-            val x = 164f + i * 12f + j * 10f
-            val y = 102f + i * 3.4f - j * 5.8f
-            val dx = (x - 166f) / 162f
-            val dy = (y - 99f) / 60f
-            val radius = dx * dx + dy * dy
-            if (radius < 1f) drawCircle(line.copy(alpha = (1f - radius) * 0.34f), 0.8f, Offset(x, y))
-        }
+    for (i in -9..13) for (j in -9..9) {
+        val x = 164f + i * 12f + j * 10f
+        val y = 102f + i * 3.4f - j * 5.8f
+        val dx = (x - 166f) / 162f
+        val dy = (y - 99f) / 60f
+        val radius = dx * dx + dy * dy
+        if (radius < 1f) drawCircle(line.copy(alpha = (1f - radius) * 0.34f), 0.8f, Offset(x, y))
     }
     val cable = Path().apply {
         moveTo(5f, 124f)
@@ -207,10 +159,8 @@ private fun DrawScope.tunnelGround(line: Color, dashed: Boolean, off: Boolean) {
         cubicTo(259f, 65f, 271f, 69f, 283f, 75f)
         cubicTo(297f, 80f, 305f, 80f, 324f, 74f)
     }
-    drawPath(
-        cable, line, alpha = if (off) 0.6f else 0.95f,
-        style = Stroke(2f, cap = StrokeCap.Round, pathEffect = if (dashed) CableDashes else null),
-    )
+    drawPath(cable, line, alpha = if (off) 0.6f else 0.95f,
+        style = Stroke(2f, cap = StrokeCap.Round, pathEffect = if (dashed) CableDashes else null))
     drawCircle(line, 2.7f, Offset(12f, 124f))
     drawCircle(line, 3f, Offset(318f, 76f))
 }
@@ -218,45 +168,32 @@ private fun DrawScope.tunnelGround(line: Color, dashed: Boolean, off: Boolean) {
 private val CableDashes = PathEffect.dashPathEffect(floatArrayOf(2.5f, 5.5f))
 
 private fun DrawScope.tunnelArch(
-    x: Float,
-    y: Float,
-    radius: Float,
-    stem: Float,
-    face: Color,
-    edge: Color,
-    shadow: Color,
-    shadowAlpha: Float,
+    x: Float, y: Float, radius: Float, stem: Float,
+    face: Color, edge: Color, shadow: Color, shadowAlpha: Float,
 ) {
     rotate(9f, pivot = Offset(x + 7f, y - 1f)) {
-        drawOval(
-            shadow.copy(alpha = shadowAlpha),
-            topLeft = Offset(x - radius, y - 9f),
-            size = Size(2f * radius + 14f, 16f),
-        )
+        drawOval(shadow.copy(alpha = shadowAlpha), Offset(x - radius, y - 9f), Size(2f * radius + 14f, 16f))
     }
     val arch = archFace(radius, stem)
-    for (depth in 10 downTo 1) {
-        translate(x + depth, y - depth * 0.53f) { drawPath(arch, edge) }
-    }
+    for (depth in 10 downTo 1) translate(x + depth, y - depth * 0.53f) { drawPath(arch, edge) }
     translate(x, y) { drawPath(arch, face) }
 }
 
 private fun archFace(outer: Float, stem: Float): Path {
     val inner = outer - 14f
-    val outerTangent = outer * 0.55228475f
-    val innerTangent = inner * 0.55228475f
-    // Project each point with the same shear as the arch legs.
-    fun y(x: Float, height: Float) = height + x * 0.17f
+    val ot = outer * 0.55228475f
+    val it = inner * 0.55228475f
+    fun y(x: Float, h: Float) = h + x * 0.17f
     return Path().apply {
         moveTo(-outer, y(-outer, 0f))
         lineTo(-outer, y(-outer, -stem))
-        cubicTo(-outer, y(-outer, -stem - outerTangent), -outerTangent, y(-outerTangent, -stem - outer), 0f, -stem - outer)
-        cubicTo(outerTangent, y(outerTangent, -stem - outer), outer, y(outer, -stem - outerTangent), outer, y(outer, -stem))
+        cubicTo(-outer, y(-outer, -stem - ot), -ot, y(-ot, -stem - outer), 0f, -stem - outer)
+        cubicTo(ot, y(ot, -stem - outer), outer, y(outer, -stem - ot), outer, y(outer, -stem))
         lineTo(outer, y(outer, 0f))
         lineTo(inner, y(inner, 0f))
         lineTo(inner, y(inner, -stem))
-        cubicTo(inner, y(inner, -stem - innerTangent), innerTangent, y(innerTangent, -stem - inner), 0f, -stem - inner)
-        cubicTo(-innerTangent, y(-innerTangent, -stem - inner), -inner, y(-inner, -stem - innerTangent), -inner, y(-inner, -stem))
+        cubicTo(inner, y(inner, -stem - it), it, y(it, -stem - inner), 0f, -stem - inner)
+        cubicTo(-it, y(-it, -stem - inner), -inner, y(-inner, -stem - it), -inner, y(-inner, -stem))
         lineTo(-inner, y(-inner, 0f))
         close()
     }
@@ -265,6 +202,7 @@ private fun archFace(outer: Float, stem: Float): Path {
 @Composable
 internal fun EnrollmentIllustration() {
     val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
     Box(
         Modifier.widthIn(max = 294.dp).fillMaxWidth().aspectRatio(1.48f)
             .clip(RoundedCornerShape(74.dp, 28.dp, 74.dp, 28.dp))
@@ -278,35 +216,18 @@ internal fun EnrollmentIllustration() {
                 drawOval(ring, Offset(-size.width * 0.09f, -size.height * 0.06f), size * 1.14f, style = Stroke(1.dp.toPx()))
             }
         }
-        EnrollmentTicket(
-            modifier = Modifier.align(Alignment.Center).padding(end = 65.dp, bottom = 17.dp).rotate(-17f),
-            color = colors.primary,
-            ink = colors.onPrimary,
-            icon = R.drawable.warren_ui_arch,
-            iconSize = 58,
-        )
-        val dark = isSystemInDarkTheme()
-        EnrollmentTicket(
-            modifier = Modifier.align(Alignment.Center).padding(start = 69.dp, top = 21.dp).rotate(14f),
-            color = if (dark) colors.tertiary else colors.tertiaryContainer,
-            ink = if (dark) colors.onTertiary else colors.onTertiaryContainer,
-            icon = R.drawable.warren_ui_qr,
-            iconSize = 66,
-        )
+        EnrollmentTicket(Modifier.align(Alignment.Center).padding(end = 65.dp, bottom = 17.dp).rotate(-17f),
+            colors.primary, colors.onPrimary, R.drawable.warren_ui_arch, 58)
+        EnrollmentTicket(Modifier.align(Alignment.Center).padding(start = 69.dp, top = 21.dp).rotate(14f),
+            if (dark) colors.tertiary else colors.tertiaryContainer,
+            if (dark) colors.onTertiary else colors.onTertiaryContainer, R.drawable.warren_ui_qr, 66)
     }
 }
 
 @Composable
 private fun EnrollmentTicket(modifier: Modifier, color: Color, ink: Color, icon: Int, iconSize: Int) {
-    Surface(
-        modifier = modifier.size(width = 99.dp, height = 120.dp),
-        color = color,
-        contentColor = ink,
-        shape = RoundedCornerShape(20.dp),
-        shadowElevation = 4.dp,
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            WarrenIcon(icon, Modifier.size(iconSize.dp))
-        }
+    Surface(modifier.size(width = 99.dp, height = 120.dp), color = color, contentColor = ink,
+        shape = RoundedCornerShape(20.dp), shadowElevation = 4.dp) {
+        Box(contentAlignment = Alignment.Center) { WarrenIcon(icon, Modifier.size(iconSize.dp)) }
     }
 }

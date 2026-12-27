@@ -501,8 +501,17 @@ pub fn refresh_endpoints(saved: &Saved, hub: &Link, dev: &DeviceInfo, proxy: &Pr
 mod tests {
     use super::*;
 
+    fn test_peer(public: wg::Key, ips: &[&str]) -> PeerConfig {
+        PeerConfig {
+            public_key: codec::encode_key(&public),
+            endpoint: String::new(),
+            allowed_ips: ips.iter().map(|s| (*s).into()).collect(),
+            keepalive: 25,
+        }
+    }
+
     #[test]
-    fn mesh_waits_for_the_userspace_listen_port() {
+    fn listen_port_resolve_and_handshake_age() {
         let mut ports = [0, 0, 51234].into_iter();
         assert_eq!(listen_port(|| Ok(ports.next().unwrap())).unwrap(), 51234);
         let mut attempts = 0;
@@ -514,30 +523,17 @@ mod tests {
             .is_err()
         );
         assert_eq!(attempts, 20);
-    }
 
-    #[test]
-    fn resolve_prefers_literal_addresses() {
         assert_eq!(resolve("127.0.0.1:51820"), Some("127.0.0.1:51820".parse().unwrap()));
-        assert_eq!(resolve(""), None);
-        assert_eq!(resolve("no-port"), None);
-    }
+        assert_eq!((resolve(""), resolve("no-port")), (None, None));
 
-    #[test]
-    fn handshake_age_ignores_non_hub_e2ee_peers() {
-        let hub_key = [1; 32];
-        let e2ee_key = [2; 32];
+        let (hub_key, e2ee_key) = ([1; 32], [2; 32]);
         let saved = Saved {
             server: "test".into(),
             interface: "warren0".into(),
             mtu: 1420,
             tunnel: warren_proto::AgentConfig {
-                peers: vec![PeerConfig {
-                    public_key: codec::encode_key(&hub_key),
-                    endpoint: String::new(),
-                    allowed_ips: vec!["10.77.0.1/32".into()],
-                    keepalive: 25,
-                }],
+                peers: vec![test_peer(hub_key, &["10.77.0.1/32"])],
                 ..Default::default()
             },
         };
@@ -546,82 +542,50 @@ mod tests {
         dev.peers.push(wg::PeerInfo {
             public_key: e2ee_key,
             last_handshake: Some(SystemTime::now()),
-            ..wg::PeerInfo::default()
+            ..Default::default()
         });
         assert_eq!(handshake_age(&saved, &dev), None);
         dev.peers.push(wg::PeerInfo {
             public_key: hub_key,
             last_handshake: Some(SystemTime::now() - Duration::from_secs(200)),
-            ..wg::PeerInfo::default()
+            ..Default::default()
         });
         assert!(handshake_age(&saved, &dev).unwrap() >= Duration::from_secs(200));
     }
 
-    fn test_peer(public: wg::Key, ip: &str) -> PeerConfig {
-        PeerConfig {
-            public_key: codec::encode_key(&public),
-            endpoint: String::new(),
-            allowed_ips: vec![format!("{ip}/32")],
-            keepalive: 25,
-        }
-    }
-
     #[test]
-    fn relay_targets_rejects_colliding_peer_public_keys() {
-        let key = [7; 32];
-        let own_public = state::public_key(&key);
-        let hub_public = [1; 32];
-        let peer_a = [2; 32];
-        let peer_b = [3; 32];
+    fn relay_targets_collisions_and_multi_gateway_routes() {
+        let (key, hub_pub, gw1_pub, gw2_pub) = ([7; 32], [1; 32], [2; 32], [3; 32]);
+        let own_pub = state::public_key(&key);
         let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
-
-        let valid = [test_peer(peer_a, "10.77.0.2"), test_peer(peer_b, "10.77.0.3")];
         let empty = EffectiveRoutes::default();
-        let targets = relay_targets(&valid, &empty, &key, own_public, [hub_public], control_ip).unwrap();
-        assert_eq!(targets.len(), 2);
-
-        let hub_collision = [test_peer(hub_public, "10.77.0.2")];
-        assert!(matches!(
-            relay_targets(&hub_collision, &empty, &key, own_public, [hub_public], control_ip),
-            Err(Error::InvalidConfig("overlapping peer public key"))
-        ));
-
-        let self_collision = [test_peer(own_public, "10.77.0.2")];
-        assert!(matches!(
-            relay_targets(&self_collision, &empty, &key, own_public, [hub_public], control_ip),
-            Err(Error::InvalidConfig("overlapping peer public key"))
-        ));
-
-        let duplicate_e2ee = [test_peer(peer_a, "10.77.0.2"), test_peer(peer_a, "10.77.0.3")];
-        assert!(matches!(
-            relay_targets(&duplicate_e2ee, &empty, &key, own_public, [hub_public], control_ip),
-            Err(Error::InvalidConfig("overlapping peer public key"))
-        ));
-    }
-
-    #[test]
-    fn multi_gateway_targets_and_expected_routes_respect_policy_and_conflicts() {
-        let key = [7; 32];
-        let own_public = state::public_key(&key);
-        let hub_public = [1; 32];
-        let gw1_pub = [2; 32];
-        let gw2_pub = [3; 32];
-        let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
-        let source = Ipv4Addr::new(10, 77, 0, 5);
+        assert_eq!(
+            relay_targets(
+                &[test_peer(gw1_pub, &["10.77.0.2/32"]), test_peer(gw2_pub, &["10.77.0.3/32"])],
+                &empty,
+                &key,
+                own_pub,
+                [hub_pub],
+                control_ip
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        for bad in [
+            vec![test_peer(hub_pub, &["10.77.0.2/32"])],
+            vec![test_peer(own_pub, &["10.77.0.2/32"])],
+            vec![test_peer(gw1_pub, &["10.77.0.2/32"]), test_peer(gw1_pub, &["10.77.0.3/32"])],
+        ] {
+            assert!(matches!(
+                relay_targets(&bad, &empty, &key, own_pub, [hub_pub], control_ip),
+                Err(Error::InvalidConfig("overlapping peer public key"))
+            ));
+        }
 
         let peers = vec![
-            PeerConfig {
-                public_key: codec::encode_key(&gw1_pub),
-                endpoint: String::new(),
-                allowed_ips: vec!["10.77.0.10/32".into(), "192.168.10.0/24".into(), "192.168.1.0/24".into()],
-                keepalive: 0,
-            },
-            PeerConfig {
-                public_key: codec::encode_key(&gw2_pub),
-                endpoint: String::new(),
-                allowed_ips: vec!["10.77.0.11/32".into(), "172.16.0.0/20".into(), "203.0.113.0/24".into()],
-                keepalive: 0,
-            },
+            test_peer(gw1_pub, &["10.77.0.10/32", "192.168.10.0/24", "192.168.1.0/24"]),
+            test_peer(gw2_pub, &["10.77.0.11/32", "172.16.0.0/20", "203.0.113.0/24"]),
         ];
         let saved = Saved {
             server: "https://vpn.example.com".into(),
@@ -639,52 +603,42 @@ mod tests {
                 ..Default::default()
             },
         };
-
-        let local_subnets = vec!["192.168.1.0/24".parse().unwrap()];
+        let local = vec!["192.168.1.0/24".parse().unwrap()];
         let server_ip = Some(Ipv4Addr::new(203, 0, 113, 5));
-
+        let source = Ipv4Addr::new(10, 77, 0, 5);
         let eff = crate::routing::effective_routes(
             &saved.tunnel,
             RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 },
-            &local_subnets,
+            &local,
             server_ip,
         )
         .unwrap();
-        let targets = relay_targets(&peers, &eff, &key, own_public, [hub_public], control_ip).unwrap();
-        assert_eq!(targets[0].allowed_ips, vec!["10.77.0.10/32".parse().unwrap(), "192.168.10.0/24".parse().unwrap()]);
-        assert_eq!(targets[1].allowed_ips, vec!["10.77.0.11/32".parse().unwrap(), "172.16.0.0/20".parse().unwrap()]);
-
-        let routes = expected_routes(&saved, &eff, control_ip, source).unwrap();
+        let targets = relay_targets(&peers, &eff, &key, own_pub, [hub_pub], control_ip).unwrap();
+        assert_eq!(targets[0].allowed_ips, ["10.77.0.10/32".parse().unwrap(), "192.168.10.0/24".parse().unwrap()]);
+        assert_eq!(targets[1].allowed_ips, ["10.77.0.11/32".parse().unwrap(), "172.16.0.0/20".parse().unwrap()]);
         assert_eq!(
-            routes,
-            BTreeSet::from([
-                "10.77.0.1/32".parse().unwrap(),
-                "10.77.0.10/32".parse().unwrap(),
-                "10.77.0.11/32".parse().unwrap(),
-                "192.168.10.0/24".parse().unwrap(),
-                "172.16.0.0/20".parse().unwrap(),
-            ])
+            expected_routes(&saved, &eff, control_ip, source).unwrap(),
+            BTreeSet::from(
+                ["10.77.0.1/32", "10.77.0.10/32", "10.77.0.11/32", "192.168.10.0/24", "172.16.0.0/20"]
+                    .map(|s| s.parse().unwrap())
+            )
         );
 
-        // Local opt-out strips all external subnets from both WG targets and OS routes.
         let opted_out = crate::routing::effective_routes(
             &saved.tunnel,
             RoutingPolicy { gateway: false, accept_routes: false, manage_firewall: false, fwmark: 0 },
-            &local_subnets,
+            &local,
             server_ip,
         )
         .unwrap();
-        let targets = relay_targets(&peers, &opted_out, &key, own_public, [hub_public], control_ip).unwrap();
-        assert_eq!(targets[0].allowed_ips, vec!["10.77.0.10/32".parse().unwrap()]);
-        assert_eq!(targets[1].allowed_ips, vec!["10.77.0.11/32".parse().unwrap()]);
-        let routes = expected_routes(&saved, &opted_out, control_ip, source).unwrap();
+        let targets = relay_targets(&peers, &opted_out, &key, own_pub, [hub_pub], control_ip).unwrap();
         assert_eq!(
-            routes,
-            BTreeSet::from([
-                "10.77.0.1/32".parse().unwrap(),
-                "10.77.0.10/32".parse().unwrap(),
-                "10.77.0.11/32".parse().unwrap(),
-            ])
+            (&targets[0].allowed_ips, &targets[1].allowed_ips),
+            (&vec!["10.77.0.10/32".parse().unwrap()], &vec!["10.77.0.11/32".parse().unwrap()])
+        );
+        assert_eq!(
+            expected_routes(&saved, &opted_out, control_ip, source).unwrap(),
+            BTreeSet::from(["10.77.0.1/32", "10.77.0.10/32", "10.77.0.11/32"].map(|s| s.parse().unwrap()))
         );
     }
 }

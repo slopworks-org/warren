@@ -90,55 +90,75 @@ async fn dispatch_https(
     }
 }
 
+async fn accept_loop<F, Fut>(listener: TcpListener, proto: &'static str, handle: F)
+where
+    F: Fn(tokio::net::TcpStream, SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let Ok((tcp, peer)) = listener.accept().await.inspect_err(|e| tracing::warn!(error = %e, proto, "accept"))
+        else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::warn!(proto, "connection limit reached; dropping connection");
+            continue;
+        };
+        let fut = handle(tcp, peer);
+        tokio::spawn(async move {
+            let _permit = permit;
+            fut.await;
+        });
+    }
+}
+
+async fn serve_conn<I, F, Fut>(io: I, peer: SocketAddr, proto: &'static str, f: F)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(Request<Incoming>) -> Fut,
+    Fut: std::future::Future<Output = Response<Body>>,
+{
+    let svc = service_fn(|req| {
+        let fut = f(req);
+        async move { Ok::<_, Infallible>(fut.await) }
+    });
+    if let Err(e) = http1().serve_connection(TokioIo::new(io), svc).await {
+        tracing::debug!(peer = %peer, error = %e, proto, "connection ended with error");
+    }
+}
+
 /// Serves HTTPS until the listener fails.
 pub async fn serve_https(state: Arc<AppState>, admin: Router, listener: TcpListener) {
     let acceptor = TlsAcceptor::from(Arc::new(crate::tls::server_config(Arc::clone(&state.certs))));
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let (tcp, peer) = match listener.accept().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "accepting HTTPS connection");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-            tracing::warn!("connection limit reached; dropping HTTPS connection");
-            continue;
-        };
+    accept_loop(listener, "HTTPS", move |tcp, peer| {
         let (state, admin, acceptor) = (Arc::clone(&state), admin.clone(), acceptor.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            let tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-                Ok(Ok(t)) => t,
-                Ok(Err(e)) => {
-                    tracing::debug!(peer = %peer, error = %e, "TLS handshake failed");
-                    return;
-                }
-                Err(_) => return,
+        async move {
+            let Ok(Ok(tls)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else {
+                return;
             };
             let sni = tls.get_ref().1.server_name().map(str::to_ascii_lowercase);
-            let svc = service_fn(move |mut req: Request<Incoming>| {
+            serve_conn(tls, peer, "HTTPS", move |mut req| {
                 req.extensions_mut().insert(ClientIp(peer.ip()));
-                let fut = dispatch_https(Arc::clone(&state), admin.clone(), sni.clone(), req);
-                async move { Ok::<_, Infallible>(fut.await) }
-            });
-            if let Err(e) = http1().serve_connection(TokioIo::new(tls), svc).await {
-                tracing::debug!(peer = %peer, error = %e, "HTTPS connection ended with error");
-            }
-        });
-    }
+                dispatch_https(Arc::clone(&state), admin.clone(), sni.clone(), req)
+            })
+            .await;
+        }
+    })
+    .await;
 }
 
 async fn dispatch_http(state: Arc<AppState>, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
     let path = req.uri().path().to_string();
     if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-        let key = state.acme_challenges.read().unwrap_or_else(PoisonError::into_inner).get(token).cloned();
-        return match key {
-            Some(k) => Response::new(Body::from(k)),
-            None => pages::not_found(),
-        };
+        return state
+            .acme_challenges
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(token)
+            .cloned()
+            .map_or_else(pages::not_found, |k| Response::new(Body::from(k)));
     }
     if path == warren_proto::REGISTER_PATH {
         return crate::agent_api::register(state, peer.ip(), req, false).await;
@@ -157,25 +177,11 @@ async fn dispatch_http(state: Arc<AppState>, peer: SocketAddr, req: Request<Inco
 
 /// Serves plain HTTP until the listener fails.
 pub async fn serve_http(state: Arc<AppState>, listener: TcpListener) {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let Ok((tcp, peer)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
+    accept_loop(listener, "HTTP", move |tcp, peer| {
         let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let svc = service_fn(move |req| {
-                let fut = dispatch_http(Arc::clone(&state), peer, req);
-                async move { Ok::<_, Infallible>(fut.await) }
-            });
-            if let Err(e) = http1().serve_connection(TokioIo::new(tcp), svc).await {
-                tracing::debug!(peer = %peer, error = %e, "HTTP connection ended with error");
-            }
-        });
-    }
+        async move { serve_conn(tcp, peer, "HTTP", move |req| dispatch_http(Arc::clone(&state), peer, req)).await }
+    })
+    .await;
 }
 
 #[cfg(test)]

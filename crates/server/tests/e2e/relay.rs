@@ -2,7 +2,7 @@
 
 use super::{
     Agent, BufRead, BufReader, Child, Client, Command, Duration, Guard, Netns, Path, PathBuf, Scenario, Stdio, fs,
-    json, must, wait_for,
+    http_get, json, must, wait_for,
 };
 use std::net::Ipv4Addr;
 use warren_proto::relay::{HEADER, Header};
@@ -56,8 +56,7 @@ pub(super) fn path_is(file: &Path, ip: &str, path: &str) -> bool {
 }
 
 fn get(ns: &Netns, ip: &str, marker: &str) -> bool {
-    let r = ns.exec(&["curl", "--noproxy", "*", "-fsS", "--max-time", "2", &format!("http://{ip}:8000/{marker}")]);
-    r.status.success() && String::from_utf8_lossy(&r.stdout).contains(marker)
+    http_get(ns, ip, marker, "2", marker)
 }
 
 fn udp_payloads(bytes: &[u8]) -> Vec<(u16, &[u8])> {
@@ -252,8 +251,7 @@ fn cycle_mesh_during_unchanged_policy(dir: &Path, router: &Netns, agent: &Agent,
 pub(super) fn remote(s: &Scenario, dir: &Path, router: &Netns, admin: &Client, bin: &str, agent: &Agent) {
     let gw = Netns::new(&format!("gw{}", s.tag), s.gw_subnet);
     let ns = Netns::behind(&format!("rr{}", s.tag), &gw, "172.29.187");
-    gw.must(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
-    gw.must(&["nft",&format!("add table ip nat; add chain ip nat post {{ type nat hook postrouting priority 100; }}; add rule ip nat post oifname \"{}d\" masquerade",gw.name)]);
+    gw.masquerade("nat", &format!("{}d", gw.name));
     let mut peer = enroll(s, dir, &ns, admin, bin, "remote");
     wait_for("remote pinned relay path", Duration::from_secs(25), || {
         path_is(&dir.join("agent/runtime/run/status"), &peer.ip, "relay")

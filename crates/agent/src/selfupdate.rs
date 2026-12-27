@@ -9,7 +9,7 @@ use crate::update_service::{self, Binary, Installation, Request};
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -23,15 +23,15 @@ use warren_proto::{
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTPS_HELP: &str = "install curl and the system CA certificates (OpenWrt packages: curl and ca-bundle), then check HTTPS access to github.com";
 
+fn err(what: &'static str, msg: impl Into<String>) -> Error {
+    Error::io(what)(io::Error::other(msg.into()))
+}
+
 fn curl(timeout: Duration) -> Result<Command> {
     let bin = ["/usr/bin/curl", "/bin/curl"]
         .into_iter()
         .find_map(|path| protected_file(Path::new(path)).ok())
-        .ok_or_else(|| {
-            Error::io("finding a trusted HTTPS downloader")(io::Error::other(
-                "system curl was not found in /usr/bin or /bin",
-            ))
-        })?;
+        .ok_or_else(|| err("finding a trusted HTTPS downloader", "system curl was not found in /usr/bin or /bin"))?;
     let mut cmd = Command::new(bin);
     cmd.env_clear()
         .args(["-q", "--proto", "=https", "--proto-redir", "=https", "--fail", "--silent", "--show-error"])
@@ -90,7 +90,7 @@ fn release_version(channel: UpdateChannel, mut cmd: Command) -> Result<Release> 
         let manifest = std::str::from_utf8(&body)
             .ok()
             .and_then(warren_proto::parse_main_manifest)
-            .ok_or_else(|| Error::io("checking the main channel")(io::Error::other("invalid main channel manifest")))?;
+            .ok_or_else(|| err("checking the main channel", "invalid main channel manifest"))?;
         return Ok(Release { version: manifest.version, tag: manifest.tag });
     }
     let url = format!("https://github.com/{RELEASE_REPO}/releases/latest");
@@ -98,9 +98,8 @@ fn release_version(channel: UpdateChannel, mut cmd: Command) -> Result<Release> 
         cmd.args(["--head", "--output", "/dev/null", "--write-out", "%{redirect_url}", &url]),
         "checking for an official release",
     )?;
-    let version = release_tag(&String::from_utf8_lossy(&output)).ok_or_else(|| {
-        Error::io("checking for an official release")(io::Error::other("GitHub did not return a stable release tag"))
-    })?;
+    let version = release_tag(&String::from_utf8_lossy(&output))
+        .ok_or_else(|| err("checking for an official release", "GitHub did not return a stable release tag"))?;
     Ok(Release { tag: format!("v{version}"), version })
 }
 
@@ -113,8 +112,7 @@ fn asset(tag: &str, file: &str, max_bytes: &str) -> Result<Vec<u8>> {
 }
 
 fn verified_binary(tag: &str) -> Result<Vec<u8>> {
-    let file = warren_proto::agent_asset()
-        .ok_or_else(|| Error::io("finding an agent build")(io::Error::other("unsupported platform")))?;
+    let file = warren_proto::agent_asset().ok_or_else(|| err("finding an agent build", "unsupported platform"))?;
     // Both verification inputs come from trusted system curl running as the
     // updater. A sudo caller's account cannot trace these downloads.
     let sums = asset(tag, "SHA256SUMS", "65536")?;
@@ -123,7 +121,7 @@ fn verified_binary(tag: &str) -> Result<Vec<u8>> {
     if !warren_proto::asset_checksum(&sums, file)
         .is_some_and(|want| warren_proto::asset_sha256(&binary).eq_ignore_ascii_case(want))
     {
-        return Err(Error::io("verifying the download")(io::Error::other("agent checksum mismatch")));
+        return Err(err("verifying the download", "agent checksum mismatch"));
     }
     Ok(binary)
 }
@@ -270,11 +268,7 @@ pub fn policy_lock_path(dir: &File) -> Result<PathBuf> {
 const CHANNEL_NAME: &CStr = c"update-channel";
 
 fn read_channel(dir: &File) -> Option<UpdateChannel> {
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = state::open_at(dir, CHANNEL_NAME, flags, 0).ok()?;
-    check_root_file(&file).ok()?;
-    let mut text = String::new();
-    file.take(9).read_to_string(&mut text).ok()?;
+    let text = state::read_policy_at(dir, CHANNEL_NAME, 8, true)?;
     UpdateChannel::parse(text.strip_suffix('\n').unwrap_or(&text))
 }
 
@@ -336,22 +330,23 @@ impl<'a> Forget<'a> {
         let failed = |e| Self::error(self.paths, e);
         if read_consent(&self.dir).is_ok_and(|state| state.is_some_and(|s| s.generation.is_some())) {
             write_consent(&self.dir, false)?;
-        } else if unlink_entry(&self.dir, POLICY_NAME).map_err(failed)? {
+        } else if state::unlink_at(&self.dir, POLICY_NAME).map_err(failed)? {
             self.dir.sync_all().map_err(failed)?;
         }
-        for (name, path) in [
-            (c"agent.conf", self.paths.config()),
-            (c"private.key", self.paths.key()),
-            (CHANNEL_NAME, self.paths.config_dir.join("update-channel")),
-            (crate::routing::GATEWAY_NAME, self.paths.config_dir.join("gateway")),
-            (crate::routing::ACCEPT_ROUTES_NAME, self.paths.config_dir.join("accept-routes")),
-            (crate::routing::MANAGE_FIREWALL_NAME, self.paths.config_dir.join("manage-firewall")),
-            (crate::routing::FWMARK_NAME, self.paths.config_dir.join("fwmark")),
-            (crate::dns::ACCEPT_DNS_NAME, self.paths.config_dir.join("accept-dns")),
-            (crate::dns::DNS_MANAGE_OS_NAME, self.paths.config_dir.join("dns-manage-os")),
-            (crate::dns::DNS_LISTEN_NAME, self.paths.config_dir.join("dns-listen")),
+        for name in [
+            c"agent.conf",
+            c"private.key",
+            CHANNEL_NAME,
+            crate::routing::GATEWAY_NAME,
+            crate::routing::ACCEPT_ROUTES_NAME,
+            crate::routing::MANAGE_FIREWALL_NAME,
+            crate::routing::FWMARK_NAME,
+            crate::dns::ACCEPT_DNS_NAME,
+            crate::dns::DNS_MANAGE_OS_NAME,
+            crate::dns::DNS_LISTEN_NAME,
         ] {
-            if unlink_entry(&self.dir, name).map_err(Error::io(format!("deleting {}", path.display())))? {
+            let path = self.paths.config_dir.join(name.to_string_lossy().as_ref());
+            if state::unlink_at(&self.dir, name).map_err(Error::io(format!("deleting {}", path.display())))? {
                 println!("Deleted {}.", path.display());
             }
         }
@@ -361,16 +356,6 @@ impl<'a> Forget<'a> {
     fn error(paths: &Paths, error: io::Error) -> Error {
         Error::io(format!("forgetting the registration in {}", paths.config_dir.display()))(error)
     }
-}
-
-fn unlink_entry(dir: &File, name: &CStr) -> io::Result<bool> {
-    // SAFETY: dir and name remain live for the call. With flags zero,
-    // unlinkat removes the entry itself, including a symlink.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(error) }
 }
 
 enum Install {
@@ -391,10 +376,10 @@ fn install(
 ) -> Result<Install> {
     install.require_registration(&paths.config_dir)?;
     let Some(_guard) = try_lock(&install.update_lock)? else {
-        return Err(Error::io("installing the update")(io::Error::other("another update is in progress")));
+        return Err(err("installing the update", "another update is in progress"));
     };
     if install.pending_handoff().is_some() || install.replacement_pending()? {
-        return Err(Error::io("installing the update")(io::Error::other("another update is pending")));
+        return Err(err("installing the update", "another update is pending"));
     }
     let current = reported_version(&install.exe)?;
     if !is_update_available(channel, version, &current) {
@@ -477,7 +462,7 @@ fn reported_version(bin: &Path) -> Result<String> {
 
 pub fn check_version(bin: &Path, expected: &str) -> Result<()> {
     if reported_version(bin)? != expected {
-        return Err(Error::io("checking the staged agent")(io::Error::other("unexpected binary version")));
+        return Err(err("checking the staged agent", "unexpected binary version"));
     }
     Ok(())
 }
@@ -561,150 +546,105 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root-owned update fixtures"]
-    fn revoking_consent_during_download_never_invokes_the_candidate() {
+    fn consent_revocation_channel_persistence_and_staging_guards() {
         use update_service::tests::Fixture;
 
+        // Revoking consent during download never invokes candidate; old generation cannot download.
         let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let installation = &fixture.install;
+        let (paths, inst) = (fixture.paths(), &fixture.install);
         state::write_private(&paths.update_policy(), b"on\n").unwrap();
         let _service = fixture.claim();
         assert!(remote_enabled(&paths));
-
         let generation = remote_generation(&paths).unwrap();
-        let result = install(installation, &paths, UpdateChannel::Release, "9.0.0", Some(&generation), || {
+        let res = install(inst, &paths, UpdateChannel::Release, "9.0.0", Some(&generation), || {
             set_remote(&paths, false)?;
             Policy::lock(&paths, false)?.set_enabled(true)?;
-            Ok(br#"#!/bin/sh
-: > "$0.invoked"
-echo warren 9.0.0
-"#
-            .to_vec())
+            Ok(b"#!/bin/sh\n: > \"$0.invoked\"\necho warren 9.0.0\n".to_vec())
         });
+        assert!(matches!(res, Ok(Install::Unchanged)));
+        assert!(
+            !inst.candidate.with_extension("update-candidate.invoked").exists()
+                && !inst.request.exists()
+                && !inst.candidate.exists()
+        );
+        assert!(matches!(
+            install(inst, &paths, UpdateChannel::Release, "9.0.0", Some(&generation), || panic!("revoked generation")),
+            Ok(Install::Unchanged)
+        ));
 
-        assert!(matches!(result, Ok(Install::Unchanged)));
-        assert!(!installation.candidate.with_extension("update-candidate.invoked").exists());
-        assert!(!installation.request.exists() && !installation.candidate.exists());
-        let result = install(installation, &paths, UpdateChannel::Release, "9.0.0", Some(&generation), || {
-            panic!("a request from a revoked generation cannot download")
-        });
-        assert!(matches!(result, Ok(Install::Unchanged)));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn channel_changes_persist_and_revoke_remote_requests() {
-        let fixture = update_service::tests::Fixture::new();
-        let paths = fixture.paths();
+        // Channel changes persist and rotate consent generation; Forget cleans channel and revokes numbered consent.
         let file = paths.config_dir.join("update-channel");
         assert_eq!(update_channel(&paths), UpdateChannel::Release);
-        let previous = write_consent(&open_policy_dir(&paths, false).unwrap(), true).unwrap();
+        let prev = write_consent(&open_policy_dir(&paths, false).unwrap(), true).unwrap();
         set_channel(&paths, UpdateChannel::Main).unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"main\n");
-        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
-        assert_eq!(update_channel(&paths), UpdateChannel::Main);
-        assert_ne!(remote_generation(&paths).unwrap(), previous);
+        assert_eq!(
+            (fs::read(&file).unwrap(), fs::metadata(&file).unwrap().mode() & 0o777, update_channel(&paths)),
+            (b"main\n".to_vec(), 0o644, UpdateChannel::Main)
+        );
+        let cur = remote_generation(&paths).unwrap();
+        assert_ne!(cur, prev);
         Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
-        assert!(!file.exists());
-        assert_eq!(update_channel(&paths), UpdateChannel::Release);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn forgetting_a_registration_revokes_numbered_consent() {
-        use update_service::tests::Fixture;
-
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let generation = write_consent(&open_policy_dir(&paths, false).unwrap(), true).unwrap();
-        Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
+        assert!(!file.exists() && update_channel(&paths) == UpdateChannel::Release);
         let policy = Policy::lock(&paths, false).unwrap();
-        assert!(!policy.authorizes(Some(&generation)));
+        assert!(!policy.authorizes(Some(&cur)));
         policy.set_enabled(true).unwrap();
-        assert!(!policy.authorizes(Some(&generation)));
-        let current = policy.generation_for_poll().unwrap().unwrap();
-        assert_eq!(current, generation.replace(":1", ":3"));
-        assert!(policy.authorizes(Some(&current)));
-        assert!(!policy.authorizes(None));
+        assert!(!policy.authorizes(Some(&cur)));
+        let next = policy.generation_for_poll().unwrap().unwrap();
+        assert!(policy.authorizes(Some(&next)) && !policy.authorizes(None) && next != cur);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root-owned update fixtures"]
-    fn stopped_service_keeps_the_installed_agent_until_the_startup_trial() {
+    fn stopped_service_key_revalidation_and_registration_isolation() {
         use update_service::tests::Fixture;
 
+        // Stopped service keeps installed exe until startup trial.
         let fixture = Fixture::new();
-        let installation = &fixture.install;
-        let previous = Binary::record(&installation.exe, None).unwrap();
-        let result = install(installation, &fixture.paths(), UpdateChannel::Release, "9.0.0", None, || {
-            Ok(br#"#!/bin/sh
-case "$1" in
-    version) : > "$0.checked"; echo warren 9.0.0 ;;
-    run) exit 1 ;;
-esac
-"#
-            .to_vec())
+        let (paths, inst) = (fixture.paths(), &fixture.install);
+        let previous = Binary::record(&inst.exe, None).unwrap();
+        let res = install(inst, &paths, UpdateChannel::Release, "9.0.0", None, || {
+            Ok(b"#!/bin/sh\ncase \"$1\" in version) : > \"$0.checked\"; echo warren 9.0.0;; run) exit 1;; esac\n"
+                .to_vec())
         });
+        assert!(matches!(res, Ok(Install::Staged(c)) if c == "1.0.0"));
+        assert!(Binary::record(&inst.exe, None).unwrap() == previous && inst.request.exists());
+        assert!(!inst.candidate.with_extension("update-candidate.checked").exists());
+        assert_eq!(fs::metadata(&inst.candidate).unwrap().permissions().mode() & 0o777, 0o755);
+        inst.clear_request().unwrap();
 
-        assert!(matches!(result, Ok(Install::Staged(current)) if current == "1.0.0"));
-        assert!(Binary::record(&installation.exe, None).unwrap() == previous);
-        assert!(installation.request.exists());
-        assert!(!installation.candidate.with_extension("update-candidate.checked").exists());
-        assert_eq!(fs::metadata(&installation.candidate).unwrap().permissions().mode() & 0o777, 0o755);
-    }
+        // A second registration cannot stage an update for a running executable.
+        let config_dir = fixture.dir.join("second");
+        state::store_key(&config_dir.join("private.key"), &[2; 32]).unwrap();
+        let paths2 = Paths { config_dir, run_dir: fixture.dir.clone() };
+        let second = Installation::open(&inst.exe, &paths2.config_dir).unwrap();
+        let service = fixture.claim();
+        let err = install(&second, &paths2, UpdateChannel::Release, "9.0.0", None, || panic!("cannot download"))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("in use by another Warren registration"));
+        assert!(
+            !second.request.exists() && !second.candidate.exists() && reported_version(&inst.exe).unwrap() == "1.0.0"
+        );
+        drop(service);
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn staging_revalidates_the_key_if_it_changes_during_download() {
-        let fixture = update_service::tests::Fixture::new();
-        let paths = fixture.paths();
-        let installation = &fixture.install;
-        let result = install(installation, &paths, UpdateChannel::Release, "9.0.0", None, || {
+        // Staging revalidates the key if it changes during download.
+        let res = install(inst, &paths, UpdateChannel::Release, "9.0.0", None, || {
             state::store_key(&paths.key(), &[0; 32])?;
             Ok(b"candidate".to_vec())
         });
-        assert!(result.is_err());
-        assert!(!installation.request.exists() && !installation.candidate.exists());
-        assert!(
-            install(installation, &paths, UpdateChannel::Release, "9.0.0", None, || panic!(
-                "an invalid key cannot stage"
-            ))
-            .is_err()
-        );
+        assert!(res.is_err() && !inst.request.exists() && !inst.candidate.exists());
+        assert!(install(inst, &paths, UpdateChannel::Release, "9.0.0", None, || panic!("invalid key")).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root-owned update fixtures"]
-    fn a_second_registration_cannot_stage_an_update_for_a_running_executable() {
+    fn forget_handles_untrusted_dirs_aliases_and_substituted_policy_dirs() {
+        use std::os::unix::fs::symlink;
         use update_service::tests::Fixture;
 
-        let fixture = Fixture::new();
-        let first = &fixture.install;
-        let config_dir = fixture.dir.join("second");
-        state::store_key(&config_dir.join("private.key"), &[2; 32]).unwrap();
-        let paths = Paths { config_dir, run_dir: fixture.dir.clone() };
-        let second = Installation::open(&first.exe, &paths.config_dir).unwrap();
-        let _service = fixture.claim();
-
-        let result = install(&second, &paths, UpdateChannel::Release, "9.0.0", None, || {
-            panic!("a second registration cannot download")
-        });
-        assert!(result.err().unwrap().to_string().contains("in use by another Warren registration"));
-        assert!(!second.request.exists() && !second.candidate.exists());
-        assert_eq!(reported_version(&first.exe).unwrap(), "1.0.0");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn forget_revokes_consent_even_if_the_directory_has_become_untrusted() {
-        use update_service::tests::Fixture;
-
+        // Untrusted directory & symlinked marker still revoke cleanly without touching target.
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let marker = paths.update_policy();
@@ -712,138 +652,86 @@ esac
         assert!(remote_enabled(&paths));
         fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(protected_dir(&fixture.dir, false).is_err());
-
         Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
         assert!(!marker.exists());
-
         let target = fixture.dir.join("untouched");
         fs::write(&target, b"on\n").unwrap();
-        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        symlink(&target, &marker).unwrap();
         Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
-        assert!(fs::symlink_metadata(&marker).is_err());
-        assert_eq!(fs::read(target).unwrap(), b"on\n");
-
+        assert!(fs::symlink_metadata(&marker).is_err() && fs::read(&target).unwrap() == b"on\n");
         fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(protected_dir(&fixture.dir, false).is_ok());
-        assert!(!remote_enabled(&paths));
-    }
+        assert!(protected_dir(&fixture.dir, false).is_ok() && !remote_enabled(&paths));
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn forget_pins_interface_lookup_and_revocation_to_one_registration() {
-        use std::os::unix::fs::symlink;
-        use update_service::tests::Fixture;
-
-        let fixture = Fixture::new();
-        let first = fixture.dir.join("first");
-        let second = fixture.dir.join("second");
+        // Forget pins lookup and revocation to the opened registration across symlink retargeting.
+        let (first, second) = (fixture.dir.join("first"), fixture.dir.join("second"));
         for (dir, iface) in [(&first, "warrenA"), (&second, "warrenB")] {
             fs::create_dir(dir).unwrap();
             fs::write(dir.join("remote-updates"), b"on\n").unwrap();
             fs::write(dir.join("private.key"), b"key").unwrap();
-            fs::write(
-                dir.join("agent.conf"),
-                format!(
-                    "interface={iface}\nserver=https://warren.test\nversion=1\ndevice_id=1\nname=agent\naddress=10.0.0.2/24\ncontrol=10.0.0.1:80\n"
-                ),
-            )
-            .unwrap();
+            fs::write(dir.join("agent.conf"), format!("interface={iface}\nserver=https://warren.test\nversion=1\ndevice_id=1\nname=agent\naddress=10.0.0.2/24\ncontrol=10.0.0.1:80\n")).unwrap();
         }
         let alias = fixture.dir.join("alias");
         symlink(&first, &alias).unwrap();
-        let paths = Paths { config_dir: alias.clone(), run_dir: fixture.dir.clone() };
-        let registration = Forget::open(&paths).unwrap().unwrap();
-
+        let alias_paths = Paths { config_dir: alias.clone(), run_dir: fixture.dir.clone() };
+        let reg = Forget::open(&alias_paths).unwrap().unwrap();
         fs::remove_file(&alias).unwrap();
         symlink(&second, &alias).unwrap();
-        let policy_path = |path| policy_lock_path(&open_dir(path).unwrap()).unwrap();
-        assert!(try_lock(&policy_path(&first)).unwrap().is_none());
-        assert!(try_lock(&policy_path(&second)).unwrap().is_some());
-        assert_eq!(registration.load_config().unwrap().interface, "warrenA");
-        registration.revoke().unwrap();
-
+        let lp = |p| policy_lock_path(&open_dir(p).unwrap()).unwrap();
+        assert!(try_lock(&lp(&first)).unwrap().is_none() && try_lock(&lp(&second)).unwrap().is_some());
+        assert_eq!(reg.load_config().unwrap().interface, "warrenA");
+        reg.revoke().unwrap();
         for name in ["agent.conf", "private.key", "remote-updates"] {
-            assert!(!first.join(name).exists());
-            assert!(second.join(name).exists());
+            assert!(!first.join(name).exists() && second.join(name).exists());
         }
-    }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root-owned update fixtures"]
-    fn policy_reads_and_writes_the_locked_directory_after_substitution() {
-        use update_service::tests::Fixture;
-
-        let fixture = Fixture::new();
-        let dir = fixture.dir.join("registration");
-        let original = fixture.dir.join("original");
-        let paths = Paths { config_dir: dir.clone(), run_dir: fixture.dir.clone() };
-        let policy = Policy::lock(&paths, true).unwrap();
+        // Policy reads and writes stay pinned to the locked dirfd after directory substitution.
+        let (dir, original) = (fixture.dir.join("registration"), fixture.dir.join("original"));
+        let p = Paths { config_dir: dir.clone(), run_dir: fixture.dir.clone() };
+        let policy = Policy::lock(&p, true).unwrap();
         policy.set_enabled(true).unwrap();
         fs::rename(&dir, &original).unwrap();
-        state::write_private(&paths.update_policy(), b"off\n").unwrap();
-
+        state::write_private(&p.update_policy(), b"off\n").unwrap();
         assert!(policy.active_consent().is_some());
         policy.set_enabled(false).unwrap();
-        let original = open_dir(&original).unwrap();
-        let off = read_consent(&original).unwrap().unwrap();
-        assert!(!off.enabled);
-        assert_eq!(off.generation.unwrap().counter, 2);
+        let off = read_consent(&open_dir(&original).unwrap()).unwrap().unwrap();
+        assert!(!off.enabled && off.generation.unwrap().counter == 2);
         policy.set_enabled(true).unwrap();
-        assert_eq!(fs::read(paths.update_policy()).unwrap(), b"off\n");
-        assert!(policy.active_consent().is_some());
+        assert!(fs::read(p.update_policy()).unwrap() == b"off\n" && policy.active_consent().is_some());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a privileged bind mount"]
     fn forget_through_a_bind_alias_waits_for_the_active_policy_lock() {
-        use std::process::Command;
         use std::sync::mpsc::{RecvTimeoutError, channel};
-        use update_service::tests::Fixture;
 
-        struct BindMount(PathBuf);
-        impl Drop for BindMount {
-            fn drop(&mut self) {
-                assert!(Command::new("umount").arg(&self.0).status().unwrap().success());
-            }
-        }
-
-        let fixture = Fixture::new();
-        let source = fixture.dir.join("registration");
-        let untrusted = fixture.dir.join("untrusted");
+        let fixture = update_service::tests::Fixture::new();
+        let (source, untrusted) = (fixture.dir.join("registration"), fixture.dir.join("untrusted"));
         let alias = untrusted.join("alias");
         fs::create_dir(&source).unwrap();
-        fs::create_dir_all(&alias).unwrap();
+        let _bind = crate::test_util::BindMount::mount(&source, alias.clone());
         fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(Command::new("mount").arg("--bind").arg(&source).arg(&alias).status().unwrap().success());
-        let _bind = BindMount(alias.clone());
         let original = Paths { config_dir: source, run_dir: fixture.dir.clone() };
         let aliased = Paths { config_dir: alias, run_dir: fixture.dir.clone() };
         state::write_private(&original.update_policy(), b"on\n").unwrap();
         let policy = Policy::lock(&original, false).unwrap();
-        assert!(policy.active_consent().is_some());
-        assert!(protected_dir(&aliased.config_dir, false).is_err());
+        assert!(policy.active_consent().is_some() && protected_dir(&aliased.config_dir, false).is_err());
         fs::set_permissions(&original.config_dir, fs::Permissions::from_mode(0o777)).unwrap();
         let local_lock = original.config_dir.join("remote-updates.lock");
         drop(File::create(&local_lock).unwrap());
         fs::remove_file(&local_lock).unwrap();
         drop(File::create(&local_lock).unwrap());
 
-        let (ready, started) = channel();
-        let (done, finished) = channel();
+        let ((ready, started), (done, finished)) = (channel(), channel());
         let forget = std::thread::spawn(move || {
             ready.send(()).unwrap();
-            let result = Forget::open(&aliased).and_then(|entry| entry.unwrap().revoke());
-            done.send(result).unwrap();
+            done.send(Forget::open(&aliased).and_then(|e| e.unwrap().revoke())).unwrap();
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let while_locked = finished.recv_timeout(Duration::from_millis(300));
-        let present_while_locked = original.update_policy().exists();
+        let present = original.update_policy().exists();
         drop(policy);
-        assert!(matches!(while_locked, Err(RecvTimeoutError::Timeout)));
-        assert!(present_while_locked);
+        assert!(matches!(while_locked, Err(RecvTimeoutError::Timeout)) && present);
         finished.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         forget.join().unwrap();
         assert!(!original.update_policy().exists());

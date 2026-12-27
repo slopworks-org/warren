@@ -137,7 +137,7 @@ pub async fn run(mut config: Config) -> Result<Stop, ServerError> {
     let plain_listener = bind(config.listen_http, "HTTP").await?;
     let tls_listener = bind(config.listen_https, "HTTPS").await?;
     let control_listener = if backend.has_tunnel() {
-        let addr = (config.network().server_ip(), config.wireguard.control_port).into();
+        let addr = (crate::config::server_ip(config.network()), config.wireguard.control_port).into();
         Some(bind(addr, "control").await?)
     } else {
         tracing::warn!("no tunnel backend: devices cannot connect (wireguard.backend = \"none\")");
