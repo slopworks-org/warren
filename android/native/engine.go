@@ -46,6 +46,7 @@ type engine struct {
 	lanConfig        string
 	shutdown         chan struct{}
 	work             sync.WaitGroup
+	metrics          engineMetrics
 }
 
 func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func() time.Duration) (*engine, error) {
@@ -56,19 +57,41 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 	e.dns = newDNSResolver(e)
 	e.hubPort.fromPeer, e.hubPort.toPeer = e.receiveHub, e.transmitHub
 	e.lanPort.fromPeer, e.lanPort.toPeer = e.receiveLAN, e.transmitLAN
-	makeDevice := func(port *packetPort, bind conn.Bind) *device.Device {
-		dev := device.NewDevice(port, bind, device.NewLogger(device.LogLevelSilent, ""))
+	e.hubPort.onDrop = func() {
+		e.metrics.hubQueueDrop.Add(1)
+		if e.metrics.rlHubQueue.allow(time.Second) {
+			diagLogf("W", "engine", "hub port queue full (dropped=%d)", e.metrics.hubQueueDrop.Load())
+		}
+	}
+	e.lanPort.onDrop = func() {
+		e.metrics.lanQueueDrop.Add(1)
+		if e.metrics.rlLanQueue.allow(time.Second) {
+			diagLogf("W", "engine", "lan port queue full (dropped=%d)", e.metrics.lanQueueDrop.Load())
+		}
+	}
+	onTxErr := func(err error) {
+		total := e.metrics.tunTxErrs.Add(1)
+		if e.metrics.rlTunTxErr.allow(time.Second) {
+			diagLogf("W", "engine", "tun write error (total=%d): %v", total, err)
+		}
+	}
+	e.hubPort.onTxErr = onTxErr
+	e.lanPort.onTxErr = onTxErr
+	makeDevice := func(tag string, port *packetPort, bind conn.Bind) *device.Device {
+		dev := device.NewDevice(port, bind, newWGLogger(tag))
 		dev.DisableSomeRoamingForBrokenMobileSemantics()
 		return dev
 	}
-	e.relay = &relayBind{Bind: conn.NewStdNetBind(), mu: &e.mu, ip: local, elapsed: elapsed, authorized: e.authorized}
-	e.hub, e.lan = makeDevice(e.hubPort, conn.NewStdNetBind()), makeDevice(e.lanPort, e.relay)
+	e.relay = &relayBind{Bind: conn.NewStdNetBind(), mu: &e.mu, ip: local, elapsed: elapsed, authorized: e.authorized, metrics: &e.metrics}
+	e.hub, e.lan = makeDevice("wg-hub", e.hubPort, conn.NewStdNetBind()), makeDevice("wg-lan", e.lanPort, e.relay)
 	for _, dev := range []*device.Device{e.hub, e.lan} {
 		if err := dev.Up(); err != nil {
+			diagLogf("E", "engine", "wireguard device up failed: %v", err)
 			e.close()
 			return nil, err
 		}
 	}
+	diagLogf("I", "engine", "opened local=%s control=%s:%d", formatIPv4(local), formatIPv4(control), port)
 	e.work.Add(1)
 	go e.dispatch()
 	return e, nil
@@ -76,10 +99,14 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 
 func (e *engine) setForwarding(enabled bool) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	prev := e.forwarding
 	e.forwarding = enabled
 	if !enabled {
 		e.lease = 0
+	}
+	e.mu.Unlock()
+	if prev != enabled {
+		diagLogf("I", "engine", "forwarding changed %t -> %t", prev, enabled)
 	}
 }
 
@@ -185,14 +212,27 @@ func (e *engine) receiveHub(packet []byte) bool {
 	allowed := !isPinned && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
 	e.mu.Unlock()
-	return allowed && !e.dns.consumeTunnelReply(packet)
+	if !allowed {
+		e.metrics.hubRxDrop.Add(1)
+		return false
+	}
+	e.metrics.hubRxPkts.Add(1)
+	e.metrics.hubRxBytes.Add(uint64(len(packet)))
+	return !e.dns.consumeTunnelReply(packet)
 }
 
 func (e *engine) transmitHub(packet []byte) bool {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	_, isPinned := e.pinnedGateway(ipv4(packet, 16))
-	return !isPinned && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
+	allowed := !isPinned && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
+	e.mu.Unlock()
+	if allowed {
+		e.metrics.hubTxPkts.Add(1)
+		e.metrics.hubTxBytes.Add(uint64(len(packet)))
+	} else {
+		e.metrics.hubTxDrop.Add(1)
+	}
+	return allowed
 }
 
 // During bootstrap only unfragmented IPv4 TCP to/from the control listener
@@ -208,6 +248,9 @@ func controlTCP(packet []byte, addrOffset, portOffset int, ip uint32, port uint1
 }
 
 func (e *engine) close() {
+	if nativeDebug.Load() {
+		diagLogf("I", "engine", "closing engine\n%s", e.metricsSnapshot(time.Now()))
+	}
 	close(e.shutdown)
 	e.tun.Close()
 	e.dns.v4Sock.close()
@@ -216,6 +259,7 @@ func (e *engine) close() {
 	e.dns.wg.Wait()
 	e.hub.Close()
 	e.lan.Close()
+	diagLogf("I", "engine", "closed")
 }
 
 func (e *engine) isTunnelDest(hubCIDRs, externalCIDRs []netip.Prefix, dstIP uint32) bool {
@@ -259,11 +303,20 @@ func (e *engine) dispatch() {
 	for {
 		n, err := e.tun.Read(packets, sizes, 0)
 		if err != nil {
+			e.metrics.tunRxErrs.Add(1)
+			select {
+			case <-e.shutdown:
+			default:
+				diagLogf("W", "engine", "tun read error: %v", err)
+			}
 			return
 		}
 		if n != 1 || ipv4(buf[:sizes[0]], 12) != e.local {
+			e.metrics.tunDropSrc.Add(1)
 			continue
 		}
+		e.metrics.tunRxPkts.Add(1)
+		e.metrics.tunRxBytes.Add(uint64(sizes[0]))
 		packet := append([]byte(nil), buf[:sizes[0]]...)
 		if e.dns.intercept(packet) {
 			continue
@@ -299,14 +352,25 @@ func (e *engine) transmitLAN(packet []byte) bool {
 	now := e.elapsed()
 	if dst := ipv4(packet, 16); dst != 0 {
 		if gw, ok := e.pinnedGateway(dst); ok {
-			return e.authorized(now) && e.peers[gw] != nil
+			if e.authorized(now) && e.peers[gw] != nil {
+				e.metrics.lanTxPkts.Add(1)
+				e.metrics.lanTxBytes.Add(uint64(len(packet)))
+				return true
+			}
+			e.metrics.lanTxDrop.Add(1)
+			return false
 		}
 		if e.direct(dst, now) {
+			e.metrics.lanTxPkts.Add(1)
+			e.metrics.lanTxBytes.Add(uint64(len(packet)))
 			return true
 		}
 		// The packet may have waited in the queue across suspend or revocation.
 		if e.forwarding {
+			e.metrics.lanTxFallback.Add(1)
 			e.hubPort.enqueue(packet)
+		} else {
+			e.metrics.lanTxDrop.Add(1)
 		}
 		return false
 	}
@@ -319,6 +383,7 @@ func (e *engine) receiveLAN(packet []byte) bool {
 	now := e.elapsed()
 	if !e.authorized(now) {
 		e.mu.Unlock()
+		e.metrics.lanRxDrop.Add(1)
 		return false
 	}
 	// WireGuard checked the decrypted packet against its peer's allowed IPs.
@@ -328,6 +393,8 @@ func (e *engine) receiveLAN(packet []byte) bool {
 		gw, isPinned := e.pinnedGateway(src)
 		if e.peers[src] != nil || (isPinned && e.peers[gw] != nil) {
 			e.mu.Unlock()
+			e.metrics.lanRxPkts.Add(1)
+			e.metrics.lanRxBytes.Add(uint64(len(packet)))
 			return !e.dns.consumeTunnelReply(packet)
 		}
 	}
@@ -337,9 +404,16 @@ func (e *engine) receiveLAN(packet []byte) bool {
 			case 1:
 				e.lanPort.enqueue(probePacket(e.local, src, 2, packet[49:]))
 			case 2:
+				wasProved := now < e.peers[src].probe.provedUntil
 				e.peers[src].probe.response(now, packet[49:])
+				e.metrics.probeResp.Add(1)
+				if !wasProved && now < e.peers[src].probe.provedUntil {
+					diagLogf("I", "probe", "lan peer %s direct proved", formatIPv4(src))
+				}
 			}
 		}
+	} else {
+		e.metrics.lanRxDrop.Add(1)
 	}
 	e.mu.Unlock()
 	return false
@@ -372,6 +446,7 @@ func (e *engine) sendProbes() {
 	for ip, p := range e.peers {
 		if !e.pinned[ip] {
 			nonce := p.probe.challenge(now)
+			e.metrics.probeSent.Add(1)
 			e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
 		}
 	}
@@ -385,11 +460,13 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	if deadline != 0 && !beforeDeadline(now, deadline) {
 		e.lease = 0
 		e.mu.Unlock()
+		diagLogf("W", "engine", "configurePeers skipped: expired deadline (now=%dms deadline=%dms)", now.Milliseconds(), deadline.Milliseconds())
 		return nil
 	}
 	if deadline != 0 && config == e.lanConfig && relay == e.relayConfig && e.authorized(now) {
 		e.lease = deadline
 		e.mu.Unlock()
+		diagLogf("D", "engine", "configurePeers lease renewed remaining=%dms", (deadline - now).Milliseconds())
 		return nil
 	}
 	pins, err := e.relay.configure(relay, config)
@@ -400,6 +477,7 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	if err != nil {
 		e.forwarding, e.lease = false, 0
 		e.mu.Unlock()
+		diagLogf("E", "engine", "configurePeers failed: %v", err)
 		return err
 	}
 	// Hold both old and new pins closed across IpcSet and expired leases.
@@ -414,6 +492,7 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	e.mu.Unlock()
 
 	if err := e.lan.IpcSet(config); err != nil {
+		diagLogf("E", "engine", "configurePeers lan IpcSet failed: %v", err)
 		return err
 	}
 	peers := make(map[uint32]*lanPeer)
@@ -424,11 +503,16 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		}
 	}
 	e.mu.Lock()
-	if beforeDeadline(e.elapsed(), deadline) {
+	leaseSet := false
+	elapsedAfter := e.elapsed()
+	if beforeDeadline(elapsedAfter, deadline) {
 		e.peers, e.pinned, e.subnets, e.lease = peers, pins, subnets, deadline
+		leaseSet = true
 	}
 	e.lanConfig, e.relayConfig = config, relay
 	e.mu.Unlock()
+	diagLogf("I", "engine", "configurePeers applied peers=%d pinned=%d subnets=%d leaseSet=%t leaseMs=%d",
+		len(peers), len(pins), len(subnets), leaseSet, (deadline - elapsedAfter).Milliseconds())
 	return nil
 }
 

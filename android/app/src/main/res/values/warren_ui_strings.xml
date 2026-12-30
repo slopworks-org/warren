@@ -106,4 +106,17 @@
     <string name="warren_ui_updates_channel_notification">App updates</string>
     <string name="warren_ui_updates_notification_update">Update</string>
     <string name="warren_ui_updates_skip">Skip</string>
+    <string name="warren_ui_diagnostics">Diagnostics</string>
+    <string name="warren_ui_diagnostics_active_row">Diagnostics · On</string>
+    <string name="warren_ui_diagnostics_verbose">Verbose logging</string>
+    <string name="warren_ui_diagnostics_verbose_detail">Records WireGuard handshakes, relay, DNS, network changes, and live metrics. Private keys and secrets are never logged.</string>
+    <string name="warren_ui_diagnostics_recording">Recording logs</string>
+    <string name="warren_ui_diagnostics_idle">Logging is off</string>
+    <string name="warren_ui_diagnostics_size">Saved logs: %1$s</string>
+    <string name="warren_ui_diagnostics_empty">No logs recorded yet</string>
+    <string name="warren_ui_diagnostics_storage_note">Logs stay on this device in a rotating buffer (up to 8 MB) and are mirrored to logcat while enabled.</string>
+    <string name="warren_ui_diagnostics_share">Share logs</string>
+    <string name="warren_ui_diagnostics_clear">Clear logs</string>
+    <string name="warren_ui_diagnostics_error_export">Couldn’t prepare the diagnostic log file. Try again.</string>
+    <string name="warren_ui_diagnostics_error_no_app">No app found to share the log file.</string>
 </resources>

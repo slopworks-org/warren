@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern char *warrenKeyPair(void);
 extern int warrenOpen(int fd, uint32_t local, uint32_t control, uint16_t port);
@@ -12,6 +13,9 @@ extern int warrenSetLAN(char *config, char *ips, char *relay, int64_t deadline);
 extern int warrenSetDNS(char *config);
 extern int warrenDNSSocket(int ipv6);
 extern char *warrenDirectPaths(void);
+extern void warrenSetDebugLogging(int enabled);
+extern char *warrenDrainLogs(void);
+extern char *warrenMetricsSnapshot(void);
 extern void warrenClose(void);
 
 #define BRIDGE(name) Java_org_slopworks_warren_vpn_WireGuard_##name
@@ -19,6 +23,21 @@ extern void warrenClose(void);
 static jstring to_java(JNIEnv *env, char *s) {
     if (!s) return NULL;
     jstring result = (*env)->NewStringUTF(env, s);
+    free(s);
+    return result;
+}
+
+static jbyteArray to_java_bytes(JNIEnv *env, char *s) {
+    if (!s) return NULL;
+    size_t len = strlen(s);
+    if (len > (size_t)INT32_MAX) {
+        free(s);
+        return NULL;
+    }
+    jbyteArray result = (*env)->NewByteArray(env, (jsize)len);
+    if (result && len > 0) {
+        (*env)->SetByteArrayRegion(env, result, 0, (jsize)len, (const jbyte *)s);
+    }
     free(s);
     return result;
 }
@@ -41,6 +60,9 @@ JNIEXPORT jint JNICALL BRIDGE(lanPort)(JNIEnv *env, jobject self) { return warre
 JNIEXPORT jboolean JNICALL BRIDGE(setHub)(JNIEnv *env, jobject self, jstring config) { return with_cstr(env, config, warrenSetHub); }
 JNIEXPORT jboolean JNICALL BRIDGE(setDns)(JNIEnv *env, jobject self, jstring config) { return with_cstr(env, config, warrenSetDNS); }
 JNIEXPORT jstring JNICALL BRIDGE(directPaths)(JNIEnv *env, jobject self) { return to_java(env, warrenDirectPaths()); }
+JNIEXPORT void JNICALL BRIDGE(setDebugLogging)(JNIEnv *env, jobject self, jboolean enabled) { warrenSetDebugLogging(enabled); }
+JNIEXPORT jbyteArray JNICALL BRIDGE(drainLogs)(JNIEnv *env, jobject self) { return to_java_bytes(env, warrenDrainLogs()); }
+JNIEXPORT jbyteArray JNICALL BRIDGE(metricsSnapshot)(JNIEnv *env, jobject self) { return to_java_bytes(env, warrenMetricsSnapshot()); }
 JNIEXPORT void JNICALL BRIDGE(close)(JNIEnv *env, jobject self) { warrenClose(); }
 
 JNIEXPORT jboolean JNICALL BRIDGE(setLan)(JNIEnv *env, jobject self, jstring config, jstring ips, jlong deadline, jstring relay) {

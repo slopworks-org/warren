@@ -66,22 +66,29 @@ func (b *dnsCircuitBreaker) isDegraded(ns netip.AddrPort, now time.Time) bool {
 	return ok && now.Before(s.degradedUntil)
 }
 
-func (b *dnsCircuitBreaker) recordSuccess(ns netip.AddrPort) {
+func (b *dnsCircuitBreaker) recordSuccess(ns netip.AddrPort) bool {
 	b.mu.Lock()
+	_, wasDegraded := b.states[ns]
 	delete(b.states, ns)
 	b.mu.Unlock()
+	return wasDegraded
 }
 
-func (b *dnsCircuitBreaker) recordFailure(ns netip.AddrPort, now time.Time) {
+func (b *dnsCircuitBreaker) recordFailure(ns netip.AddrPort, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	s := b.states[ns]
+	wasDegraded := !s.degradedUntil.IsZero() && now.Before(s.degradedUntil)
+	tripped := false
 	if !s.degradedUntil.IsZero() && !now.Before(s.degradedUntil) {
 		s.failures, s.degradedUntil = dnsBreakerThreshold, now.Add(b.cooldown)
+		tripped = true
 	} else if s.failures++; s.failures >= dnsBreakerThreshold {
 		s.degradedUntil = now.Add(b.cooldown)
+		tripped = !wasDegraded
 	}
 	b.states[ns] = s
+	return tripped
 }
 
 func (b *dnsCircuitBreaker) prune(keep map[netip.AddrPort]struct{}) {
@@ -337,6 +344,7 @@ func newDNSResolver(e *engine) *dnsResolver {
 func (r *dnsResolver) configure(spec string) error {
 	cfg, err := parseDNSConfig(spec, r.engine.control)
 	if err != nil {
+		diagLogf("E", "dns", "configure failed: %v", err)
 		return err
 	}
 	r.cfg.Store(cfg)
@@ -350,6 +358,8 @@ func (r *dnsResolver) configure(spec string) error {
 		}
 	}
 	r.breaker.prune(keep)
+	diagLogf("I", "dns", "configured enabled=%t vip=%s domain=%q hosts=%d rules=%d underlay=%v hubCIDRs=%d extCIDRs=%d",
+		cfg.enabled, formatIPv4(cfg.virtualIP), cfg.domain, len(cfg.hosts), len(cfg.rules), cfg.underlay, len(cfg.hubCIDRs), len(cfg.externalCIDRs))
 	return nil
 }
 
@@ -482,6 +492,10 @@ func (r *dnsResolver) spawn(fn func(), sems ...chan struct{}) {
 			for j := range i {
 				<-sems[j]
 			}
+			total := r.engine.metrics.dnsSemDrop.Add(1)
+			if r.engine.metrics.rlDnsSemDrop.allow(time.Second) {
+				diagLogf("W", "dns", "dropped query: in-flight semaphore full (total=%d)", total)
+			}
 			return
 		}
 	}
@@ -533,18 +547,22 @@ func (r *dnsResolver) intercept(packet []byte) bool {
 		return true
 	}
 	qname := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
+	r.engine.metrics.dnsQueries.Add(1)
 
 	if domainMatches(qname, cfg.domain) {
+		r.engine.metrics.dnsLocal.Add(1)
 		r.spawn(func() { r.handleLocal(cfg, srcPort, hdr, q, qname) }, r.localSem)
 		return true
 	}
 	for i := range cfg.rules {
 		rule := &cfg.rules[i]
 		if domainMatches(qname, rule.domain) {
+			r.engine.metrics.dnsSplit.Add(1)
 			r.spawn(func() { r.forwardSplit(cfg, rule, srcPort, query, hdr, q) }, rule.sem, r.splitSem)
 			return true
 		}
 	}
+	r.engine.metrics.dnsPublic.Add(1)
 	r.spawn(func() { r.forwardPublic(cfg, srcPort, query, hdr, q) }, r.publicSem)
 	return true
 }
@@ -560,21 +578,57 @@ func (r *dnsResolver) handleLocal(cfg *dnsConfig, clientPort uint16, hdr dnsmess
 			ans = &ip
 		}
 	}
+	if rcode == dnsmessage.RCodeNameError {
+		r.engine.metrics.dnsNxdomain.Add(1)
+	} else {
+		r.engine.metrics.dnsOk.Add(1)
+	}
+	diagLogf("D", "dns", "local q=%s type=%s rcode=%s ans=%t", strconv.QuoteToASCII(qname), q.Type, rcode, ans != nil)
 	r.writeReply(cfg.virtualIP, clientPort, buildDNSReply(hdr.ID, hdr.RecursionDesired, true, false, rcode, &q, ans))
 }
 
-func (r *dnsResolver) forwardCandidates(cfg *dnsConfig, candidates []netip.AddrPort, clientPort uint16, hdr dnsmessage.Header, q dnsmessage.Question, send func(netip.AddrPort) ([]byte, error)) {
+func (r *dnsResolver) forwardCandidates(kind string, cfg *dnsConfig, candidates []netip.AddrPort, clientPort uint16, hdr dnsmessage.Header, q dnsmessage.Question, send func(netip.AddrPort) ([]byte, error)) {
+	qname := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
+	start := time.Now()
 	for _, ns := range candidates {
-		if resp, err := send(ns); err == nil && len(resp) >= 12 {
-			r.breaker.recordSuccess(ns)
-			if len(resp) > dnsMaxReplyPayload {
+		attemptStart := time.Now()
+		resp, err := send(ns)
+		if err == nil && len(resp) >= 12 {
+			if r.breaker.recordSuccess(ns) {
+				diagLogf("I", "dns", "upstream %s recovered", ns)
+			}
+			truncated := len(resp) > dnsMaxReplyPayload
+			if truncated {
+				r.engine.metrics.dnsTruncated.Add(1)
 				resp = buildDNSReply(hdr.ID, hdr.RecursionDesired, false, true, dnsmessage.RCodeSuccess, &q, nil)
 			}
+			rcode := dnsmessage.RCode(resp[3] & 0x0f)
+			switch rcode {
+			case dnsmessage.RCodeNameError:
+				r.engine.metrics.dnsNxdomain.Add(1)
+			case dnsmessage.RCodeServerFailure:
+				r.engine.metrics.dnsServfail.Add(1)
+			default:
+				r.engine.metrics.dnsOk.Add(1)
+			}
+			diagLogf("D", "dns", "%s q=%s type=%s ns=%s rcode=%s bytes=%d tc=%t ms=%d",
+				kind, strconv.QuoteToASCII(qname), q.Type, ns, rcode, len(resp), truncated, time.Since(attemptStart).Milliseconds())
 			r.writeReply(cfg.virtualIP, clientPort, resp)
 			return
 		}
-		r.breaker.recordFailure(ns, r.now())
+		if err != nil && strings.Contains(err.Error(), "timed out") {
+			r.engine.metrics.dnsTimeout.Add(1)
+		}
+		if r.breaker.recordFailure(ns, r.now()) {
+			r.engine.metrics.dnsBreakerOpen.Add(1)
+			diagLogf("W", "dns", "circuit breaker opened for upstream %s", ns)
+		}
+		diagLogf("W", "dns", "%s q=%s type=%s ns=%s failed err=%v ms=%d",
+			kind, strconv.QuoteToASCII(qname), q.Type, ns, err, time.Since(attemptStart).Milliseconds())
 	}
+	r.engine.metrics.dnsServfail.Add(1)
+	diagLogf("W", "dns", "%s q=%s type=%s SERVFAIL candidates=%d ms=%d",
+		kind, strconv.QuoteToASCII(qname), q.Type, len(candidates), time.Since(start).Milliseconds())
 	r.writeReply(cfg.virtualIP, clientPort, buildDNSReply(hdr.ID, hdr.RecursionDesired, false, false, dnsmessage.RCodeServerFailure, &q, nil))
 }
 
@@ -590,12 +644,14 @@ func (r *dnsResolver) forwardSplit(cfg *dnsConfig, rule *dnsRule, clientPort uin
 			healthy = append(healthy, ns)
 		}
 	}
-	r.forwardCandidates(cfg, healthy, clientPort, hdr, q, func(ns netip.AddrPort) ([]byte, error) {
+	r.forwardCandidates("split", cfg, healthy, clientPort, hdr, q, func(ns netip.AddrPort) ([]byte, error) {
 		raw := ns.Addr().As4()
 		nsIP := binary.BigEndian.Uint32(raw[:])
 		if r.engine.isTunnelDest(cfg.hubCIDRs, cfg.externalCIDRs, nsIP) {
+			r.engine.metrics.dnsTunnel.Add(1)
 			return r.queryTunnel(cfg.externalCIDRs, nsIP, ns.Port(), query, r.splitTimeout)
 		}
+		r.engine.metrics.dnsUnderlay.Add(1)
 		return r.queryUnderlay(ns, query, r.splitTimeout)
 	})
 }
@@ -610,7 +666,8 @@ func (r *dnsResolver) forwardPublic(cfg *dnsConfig, clientPort uint16, query []b
 			healthy = append(healthy, ns)
 		}
 	}
-	r.forwardCandidates(cfg, append(healthy, degraded...), clientPort, hdr, q, func(ns netip.AddrPort) ([]byte, error) {
+	r.forwardCandidates("public", cfg, append(healthy, degraded...), clientPort, hdr, q, func(ns netip.AddrPort) ([]byte, error) {
+		r.engine.metrics.dnsUnderlay.Add(1)
 		return r.queryUnderlay(ns, query, r.publicTimeout)
 	})
 }

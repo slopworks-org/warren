@@ -108,6 +108,7 @@ type relayBind struct {
 	peers        map[uint32]*transportPeer
 	direct       map[string]*transportPeer
 	legacy       map[string]bool
+	metrics      *engineMetrics
 }
 
 func (b *relayBind) ParseEndpoint(text string) (conn.Endpoint, error) {
@@ -183,10 +184,13 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 		}
 		pins[virt.ip], peers[virt.ip] = true, p
 	}
-	if b.key != [32]byte(key) {
+	keyChanged := b.key != [32]byte(key)
+	if keyChanged {
 		b.key, b.seq, b.window = [32]byte(key), 0, replayWindow{}
 	}
 	b.server, b.peers, b.direct, b.legacy, b.nextRegister = server, peers, direct, legacy, 0
+	diagLogf("I", "relay", "configured server=%s peers=%d direct=%d legacy=%d keyRotated=%t",
+		server.DstToString(), len(peers), len(direct), len(legacy), keyChanged)
 	return pins, nil
 }
 
@@ -234,7 +238,25 @@ func (b *relayBind) sendRelay(dst uint32, packet []byte) error {
 		return nil
 	}
 	b.seq++
-	return b.Bind.Send([][]byte{sealRelay(b.key[:], false, b.ip, dst, b.seq, packet)}, b.server)
+	err := b.Bind.Send([][]byte{sealRelay(b.key[:], false, b.ip, dst, b.seq, packet)}, b.server)
+	if err != nil {
+		if b.metrics != nil {
+			b.metrics.relaySendErr.Add(1)
+			if b.metrics.rlRelaySend.allow(time.Second) {
+				diagLogf("W", "relay", "send to %s dst=%s failed: %v", b.server.DstToString(), formatIPv4(dst), err)
+			}
+		}
+		return err
+	}
+	if b.metrics != nil {
+		if dst == 0 && len(packet) == 0 {
+			b.metrics.relayRegSent.Add(1)
+		} else if len(packet) > 0 {
+			b.metrics.relayTxPkts.Add(1)
+			b.metrics.relayTxBytes.Add(uint64(len(packet)))
+		}
+	}
+	return nil
 }
 
 func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
@@ -256,7 +278,18 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return nil
 	}
 	if p.direct != nil && beforeDeadline(now, p.proof.provedUntil) {
-		return b.Bind.Send(bufs, p.direct)
+		err := b.Bind.Send(bufs, p.direct)
+		if b.metrics != nil {
+			if err != nil {
+				b.metrics.directSendErr.Add(1)
+				if b.metrics.rlDirectSend.allow(time.Second) {
+					diagLogf("W", "relay", "direct send to %s (%s) failed: %v", formatIPv4(peer.ip), p.direct.DstToString(), err)
+				}
+			} else {
+				b.metrics.directTxPkts.Add(uint64(len(bufs)))
+			}
+		}
+		return err
 	}
 	for _, packet := range bufs {
 		if wireguardPacket(packet) {
@@ -273,11 +306,16 @@ func (b *relayBind) tick(now time.Duration) {
 		return
 	}
 	if now >= b.nextRegister {
-		_ = b.sendRelay(0, nil)
+		if err := b.sendRelay(0, nil); err == nil {
+			diagLogf("D", "relay", "register sent to %s", b.server.DstToString())
+		}
 		b.nextRegister = now + 5*time.Second
 	}
 	for _, p := range b.direct {
 		nonce := p.proof.challenge(now)
+		if b.metrics != nil {
+			b.metrics.directProofSent.Add(1)
+		}
 		_ = b.Bind.Send([][]byte{append([]byte{1}, nonce[:]...)}, p.direct)
 	}
 }
@@ -298,18 +336,47 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 	if b.server != nil && addr == b.server.DstToString() {
 		if len(frame) < relayHeader || len(frame) > relayHeader+maxWG || binary.BigEndian.Uint32(frame[4:]) != b.ip ||
 			!hmac.Equal(frame[16:32], relayTag(b.key[:], true, frame)) {
+			if b.metrics != nil {
+				b.metrics.relayDropAuth.Add(1)
+				if b.metrics.rlRelayAuth.allow(time.Second) {
+					diagLogf("W", "relay", "dropped invalid/unauthenticated frame len=%d from %s (total=%d)", len(frame), addr, b.metrics.relayDropAuth.Load())
+				}
+			}
 			return 0, nil
 		}
 		src, seq := binary.BigEndian.Uint32(frame), binary.BigEndian.Uint64(frame[8:])
 		if src == 0 && len(frame) == relayHeader {
+			if b.metrics != nil {
+				b.metrics.relayKeepalive.Add(1)
+			}
+			diagLogf("D", "relay", "keepalive challenge seq=%d from %s", seq, addr)
 			_ = b.Bind.Send([][]byte{sealRelay(b.key[:], false, b.ip, b.ip, seq, nil)}, b.server)
-		} else if p := b.peers[src]; p != nil && wireguardPacket(frame[relayHeader:]) && b.window.accept(seq) {
+		} else if p := b.peers[src]; p != nil && wireguardPacket(frame[relayHeader:]) {
+			if !b.window.accept(seq) {
+				if b.metrics != nil {
+					b.metrics.relayDropReplay.Add(1)
+					if b.metrics.rlRelayReplay.allow(time.Second) {
+						diagLogf("W", "relay", "dropped replay frame src=%s seq=%d high=%d (total=%d)",
+							formatIPv4(src), seq, b.window.high, b.metrics.relayDropReplay.Load())
+					}
+				}
+				return 0, nil
+			}
+			if b.metrics != nil {
+				b.metrics.relayRxPkts.Add(1)
+				b.metrics.relayRxBytes.Add(uint64(len(frame) - relayHeader))
+			}
 			return copy(frame, frame[relayHeader:]), p.endpoint
+		} else if b.metrics != nil {
+			b.metrics.relayDropUnknown.Add(1)
 		}
 		return 0, nil
 	}
 	if p := b.direct[addr]; p != nil {
 		if wireguardPacket(frame) {
+			if b.metrics != nil {
+				b.metrics.directRxPkts.Add(1)
+			}
 			return len(frame), p.endpoint
 		}
 		if len(frame) == 17 {
@@ -320,7 +387,14 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 				_ = b.Bind.Send([][]byte{frame}, p.direct)
 			case 2:
 				if hmac.Equal(frame[1:], directProof(p.shared, b.ip, p.endpoint.ip, p.proof.nonce[:])) {
+					wasProved := beforeDeadline(now, p.proof.provedUntil)
 					p.proof.response(now, p.proof.nonce[:])
+					if b.metrics != nil {
+						b.metrics.directProofResp.Add(1)
+					}
+					if !wasProved && beforeDeadline(now, p.proof.provedUntil) {
+						diagLogf("I", "relay", "direct path proved peer=%s ep=%s", formatIPv4(p.endpoint.ip), addr)
+					}
 				}
 			}
 		}
@@ -329,6 +403,9 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 	// Legacy peers use WireGuard's native datagram sizes and validation.
 	if b.legacy[addr] {
 		return len(frame), ep
+	}
+	if b.metrics != nil {
+		b.metrics.relayDropUnknown.Add(1)
 	}
 	return 0, nil
 }

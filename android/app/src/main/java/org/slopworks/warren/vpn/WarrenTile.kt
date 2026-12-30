@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import org.slopworks.warren.MainActivity
 import org.slopworks.warren.R
 import org.slopworks.warren.agent.ProfileStore
+import org.slopworks.warren.diag.DiagnosticsLog
 
 internal enum class TileToggleAction { CONNECT, DISCONNECT }
 
@@ -38,7 +39,11 @@ internal class WarrenTile : TileService() {
     override fun onClick() { if (isLocked) unlockAndRun(::toggle) else toggle() }
 
     private fun toggle() {
-        when (tileToggleActionFor(WarrenVpnService.status.value.phase)) {
+        DiagnosticsLog.init(this)
+        val phase = WarrenVpnService.status.value.phase
+        val action = tileToggleActionFor(phase)
+        DiagnosticsLog.i("Tile") { "clicked phase=$phase action=$action" }
+        when (action) {
             TileToggleAction.DISCONNECT -> {
                 WarrenVpnService.disconnect(this)
                 render(WarrenVpnService.status.value.phase)

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Application
 import android.app.StatusBarManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -22,9 +23,11 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.SideEffect
+import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,8 +41,14 @@ import org.slopworks.warren.agent.Enrollment
 import org.slopworks.warren.agent.PendingEnrollment
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
+import org.slopworks.warren.diag.DiagnosticsError
+import org.slopworks.warren.diag.DiagnosticsLog
+import org.slopworks.warren.diag.SystemTelemetry
 import org.slopworks.warren.ui.WarrenAction
 import org.slopworks.warren.ui.WarrenApp
+import org.slopworks.warren.ui.WarrenDiagnostics
+import org.slopworks.warren.ui.WarrenDiagnosticsAction
+import org.slopworks.warren.ui.WarrenDiagnosticsError
 import org.slopworks.warren.ui.WarrenError
 import org.slopworks.warren.ui.WarrenRoutes
 import org.slopworks.warren.ui.WarrenUiState
@@ -89,6 +98,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagnosticsLog.init(this)
         enableEdgeToEdge()
         setContent {
             val screen = model.screen.collectAsStateWithLifecycle().value
@@ -96,6 +106,7 @@ class MainActivity : ComponentActivity() {
             val acceptExternalRoutes = ConnectionPrefs.acceptExternalRoutes.flow(this).collectAsStateWithLifecycle().value
             val acceptDns = ConnectionPrefs.acceptDns.flow(this).collectAsStateWithLifecycle().value
             val updates = model.updates.state.collectAsStateWithLifecycle().value
+            val diagState = DiagnosticsLog.state.collectAsStateWithLifecycle().value
             SideEffect {
                 // The live preview can show a still-valid enrollment token.
                 if (screen.scanner) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -106,6 +117,17 @@ class MainActivity : ComponentActivity() {
                 onAction = ::onAction,
                 updates = updates,
                 onUpdateAction = ::onUpdateAction,
+                diagnostics = WarrenDiagnostics(
+                    enabled = diagState.enabled,
+                    logBytes = diagState.logBytes,
+                    busy = diagState.busy,
+                    error = when (diagState.error) {
+                        DiagnosticsError.EXPORT_FAILED -> WarrenDiagnosticsError.EXPORT_FAILED
+                        DiagnosticsError.NO_SHARE_APP -> WarrenDiagnosticsError.NO_SHARE_APP
+                        null -> null
+                    },
+                ),
+                onDiagnosticsAction = ::onDiagnosticsAction,
                 cameraPreview = {
                     if (screen.scanner) {
                         ScanPreview(
@@ -124,17 +146,20 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         model.updates.setNotificationsEnabled(updateNotificationsEnabled())
+        DiagnosticsLog.refreshSize()
     }
 
     private fun onAction(action: WarrenAction) {
         when (action) {
             WarrenAction.CONNECT -> {
                 if (!model.screen.value.canConnect) return
+                DiagnosticsLog.i("UI") { "user tapped Connect" }
                 model.error(null)
                 val request = VpnService.prepare(this)
                 if (request == null) connect() else vpnConsent.launch(request)
             }
             WarrenAction.DISCONNECT -> {
+                DiagnosticsLog.i("UI") { "user tapped Disconnect" }
                 model.error(null)
                 if (runCatching { WarrenVpnService.disconnect(this) }.isFailure) model.error(WarrenError.VPN_FAILED)
             }
@@ -159,6 +184,41 @@ class MainActivity : ComponentActivity() {
             WarrenAction.DISABLE_EXTERNAL_ROUTES -> ConnectionPrefs.acceptExternalRoutes.set(this, false)
             WarrenAction.ENABLE_DNS -> ConnectionPrefs.acceptDns.set(this, true)
             WarrenAction.DISABLE_DNS -> ConnectionPrefs.acceptDns.set(this, false)
+        }
+    }
+
+    private fun onDiagnosticsAction(action: WarrenDiagnosticsAction) {
+        when (action) {
+            is WarrenDiagnosticsAction.SetEnabled -> DiagnosticsLog.setEnabled(this, action.enabled)
+            WarrenDiagnosticsAction.Clear -> model.clearDiagnostics()
+            WarrenDiagnosticsAction.Share -> shareDiagnostics()
+        }
+    }
+
+    private fun shareDiagnostics() {
+        lifecycleScope.launch {
+            val file = DiagnosticsLog.exportReport(this@MainActivity) ?: return@launch
+            val uri = runCatching {
+                FileProvider.getUriForFile(this@MainActivity, "$packageName.diagnostics", file)
+            }.getOrElse {
+                DiagnosticsLog.setError(DiagnosticsError.EXPORT_FAILED)
+                return@launch
+            }
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, file.name)
+                clipData = ClipData.newUri(contentResolver, file.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(share, getString(R.string.warren_ui_diagnostics_share)).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                startActivity(chooser)
+            } catch (_: ActivityNotFoundException) {
+                DiagnosticsLog.setError(DiagnosticsError.NO_SHARE_APP)
+            }
         }
     }
 
@@ -292,6 +352,7 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) { runCatching { store.enrollmentState() } }
             val (profile, pending) = loaded.getOrNull() ?: (null to false)
+            SystemTelemetry.updateProfile(profile)
             update {
                 copy(profile = profile, busy = pending, pending = pending, replacing = pending && profile != null,
                     error = if (loaded.isFailure) WarrenError.ENROLLMENT_FAILED else null)
@@ -305,6 +366,10 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
 
     internal fun update(change: Screen.() -> Screen) { screen.value = screen.value.change() }
     internal fun error(value: WarrenError?) = update { copy(error = value) }
+
+    internal fun clearDiagnostics() {
+        viewModelScope.launch { DiagnosticsLog.clear(application) }
+    }
 
     internal fun replaceProfile() {
         if (screen.value.canConnect) update { copy(replacing = true, error = null) }
@@ -376,6 +441,7 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
             pending = transaction
             val profile = AgentClient.enroll(transaction)
             WarrenVpnService.replaceProfile(store, transaction, profile)
+            SystemTelemetry.updateProfile(profile)
             update { copy(profile = profile, busy = false, pending = false, replacing = false, error = null) }
         } catch (e: CancellationException) {
             throw e

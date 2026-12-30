@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.slopworks.warren.BuildConfig
+import org.slopworks.warren.diag.DiagnosticsLog
 import org.slopworks.warren.vpn.WireGuard
 import java.io.BufferedInputStream
 import java.io.IOException
@@ -50,9 +51,12 @@ internal object AgentClient {
     }
 
     suspend fun enroll(pending: PendingEnrollment): Profile = runInterruptible(Dispatchers.IO) {
+        val startNanos = System.nanoTime()
+        val host = URI(pending.server).host
+        DiagnosticsLog.i("AgentClient") { "enroll POST http://$host:80/agent/v1/register-resumable" }
         try {
             val request = pending.request
-            val conn = URL("http", URI(pending.server).host, 80, "/agent/v1/register-resumable")
+            val conn = URL("http", host, 80, "/agent/v1/register-resumable")
                 .openConnection(Proxy.NO_PROXY) as HttpURLConnection
             val reply = try {
                 conn.instanceFollowRedirects = false
@@ -69,6 +73,8 @@ internal object AgentClient {
             } finally {
                 conn.disconnect()
             }
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+            DiagnosticsLog.i("AgentClient") { "enroll reply status=${reply.status} bodyBytes=${reply.body.length} elapsedMs=$elapsedMs" }
             if (reply.status in setOf(404, 308)) throw AgentException(AgentFailure.SERVER_UPGRADE)
             if (reply.status in setOf(403, 409, 410)) throw AgentException(AgentFailure.TOKEN)
             if (reply.status != 200) throw AgentException(AgentFailure.PROTOCOL)
@@ -76,10 +82,13 @@ internal object AgentClient {
             if (!Registration.verifyReceipt(pending.token, request, fields)) throw AgentException(AgentFailure.PROTOCOL)
             Profile(pending.server, pending.privateKey, AgentConfig.parse(fields))
         } catch (e: AgentException) {
+            DiagnosticsLog.w("AgentClient") { "enroll failed: ${e.failure}" }
             throw e
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            DiagnosticsLog.w("AgentClient", e) { "enroll network error" }
             throw AgentException(AgentFailure.NETWORK)
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            DiagnosticsLog.w("AgentClient", e) { "enroll protocol error" }
             throw AgentException(AgentFailure.PROTOCOL)
         }
     }
@@ -121,7 +130,8 @@ internal object AgentClient {
         while (true) {
             try {
                 return exchange(config, path, wait = 0)
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                DiagnosticsLog.w("AgentClient", e) { "routePage $path failed; retrying in ${backoff}ms" }
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5000L)
             }
@@ -137,12 +147,14 @@ internal object AgentClient {
         val socket = Socket(Proxy.NO_PROXY)
         continuation.invokeOnCancellation { runCatching { socket.close() } }
         Dispatchers.IO.asExecutor().execute {
+            val startNanos = System.nanoTime()
             try {
                 val response = socket.use {
                     val readTimeoutMs = (wait + readMarginSecs).coerceAtLeast(1) * 1000L
                     it.soTimeout = readTimeoutMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     it.bind(InetSocketAddress(config.address.ip.inet(), 0))
                     it.connect(InetSocketAddress(Ipv4.parse(config.control.host).inet(), config.control.port), CONTROL_CONNECT_TIMEOUT_MS)
+                    val connectMs = (System.nanoTime() - startNanos) / 1_000_000L
                     val deadlineNanos = System.nanoTime() + readTimeoutMs * 1_000_000L
                     it.getOutputStream().write("GET $path HTTP/1.0\r\nHost: ${config.control}\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     val input = BufferedInputStream(it.getInputStream())
@@ -150,7 +162,10 @@ internal object AgentClient {
                     val status = input.line().split(' ').getOrNull(1)?.toIntOrNull()
                         ?: throw AgentException(AgentFailure.PROTOCOL)
                     // Recognize revocation immediately on the status line.
-                    if (status == 403) return@use Reply(403, "")
+                    if (status == 403) {
+                        DiagnosticsLog.w("AgentClient") { "control exchange status=403 (revoked) connectMs=$connectMs" }
+                        return@use Reply(403, "")
+                    }
                     it.applyRemainingTimeout(deadlineNanos)
                     var header = input.line()
                     var count = 0
@@ -171,14 +186,20 @@ internal object AgentClient {
                         it.applyRemainingTimeout(deadlineNanos)
                         header = input.line()
                     }
-                    Reply(
-                        status,
-                        if (status == 200) input.readAgentBody(length) { it.applyRemainingTimeout(deadlineNanos) } else "",
-                        routePageHeader,
-                    )
+                    val body = if (status == 200) input.readAgentBody(length) { it.applyRemainingTimeout(deadlineNanos) } else ""
+                    val totalMs = (System.nanoTime() - startNanos) / 1_000_000L
+                    DiagnosticsLog.d("AgentClient") {
+                        "control ${path.substringBefore('?')} status=$status wait=$wait " +
+                            "connectMs=$connectMs totalMs=$totalMs bytes=${body.length}"
+                    }
+                    Reply(status, body, routePageHeader)
                 }
                 continuation.resume(response)
             } catch (e: Exception) {
+                val totalMs = (System.nanoTime() - startNanos) / 1_000_000L
+                DiagnosticsLog.w("AgentClient", e) {
+                    "control ${path.substringBefore('?')} failed wait=$wait totalMs=$totalMs target=${config.control}"
+                }
                 continuation.resumeWithException(e)
             }
         }

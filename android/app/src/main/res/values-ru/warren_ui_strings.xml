@@ -104,4 +104,17 @@
     <string name="warren_ui_updates_channel_notification">Обновления приложения</string>
     <string name="warren_ui_updates_notification_update">Обновить</string>
     <string name="warren_ui_updates_skip">Пропустить</string>
+    <string name="warren_ui_diagnostics">Диагностика</string>
+    <string name="warren_ui_diagnostics_active_row">Диагностика · Вкл.</string>
+    <string name="warren_ui_diagnostics_verbose">Подробное логирование</string>
+    <string name="warren_ui_diagnostics_verbose_detail">Записывает рукопожатия WireGuard, ретранслятор, DNS, смены сети и метрики. Приватные ключи и секреты не сохраняются.</string>
+    <string name="warren_ui_diagnostics_recording">Идёт запись логов</string>
+    <string name="warren_ui_diagnostics_idle">Логирование выключено</string>
+    <string name="warren_ui_diagnostics_size">Размер логов: %1$s</string>
+    <string name="warren_ui_diagnostics_empty">Логи пока не записаны</string>
+    <string name="warren_ui_diagnostics_storage_note">Логи хранятся на устройстве в кольцевом буфере (до 8 МБ) и дублируются в logcat, пока запись включена.</string>
+    <string name="warren_ui_diagnostics_share">Поделиться логами</string>
+    <string name="warren_ui_diagnostics_clear">Очистить логи</string>
+    <string name="warren_ui_diagnostics_error_export">Не удалось подготовить файл с логами. Попробуйте ещё раз.</string>
+    <string name="warren_ui_diagnostics_error_no_app">Не найдено приложение для отправки файла с логами.</string>
 </resources>

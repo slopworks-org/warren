@@ -13,5 +13,8 @@ internal object WireGuard {
     external fun setDns(config: String): Boolean
     external fun dnsSockets(): IntArray
     external fun directPaths(): String
+    external fun setDebugLogging(enabled: Boolean)
+    external fun drainLogs(): ByteArray?
+    external fun metricsSnapshot(): ByteArray?
     external fun close()
 }

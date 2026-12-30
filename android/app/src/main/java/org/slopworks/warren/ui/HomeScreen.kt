@@ -38,8 +38,10 @@ private enum class ConnectionSheet { ACTIONS, DETAILS }
 internal fun HomeScreen(
     state: WarrenUiState.Home,
     onAction: (WarrenAction) -> Unit,
+    diagnosticsEnabled: Boolean,
     onRoutes: () -> Unit,
     onUpdates: () -> Unit,
+    onDiagnostics: () -> Unit,
 ) {
     var sheet by rememberSaveable { mutableStateOf<ConnectionSheet?>(null) }
     var confirmReplacement by rememberSaveable { mutableStateOf(false) }
@@ -92,6 +94,16 @@ internal fun HomeScreen(
                     closeSheet()
                     onAction(WarrenAction.ADD_TILE)
                 }
+            }
+            ActionRow(
+                R.drawable.warren_ui_diagnostics,
+                stringResource(
+                    if (diagnosticsEnabled) R.string.warren_ui_diagnostics_active_row
+                    else R.string.warren_ui_diagnostics,
+                ),
+            ) {
+                closeSheet()
+                onDiagnostics()
             }
             ActionRow(R.drawable.warren_ui_download, stringResource(R.string.warren_ui_updates)) {
                 closeSheet()
