@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Prefix
+import org.slopworks.warren.diag.DiagnosticsLog
+import org.slopworks.warren.diag.SystemTelemetry
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -121,9 +123,16 @@ internal class UnderlayTracker<N : Any>(
         if (next == previous) return
         observed = next
         onDnsServers(next?.dnsServers.orEmpty())
-        if (next != null && previous != null && (previous.sameTransportAs(next) ||
-                (next.transport == previous.transport && next.network == previous.network && next.links.onlyAddsIpv6To(previous.links)))
-        ) return
+        if (next != null && previous != null) {
+            if (previous.sameTransportAs(next)) {
+                DiagnosticsLog.d("Underlay") { "dns-only update on net=${next.network} dns=${next.dnsServers.map { it.hostAddress }}" }
+                return
+            }
+            if (next.transport == previous.transport && next.network == previous.network && next.links.onlyAddsIpv6To(previous.links)) {
+                DiagnosticsLog.i("Underlay") { "suppressed tunnel restart for IPv6-only addition on net=${next.network}" }
+                return
+            }
+        }
         publish(next)
     }
 }
@@ -135,10 +144,22 @@ internal fun ConnectivityManager.underlays(onDnsServers: (List<InetAddress>) -> 
         .build()
     val tracker = UnderlayTracker<Network>(onDnsServers = onDnsServers) { trySend(it) }
     val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = tracker.available(network)
-        override fun onLost(network: Network) = tracker.lost(network)
+        override fun onAvailable(network: Network) {
+            DiagnosticsLog.i("Underlay") { "onAvailable net=$network" }
+            tracker.available(network)
+        }
+
+        override fun onLost(network: Network) {
+            DiagnosticsLog.i("Underlay") { "onLost net=$network" }
+            tracker.lost(network)
+        }
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            DiagnosticsLog.w("Underlay") { "onBlockedStatusChanged net=$network blocked=$blocked" }
+        }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            DiagnosticsLog.d("Underlay") { "onCapabilitiesChanged net=$network ${SystemTelemetry.formatCapabilities(caps)}" }
             tracker.capabilities(network, when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WIFI
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.ETHERNET
@@ -147,6 +168,7 @@ internal fun ConnectivityManager.underlays(onDnsServers: (List<InetAddress>) -> 
         }
 
         override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            DiagnosticsLog.d("Underlay") { "onLinkPropertiesChanged net=$network ${SystemTelemetry.formatLinkProperties(lp)}" }
             tracker.properties(
                 network,
                 UnderlayLinks(lp.interfaceName, lp.linkAddresses.map { it.address to it.prefixLength }.toSet(),

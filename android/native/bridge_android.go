@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -17,16 +18,12 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-// The VPN service serializes these calls. Only WireGuard's device and packet
-// path workers access the engine concurrently.
-var tunnel *engine
-
-func okInt(ok bool) C.int {
-	if ok {
-		return 1
-	}
-	return 0
-}
+// The VPN service serializes tunnel lifecycle calls; tunnelMu also guards
+// asynchronous diagnostic snapshots against concurrent open/close.
+var (
+	tunnelMu sync.RWMutex
+	tunnel   *engine
+)
 
 //export warrenKeyPair
 func warrenKeyPair() *C.char {
@@ -49,16 +46,21 @@ func elapsedRealtime() time.Duration {
 
 //export warrenOpen
 func warrenOpen(fd C.int, local, control C.uint32_t, port C.uint16_t) C.int {
+	tunnelMu.Lock()
+	defer tunnelMu.Unlock()
 	if tunnel != nil {
+		diagLogf("E", "bridge", "warrenOpen rejected: tunnel already open")
 		unix.Close(int(fd))
 		return 0
 	}
 	in, _, err := tun.CreateUnmonitoredTUNFromFD(int(fd))
 	if err != nil {
+		diagLogf("E", "bridge", "CreateUnmonitoredTUNFromFD(fd=%d) failed: %v", int(fd), err)
 		unix.Close(int(fd))
 		return 0
 	}
 	if tunnel, err = newEngine(in, uint32(local), uint32(control), uint16(port), elapsedRealtime); err != nil {
+		diagLogf("E", "bridge", "newEngine failed: %v", err)
 		return 0
 	}
 	tunnel.work.Add(1)
@@ -111,17 +113,38 @@ func warrenLanPort() C.int {
 
 //export warrenSetHub
 func warrenSetHub(config *C.char) C.int {
-	return okInt(tunnel != nil && tunnel.hub.IpcSet(C.GoString(config)) == nil)
+	if tunnel == nil {
+		return 0
+	}
+	if err := tunnel.hub.IpcSet(C.GoString(config)); err != nil {
+		diagLogf("E", "bridge", "warrenSetHub failed: %v", err)
+		return 0
+	}
+	return 1
 }
 
 //export warrenSetLAN
 func warrenSetLAN(config, ips, relay *C.char, deadline C.int64_t) C.int {
-	return okInt(tunnel != nil && tunnel.configurePeers(C.GoString(config), C.GoString(ips), C.GoString(relay), time.Duration(deadline)) == nil)
+	if tunnel == nil {
+		return 0
+	}
+	if err := tunnel.configurePeers(C.GoString(config), C.GoString(ips), C.GoString(relay), time.Duration(deadline)); err != nil {
+		diagLogf("E", "bridge", "warrenSetLAN failed: %v", err)
+		return 0
+	}
+	return 1
 }
 
 //export warrenSetDNS
 func warrenSetDNS(config *C.char) C.int {
-	return okInt(tunnel != nil && tunnel.dns.configure(C.GoString(config)) == nil)
+	if tunnel == nil {
+		return 0
+	}
+	if err := tunnel.dns.configure(C.GoString(config)); err != nil {
+		diagLogf("E", "bridge", "warrenSetDNS failed: %v", err)
+		return 0
+	}
+	return 1
 }
 
 //export warrenDNSSocket
@@ -143,8 +166,27 @@ func warrenDirectPaths() *C.char {
 	return C.CString(tunnel.paths())
 }
 
+//export warrenSetDebugLogging
+func warrenSetDebugLogging(enabled C.int) {
+	setDebugLogging(enabled != 0)
+}
+
+//export warrenDrainLogs
+func warrenDrainLogs() *C.char {
+	return C.CString(drainNativeLogs())
+}
+
+//export warrenMetricsSnapshot
+func warrenMetricsSnapshot() *C.char {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
+	return C.CString(tunnel.metricsSnapshot(time.Now()))
+}
+
 //export warrenClose
 func warrenClose() {
+	tunnelMu.Lock()
+	defer tunnelMu.Unlock()
 	if tunnel != nil {
 		tunnel.close()
 		tunnel = nil

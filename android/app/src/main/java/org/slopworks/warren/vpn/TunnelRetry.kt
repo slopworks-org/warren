@@ -3,6 +3,7 @@ package org.slopworks.warren.vpn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import org.slopworks.warren.diag.DiagnosticsLog
 
 internal suspend fun retryTunnel(
     desired: () -> Boolean,
@@ -20,13 +21,18 @@ internal suspend fun retryTunnel(
             false
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             if (!canRetry()) return
-            if (shouldResetBackoff()) backoff = 1000L
+            val reset = shouldResetBackoff()
+            if (reset) backoff = 1000L
+            DiagnosticsLog.w("Retry", e) { "tunnel attempt failed; backoff=${backoff}ms reset=$reset" }
             true
         }
         if (!desired()) return
-        if (failed && hasAlternative()) continue
+        if (failed && hasAlternative()) {
+            DiagnosticsLog.i("Retry") { "failing over immediately to alternative hub endpoint" }
+            continue
+        }
         wait(backoff)
         if (failed) backoff = (backoff * 2).coerceAtMost(30_000)
     }

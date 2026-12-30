@@ -26,6 +26,8 @@ import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import org.slopworks.warren.agent.RelayConfig
+import org.slopworks.warren.diag.DiagnosticsLog
+import org.slopworks.warren.diag.SystemTelemetry
 import java.io.IOException
 import java.net.InetAddress
 
@@ -145,6 +147,7 @@ internal class TunnelSession(
             var pendingConfig = InterfaceConfig()
             while (currentCoroutineContext().isActive) {
                 val profile = store.activeProfile() ?: return@withContext
+                SystemTelemetry.updateProfile(profile)
                 val installedRoutes = if (acceptExternalRoutes.value) pendingConfig.externalRoutes else emptySet()
                 val installedDns = if (acceptDns.value) pendingConfig.osDns else OsDnsConfig()
                 pendingConfig = runSingleInterface(
@@ -169,9 +172,16 @@ internal class TunnelSession(
         val ip = profile.config.address.ip
         var installed = profile.config
         val relaySession = java.util.UUID.randomUUID().toString().replace("-", "")
+        val chosenMtu = tunnelMtu(underlay)
+        DiagnosticsLog.i("Tunnel") {
+            "establishing interface addr=${profile.config.address} mtu=$chosenMtu(link=${underlay.links.mtu}) " +
+                "transport=${underlay.transport} iface=${underlay.links.interfaceName} " +
+                "hubRoutes=${profile.config.hub.allowed.size} extRoutes=${installedExternalRoutes.size} " +
+                "osDns=${installedDns.enabled}(search=${installedDns.searchDomain ?: "-"})"
+        }
         val builder = service.Builder()
             .setSession("Warren")
-            .setMtu(tunnelMtu(underlay))
+            .setMtu(chosenMtu)
             .addAddress(ip.inet(), profile.config.address.bits)
             .allowFamily(OsConstants.AF_INET6)
             .setConfigureIntent(pending)
@@ -183,7 +193,9 @@ internal class TunnelSession(
             installedDns.searchDomain?.let(builder::addSearchDomain)
         }
         val fd = checkNotNull(builder.establish()) { "VPN permission is unavailable" }.detachFd()
+        DiagnosticsLog.syncNative()
         check(WireGuard.open(fd, ip.bits, Ipv4.parse(installed.control.host).bits, installed.control.port))
+        DiagnosticsLog.i("Tunnel") { "native engine opened fd=$fd local=$ip control=${installed.control}" }
         var rebuildConfig: InterfaceConfig? = null
         var reachedConnected = false
         try {
@@ -191,6 +203,9 @@ internal class TunnelSession(
             var appliedDnsWire = ""
             fun applyDns(wire: String) {
                 if (wire != appliedDnsWire) {
+                    DiagnosticsLog.d("Tunnel") {
+                        "applying native DNS config enabled=${wire.contains("enabled=1")} lines=${wire.count { it == '\n' }}"
+                    }
                     check(WireGuard.setDns(wire))
                     appliedDnsWire = wire
                 }
@@ -198,8 +213,9 @@ internal class TunnelSession(
             applyDns(nativeDnsConfig(installed.control.host, installed.hub.allowed, initialDns,
                 installedDns.enabled, underlayDns.value, initialExternalCidrs, underlay.links.interfaceName))
             var hubSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
-            installHub(hubSpec.toUapi(replacePeers = true), endpoints)
+            installHub(hubSpec, replacePeers = true, endpoints = endpoints)
             val port = WireGuard.lanPort().also { check(it in 1..65535) }
+            DiagnosticsLog.i("Tunnel") { "lan listen_port=$port" }
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
             fun clearLan() = check(WireGuard.setLan(emptyLan, "", 0, ""))
             fun scheduleRebuild(subnets: Set<Prefix>, osDns: OsDnsConfig, cfg: AgentConfig? = null) {
@@ -239,16 +255,28 @@ internal class TunnelSession(
                                 val (updated, nextDeadline) = try {
                                     val reply = AgentClient.poll(profile.config, wait, underlay.lan, port,
                                         relaySession, readMarginSecs = readMargin, onForbidden = ::revoke)
-                                    val renewed = poll.renewedDeadline(requestNanos, SystemClock.elapsedRealtimeNanos())
+                                    val elapsedMs = SystemClock.elapsedRealtime() - before
+                                    val nowNanos = SystemClock.elapsedRealtimeNanos()
+                                    val renewed = poll.renewedDeadline(requestNanos, nowNanos)
                                         ?: run { lanDeadline = 0L; throw IOException("Control reply exceeded lease") }
+                                    DiagnosticsLog.d("Tunnel") {
+                                        "poll ok updated=${updatedLabel(reply)} wait=$wait elapsedMs=$elapsedMs " +
+                                            "leaseMs=${(renewed - nowNanos) / 1_000_000L}"
+                                    }
                                     reply to renewed
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: IOException) {
                                     if (e is AgentException && e.failure == AgentFailure.REVOKED) throw e
                                     failures++
-                                    when (decidePollFailure(first, failures, endpoints.hasAlternative(),
-                                        e is AgentException, SystemClock.elapsedRealtimeNanos(), lanDeadline)) {
+                                    val nowNanos = SystemClock.elapsedRealtimeNanos()
+                                    val action = decidePollFailure(first, failures, endpoints.hasAlternative(),
+                                        e is AgentException, nowNanos, lanDeadline)
+                                    DiagnosticsLog.w("Tunnel", e) {
+                                        "poll failed first=$first failures=$failures action=$action " +
+                                            "hasAlt=${endpoints.hasAlternative()} leaseRemMs=${(lanDeadline - nowNanos) / 1_000_000L}"
+                                    }
+                                    when (action) {
                                         PollFailureAction.RETRY_SILENTLY -> { delay(1000L); continue }
                                         PollFailureAction.RETRY_RECOVERING -> {
                                             resetToRecovering()
@@ -277,7 +305,15 @@ internal class TunnelSession(
                                 val baseChanged = updated != null && (updated.address != installed.address ||
                                     updated.hub.allowed != installed.hub.allowed || updated.control != installed.control)
                                 if (baseChanged || installedExternalRoutes != activeSubnets || installedDns != nextOsDns) {
-                                    if (updated != null) store.saveConfig(profile)
+                                    DiagnosticsLog.i("Tunnel") {
+                                        "scheduling interface rebuild baseChanged=$baseChanged " +
+                                            "extRoutesChanged=${installedExternalRoutes != activeSubnets} " +
+                                            "osDnsChanged=${installedDns != nextOsDns}"
+                                    }
+                                    if (updated != null) {
+                                        store.saveConfig(profile)
+                                        SystemTelemetry.updateProfile(profile)
+                                    }
                                     scheduleRebuild(activeSubnets, nextOsDns, profile.config)
                                     return@launch
                                 }
@@ -307,10 +343,11 @@ internal class TunnelSession(
                                 latestDns = dnsSnapshot
                                 if (updated != null) {
                                     store.saveConfig(profile)
+                                    SystemTelemetry.updateProfile(profile)
                                     val candidate = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
                                     if (candidate != hubSpec) {
                                         val replace = candidate.needsPeerReplacement(hubSpec)
-                                        installHub(candidate.toUapi(replacePeers = replace), endpoints)
+                                        installHub(candidate, replacePeers = replace, endpoints = endpoints)
                                         if (replace) first = true
                                         hubSpec = candidate
                                     }
@@ -331,6 +368,7 @@ internal class TunnelSession(
                                 val resolved = cfg.resolveExternalRoutes(accept, underlay.lan)
                                 val nextActive = resolved.activeSubnets()
                                 if (installedExternalRoutes != nextActive) {
+                                    DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptExternalRoutes=$accept" }
                                     scheduleRebuild(nextActive, cfg.desiredOsDns(acceptDns.value), cfg)
                                     pollJob.cancel()
                                 } else if (resolved != latestResolved) {
@@ -352,6 +390,7 @@ internal class TunnelSession(
                                 }
                                 val nextOsDns = cfg.desiredOsDns(accept)
                                 if (installedDns != nextOsDns) {
+                                    DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptDns=$accept" }
                                     val activeSubnets = cfg.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan).activeSubnets()
                                     scheduleRebuild(activeSubnets, nextOsDns, cfg)
                                     pollJob.cancel()
@@ -384,7 +423,13 @@ internal class TunnelSession(
                 }
             }
         } finally {
+            if (DiagnosticsLog.isEnabled) {
+                DiagnosticsLog.drainNativeLogsBlocking()
+            }
             WireGuard.close()
+            if (DiagnosticsLog.isEnabled) {
+                DiagnosticsLog.drainNativeLogsBlocking()
+            }
         }
         if (rebuildConfig != null && reachedConnected) publish(VpnStatus(Phase.RECOVERING))
         return rebuildConfig
@@ -395,27 +440,41 @@ internal class TunnelSession(
     }
 
     private fun bindSockets(underlay: Underlay) {
-        fun protectAndBind(fd: Int) {
-            check(service.protect(fd))
+        fun protectAndBind(label: String, fd: Int) {
+            check(service.protect(fd)) { "VpnService.protect failed for $label (fd=$fd)" }
             ParcelFileDescriptor.fromFd(fd).use { underlay.network.bindSocket(it.fileDescriptor) }
+            DiagnosticsLog.d("Tunnel") { "bound socket $label fd=$fd to net=${underlay.network}" }
         }
         for (mesh in listOf(false, true)) for (ipv6 in listOf(false, true)) {
+            val label = "${if (mesh) "mesh" else "hub"}-${if (ipv6) "v6" else "v4"}"
             val fd = WireGuard.socket(mesh, ipv6)
             if (fd < 0) {
+                DiagnosticsLog.d("Tunnel") { "socket $label unavailable (fd=$fd)" }
                 if (!ipv6) error("WireGuard socket unavailable")
                 continue
             }
-            protectAndBind(fd)
+            protectAndBind(label, fd)
         }
-        WireGuard.dnsSockets().filter { it >= 0 }.forEach(::protectAndBind)
+        WireGuard.dnsSockets().forEachIndexed { idx, fd ->
+            val label = if (idx == 0) "dns-v4" else "dns-v6"
+            if (fd >= 0) protectAndBind(label, fd)
+            else DiagnosticsLog.d("Tunnel") { "socket $label unavailable (fd=$fd)" }
+        }
     }
 
-    private fun installHub(config: String, endpoints: HubEndpoints) {
-        if (!WireGuard.setHub(config)) {
+    private fun installHub(spec: HubPeerSpec, replacePeers: Boolean, endpoints: HubEndpoints) {
+        DiagnosticsLog.i("Tunnel") {
+            "installHub ep=${spec.endpoint} ka=${spec.keepalive}s allowed=${spec.allowed.size} replacePeers=$replacePeers"
+        }
+        if (!WireGuard.setHub(spec.toUapi(replacePeers = replacePeers))) {
+            DiagnosticsLog.e("Tunnel") { "WireGuard rejected hub configuration ep=${spec.endpoint}" }
             endpoints.failed()
             error("WireGuard rejected hub configuration")
         }
     }
+
+    private fun updatedLabel(reply: AgentConfig?): String =
+        if (reply == null) "no(304)" else "yes(v=${reply.version},lan=${reply.lan.size},relayPeers=${reply.relay?.peers?.size ?: 0})"
 }
 
 internal fun directUapi(

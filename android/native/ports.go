@@ -19,6 +19,8 @@ type packetPort struct {
 	once     sync.Once
 	fromPeer func([]byte) bool
 	toPeer   func([]byte) bool
+	onDrop   func()
+	onTxErr  func(error)
 }
 
 func newPort(input tun.Device) *packetPort {
@@ -55,6 +57,9 @@ func (p *packetPort) Write(bufs [][]byte, offset int) (int, error) {
 	for i, buf := range bufs {
 		if p.fromPeer(buf[offset:]) {
 			if _, err := p.tun.Write(bufs[i:i+1], offset); err != nil {
+				if p.onTxErr != nil {
+					p.onTxErr(err)
+				}
 				return i, err
 			}
 		}
@@ -67,6 +72,9 @@ func (p *packetPort) enqueue(packet []byte) {
 	case p.incoming <- packet:
 	default:
 		// Never let backpressure from one path stop the other.
+		if p.onDrop != nil {
+			p.onDrop()
+		}
 	}
 }
 

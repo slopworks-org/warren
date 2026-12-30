@@ -13,29 +13,48 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 
+private enum class AppOverlay { UPDATES, DIAGNOSTICS }
+
 @Composable
 internal fun WarrenApp(
     state: WarrenUiState,
     onAction: (WarrenAction) -> Unit,
     updates: WarrenUpdates,
     onUpdateAction: (WarrenUpdateAction) -> Unit,
+    diagnostics: WarrenDiagnostics,
+    onDiagnosticsAction: (WarrenDiagnosticsAction) -> Unit,
     modifier: Modifier = Modifier,
     cameraPreview: @Composable () -> Unit = {},
 ) {
-    var updatesOpen by rememberSaveable { mutableStateOf(false) }
+    var overlay by rememberSaveable { mutableStateOf<AppOverlay?>(null) }
     LaunchedEffect(state) {
-        if (state is WarrenUiState.Scanner) updatesOpen = false
+        if (state is WarrenUiState.Scanner) overlay = null
     }
-    BackHandler(enabled = updatesOpen && state !is WarrenUiState.Scanner) { updatesOpen = false }
+    BackHandler(enabled = overlay != null && state !is WarrenUiState.Scanner) { overlay = null }
     WarrenTheme {
         Surface(modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                if (updatesOpen && state !is WarrenUiState.Scanner) {
-                    UpdatesScreen(updates, onUpdateAction, onBack = { updatesOpen = false })
+                if (overlay != null && state !is WarrenUiState.Scanner) {
+                    when (overlay) {
+                        AppOverlay.UPDATES -> UpdatesScreen(updates, onUpdateAction, onBack = { overlay = null })
+                        AppOverlay.DIAGNOSTICS -> DiagnosticsScreen(diagnostics, onDiagnosticsAction, onBack = { overlay = null })
+                        null -> Unit
+                    }
                 } else when (state) {
-                    is WarrenUiState.Enrollment -> EnrollmentScreen(state, onAction, onUpdates = { updatesOpen = true })
+                    is WarrenUiState.Enrollment -> EnrollmentScreen(
+                        state,
+                        onAction,
+                        onUpdates = { overlay = AppOverlay.UPDATES },
+                        onDiagnostics = { overlay = AppOverlay.DIAGNOSTICS },
+                    )
                     is WarrenUiState.Scanner -> ScannerScreen(state, onAction, cameraPreview)
-                    is WarrenUiState.Home -> PairedScreens(state, onAction, onUpdates = { updatesOpen = true })
+                    is WarrenUiState.Home -> PairedScreens(
+                        state,
+                        onAction,
+                        diagnosticsEnabled = diagnostics.enabled,
+                        onUpdates = { overlay = AppOverlay.UPDATES },
+                        onDiagnostics = { overlay = AppOverlay.DIAGNOSTICS },
+                    )
                 }
             }
         }
@@ -46,7 +65,9 @@ internal fun WarrenApp(
 private fun PairedScreens(
     state: WarrenUiState.Home,
     onAction: (WarrenAction) -> Unit,
+    diagnosticsEnabled: Boolean,
     onUpdates: () -> Unit,
+    onDiagnostics: () -> Unit,
 ) {
     var routesOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.status) {
@@ -58,6 +79,13 @@ private fun PairedScreens(
     if (showRoutes) {
         RoutesScreen(state.routes, state.acceptExternalRoutes, state.acceptDns, onAction, onBack = { routesOpen = false })
     } else {
-        HomeScreen(state, onAction, onRoutes = { routesOpen = true }, onUpdates = onUpdates)
+        HomeScreen(
+            state,
+            onAction,
+            diagnosticsEnabled = diagnosticsEnabled,
+            onRoutes = { routesOpen = true },
+            onUpdates = onUpdates,
+            onDiagnostics = onDiagnostics,
+        )
     }
 }

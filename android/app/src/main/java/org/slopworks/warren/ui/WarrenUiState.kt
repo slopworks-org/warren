@@ -84,3 +84,19 @@ internal sealed interface WarrenUpdateAction {
     data class SetAutomatic(val enabled: Boolean) : WarrenUpdateAction
     data class SelectChannel(val channel: UpdateChannel) : WarrenUpdateAction
 }
+
+internal enum class WarrenDiagnosticsError { EXPORT_FAILED, NO_SHARE_APP }
+
+@Immutable
+internal data class WarrenDiagnostics(
+    val enabled: Boolean = false,
+    val logBytes: Long = 0L,
+    val busy: Boolean = false,
+    val error: WarrenDiagnosticsError? = null,
+)
+
+internal sealed interface WarrenDiagnosticsAction {
+    data class SetEnabled(val enabled: Boolean) : WarrenDiagnosticsAction
+    data object Share : WarrenDiagnosticsAction
+    data object Clear : WarrenDiagnosticsAction
+}

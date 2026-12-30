@@ -13,6 +13,7 @@ import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.RoutePeer
+import org.slopworks.warren.diag.DiagnosticsLog
 import java.io.IOException
 
 // Run on the session's serial dispatcher. A directory denial fails this scope
@@ -24,7 +25,20 @@ internal suspend fun withLiveRoutes(
     disableForwarding: () -> Unit,
     poll: suspend LiveRoutes.() -> Unit,
 ) = coroutineScope {
-    val publication = RoutePublication(wifi, proven, publish)
+    var lastProven: Set<String>? = null
+    val trackedProven = {
+        val current = proven()
+        if (current != lastProven) {
+            if (lastProven != null) {
+                DiagnosticsLog.i("Routes") { "direct paths changed $lastProven -> $current" }
+            } else if (current.isNotEmpty()) {
+                DiagnosticsLog.i("Routes") { "direct paths initial=$current" }
+            }
+            lastProven = current
+        }
+        current
+    }
+    val publication = RoutePublication(wifi, trackedProven, publish)
     val routes = LiveRoutes(this, publication, publish, disableForwarding)
     val ticker = launch {
         while (true) {
@@ -66,6 +80,7 @@ internal class LiveRoutes(
     }
 
     fun revoke() {
+        DiagnosticsLog.w("Routes") { "device revoked by control server; disabling forwarding" }
         // This also invalidates the native LAN lease. Do it before the scope
         // unwinds and joins its children, then let the denial propagate.
         disableForwarding()
@@ -108,6 +123,7 @@ internal class LiveRoutes(
                         revoke()
                         throw e
                     }
+                    DiagnosticsLog.w("Routes", e) { "routePeers fetch failed; retrying" }
                     null
                 }
                 ensureActive()
