@@ -89,6 +89,11 @@ internal class TunnelControlState(
     }
 
     fun beginDisconnect(): Int = synchronized(lock) { desired = false; ++generation }
+    fun beginDisconnectIfCurrent(expectedGeneration: Int): Int? = synchronized(lock) {
+        if (generation != expectedGeneration) return null
+        desired = false
+        ++generation
+    }
     fun beginRestore(): Int? = synchronized(lock) { if (desired != null) null else ++generation }
     fun pauseForReplacement(): Int = synchronized(lock) { desired = false; ++generation }
     fun isCurrentDesired(expectedGeneration: Int): Boolean = synchronized(lock) { generation == expectedGeneration && desired == true }
@@ -185,9 +190,11 @@ internal class WarrenVpnService : VpnService() {
         if (running?.isActive == true && control.canContinueRestore(runningGeneration)) return START_STICKY
         val current = control.beginRestore() ?: return control.currentConnectGeneration()?.let { startConnect(it, open) } ?: abortStart(startId)
         ownedGeneration = current
-        running?.cancel()
+        val previous = running
+        previous?.cancel()
         runningGeneration = current
         running = scope.launch {
+            previous?.join()
             val wants = withContext(persistence) { runCatching { store.wantsVpn }.getOrDefault(false) }
             if (!wants || !control.canContinueRestore(current) || VpnService.prepare(this@WarrenVpnService) != null) {
                 disallowStart(current, clearDesired = false)
@@ -202,10 +209,12 @@ internal class WarrenVpnService : VpnService() {
     private fun startConnect(current: Int, open: PendingIntent): Int {
         ownedGeneration = current
         if (running?.isActive == true && runningGeneration == current) return START_STICKY
-        running?.cancel()
+        val previous = running
+        previous?.cancel()
         runningGeneration = current
         control.publishIfCurrent(current, VpnStatus(Phase.CONNECTING))
         running = scope.launch {
+            previous?.join()
             if (!control.isCurrentDesired(current)) {
                 disallowStart(current, clearDesired = true)
                 return@launch
@@ -301,7 +310,11 @@ internal class WarrenVpnService : VpnService() {
                                     control.publishIfCurrent(current, VpnStatus(if (attempted) Phase.RECOVERING else Phase.CONNECTING))
                                     attempted = true
                                     try {
-                                        session.run(network, endpoints)
+                                        val active = session.run(network, endpoints)
+                                        if (!active) {
+                                            DiagnosticsLog.i("VpnService") { "no active profile; stopping tunnel" }
+                                            disconnectIfCurrent(current, failed = false)
+                                        }
                                     } catch (e: AgentException) {
                                         if (e.failure == AgentFailure.REVOKED) lastRevoked = true
                                         DiagnosticsLog.w("VpnService", e) { "session ended with AgentFailure.${e.failure}" }
@@ -312,7 +325,7 @@ internal class WarrenVpnService : VpnService() {
                                     val consent = VpnService.prepare(this@WarrenVpnService) == null
                                     if (!consent) {
                                         DiagnosticsLog.w("VpnService") { "retry aborted: VPN consent missing" }
-                                        stopByUser(failed = true)
+                                        disconnectIfCurrent(current, failed = true)
                                     }
                                     consent
                                 },
@@ -333,7 +346,7 @@ internal class WarrenVpnService : VpnService() {
             throw e
         } catch (e: Exception) {
             DiagnosticsLog.e("VpnService", e) { "runTunnel fatal error" }
-            stopByUser(failed = true)
+            disconnectIfCurrent(current, failed = true)
         }
     }
 
@@ -350,6 +363,14 @@ internal class WarrenVpnService : VpnService() {
     }
 
     private fun stopByUser(failed: Boolean = false) = disconnect(this, failed = failed)
+
+    private fun disconnectIfCurrent(expectedGeneration: Int, failed: Boolean = false) {
+        val next = control.beginDisconnectIfCurrent(expectedGeneration) ?: return
+        val app = applicationContext
+        appContext = app
+        controlScope.launch(persistence) { runCatching { ProfileStore(app).wantsVpn = false } }
+        stopTunnel(next, failed)
+    }
 
     private fun stopTunnel(current: Int, failed: Boolean = false) {
         ownedGeneration = current
@@ -433,6 +454,7 @@ internal class WarrenVpnService : VpnService() {
         suspend fun replaceProfile(store: ProfileStore, pending: PendingEnrollment, profile: Profile) {
             TunnelSession.lifetime.replace(
                 pause = {
+                    TunnelSession.warmCache.clear()
                     control.pauseForReplacement()
                     withContext(persistence) { store.pauseForEnrollment(pending) }
                 },
@@ -440,7 +462,10 @@ internal class WarrenVpnService : VpnService() {
                     val current = control.pauseForReplacement()
                     instance?.stopTunnel(current) ?: control.finishStopIfCurrent(current, failed = false)
                 },
-                commit = { withContext(persistence) { store.completeEnrollment(pending, profile) } },
+                commit = {
+                    TunnelSession.warmCache.clear()
+                    withContext(persistence) { store.completeEnrollment(pending, profile) }
+                },
             )
         }
 

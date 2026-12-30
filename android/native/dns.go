@@ -728,7 +728,7 @@ func (r *dnsResolver) writeReply(virtualIP uint32, clientPort uint16, payload []
 	pkt := buildIPv4UDP(uint16(r.ipID.Add(1)), virtualIP, r.engine.local, 53, clientPort, payload)
 	buf := make([]byte, dnsTunWriteOffset+len(pkt))
 	copy(buf[dnsTunWriteOffset:], pkt)
-	_, _ = r.engine.tun.Write([][]byte{buf}, dnsTunWriteOffset)
+	_, _ = r.engine.writeTun([][]byte{buf}, dnsTunWriteOffset)
 }
 
 func buildIPv4UDP(id uint16, srcIP, dstIP uint32, srcPort, dstPort uint16, payload []byte) []byte {

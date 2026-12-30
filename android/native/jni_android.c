@@ -5,6 +5,7 @@
 
 extern char *warrenKeyPair(void);
 extern int warrenOpen(int fd, uint32_t local, uint32_t control, uint16_t port);
+extern int warrenSwapTun(int fd);
 extern void warrenSetForwarding(int enabled);
 extern int warrenSocket(int mesh, int ipv6);
 extern int warrenLanPort(void);
@@ -54,6 +55,7 @@ JNIEXPORT jstring JNICALL BRIDGE(keyPair)(JNIEnv *env, jobject self) { return to
 JNIEXPORT jboolean JNICALL BRIDGE(open)(JNIEnv *env, jobject self, jint fd, jint local, jint control, jint port) {
     return warrenOpen(fd, (uint32_t)local, (uint32_t)control, (uint16_t)port);
 }
+JNIEXPORT jboolean JNICALL BRIDGE(swapTun)(JNIEnv *env, jobject self, jint fd) { return warrenSwapTun(fd); }
 JNIEXPORT void JNICALL BRIDGE(setForwarding)(JNIEnv *env, jobject self, jboolean enabled) { warrenSetForwarding(enabled); }
 JNIEXPORT jint JNICALL BRIDGE(socket)(JNIEnv *env, jobject self, jboolean mesh, jboolean ipv6) { return warrenSocket(mesh, ipv6); }
 JNIEXPORT jint JNICALL BRIDGE(lanPort)(JNIEnv *env, jobject self) { return warrenLanPort(); }

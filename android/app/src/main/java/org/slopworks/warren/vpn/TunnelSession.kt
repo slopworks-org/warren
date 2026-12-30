@@ -1,19 +1,26 @@
 package org.slopworks.warren.vpn
 
 import android.app.PendingIntent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.system.ErrnoException
 import android.system.OsConstants
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slopworks.warren.agent.AgentClient
 import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.AgentException
@@ -29,6 +36,7 @@ import org.slopworks.warren.agent.RelayConfig
 import org.slopworks.warren.diag.DiagnosticsLog
 import org.slopworks.warren.diag.SystemTelemetry
 import java.io.IOException
+import java.net.BindException
 import java.net.InetAddress
 
 internal typealias Phase = org.slopworks.warren.ui.WarrenVpnStatus
@@ -66,6 +74,9 @@ internal const val MIN_TUNNEL_MTU = 1280
 // IPv6 (40) + UDP (8) + relay envelope (32) + WireGuard data header/tag (32) + padding (12).
 private const val TUNNEL_OVERHEAD = 124
 internal const val CELLULAR_MAX_HUB_KEEPALIVE_SECS = 15
+internal val TRANSIENT_SETUP_BACKOFFS_MS = longArrayOf(50L, 100L, 150L, 250L, 400L)
+internal const val INTERFACE_SETTLE_WINDOW_NANOS = 2_000_000_000L
+private const val VPN_READY_TIMEOUT_MS = 200L
 
 internal data class HubPeerSpec(
     val privateKey: String,
@@ -126,12 +137,125 @@ internal fun tunnelMtu(underlay: UnderlaySnapshot<*>): Int {
     return (linkMtu - TUNNEL_OVERHEAD).coerceIn(MIN_TUNNEL_MTU, DEFAULT_TUNNEL_MTU)
 }
 
-private data class InterfaceConfig(
+private val androidTransientTunnelErrnos: Set<Int> by lazy {
+    setOf(
+        OsConstants.ECONNABORTED,
+        OsConstants.ENETUNREACH,
+        OsConstants.EADDRNOTAVAIL,
+        OsConstants.EHOSTUNREACH,
+        OsConstants.EACCES,
+        OsConstants.EINVAL,
+    )
+}
+
+internal fun isTransientTunnelSetupError(
+    error: Throwable,
+    transientErrnos: Set<Int> = androidTransientTunnelErrnos,
+    extractErrno: (Throwable) -> Int? = { (it as? ErrnoException)?.errno },
+): Boolean {
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth++ < 8) {
+        if (cur is BindException) return true
+        val errno = extractErrno(cur)
+        if (errno != null && errno in transientErrnos) return true
+        cur = cur.cause
+    }
+    return false
+}
+
+internal fun transientSetupRetryDelayMs(
+    first: Boolean,
+    nowNanos: Long,
+    interfaceChangeNanos: Long,
+    transientRetries: Int,
+    isTransientError: Boolean,
+): Long? {
+    if (!isTransientError) return null
+    if (!first && nowNanos - interfaceChangeNanos > INTERFACE_SETTLE_WINDOW_NANOS) return null
+    return TRANSIENT_SETUP_BACKOFFS_MS.getOrNull(transientRetries)
+}
+
+internal data class InterfaceConfig(
     val externalRoutes: Set<Prefix> = emptySet(),
     val osDns: OsDnsConfig = OsDnsConfig(),
     val cachedDns: DnsConfig = DnsConfig(),
     val cachedExternalCidrs: List<Prefix> = emptyList(),
 )
+
+internal data class ProfileIdentity(
+    val server: String,
+    val deviceId: ULong,
+    val address: Prefix,
+    val control: Endpoint,
+    val hubAllowed: List<Prefix>,
+) {
+    companion object {
+        fun of(profile: Profile): ProfileIdentity = ProfileIdentity(
+            server = profile.server,
+            deviceId = profile.config.deviceId,
+            address = profile.config.address,
+            control = profile.config.control,
+            hubAllowed = profile.config.hub.allowed,
+        )
+    }
+}
+
+// In-memory cache of the last server-advertised OS DNS and external routes so
+// reconnects build the right TUN config on Pass 1 without writing directory data to disk.
+internal class WarmInterfaceCache {
+    private data class Entry(
+        val identity: ProfileIdentity,
+        val osDns: OsDnsConfig,
+        val externalRoutes: Set<Prefix>,
+        val cachedDns: DnsConfig,
+        val cachedExternalCidrs: List<Prefix>,
+    )
+
+    private val lock = Any()
+    private var entry: Entry? = null
+
+    fun update(profile: Profile) = synchronized(lock) {
+        val cfg = profile.config
+        val externalCidrs = cfg.relay?.routes.orEmpty().map { it.cidr }
+        entry = Entry(
+            identity = ProfileIdentity.of(profile),
+            osDns = cfg.desiredOsDns(acceptDns = true),
+            externalRoutes = externalCidrs.toCollection(linkedSetOf()),
+            cachedDns = cfg.dns,
+            cachedExternalCidrs = externalCidrs,
+        )
+    }
+
+    fun seed(
+        profile: Profile,
+        underlayLan: List<Prefix>,
+        acceptExternalRoutes: Boolean,
+        acceptDns: Boolean,
+    ): InterfaceConfig = synchronized(lock) {
+        val current = entry ?: return InterfaceConfig()
+        if (current.identity != ProfileIdentity.of(profile)) {
+            entry = null
+            return InterfaceConfig()
+        }
+        val activeRoutes = if (acceptExternalRoutes) {
+            current.externalRoutes
+                .filterNot { cidr -> underlayLan.any { it.overlaps(cidr) } }
+                .toCollection(linkedSetOf())
+        } else {
+            emptySet()
+        }
+        val osDns = if (acceptDns) current.osDns else OsDnsConfig()
+        InterfaceConfig(
+            externalRoutes = activeRoutes,
+            osDns = osDns,
+            cachedDns = current.cachedDns,
+            cachedExternalCidrs = current.cachedExternalCidrs,
+        )
+    }
+
+    fun clear() = synchronized(lock) { entry = null }
+}
 
 internal class TunnelSession(
     private val service: WarrenVpnService,
@@ -140,22 +264,107 @@ internal class TunnelSession(
     private val acceptExternalRoutes: StateFlow<Boolean>,
     private val acceptDns: StateFlow<Boolean>,
     private val underlayDns: StateFlow<List<InetAddress>>,
+    private val warmCache: WarmInterfaceCache = TunnelSession.warmCache,
     private val publish: (VpnStatus) -> Unit,
 ) {
-    suspend fun run(underlay: Underlay, endpoints: HubEndpoints) = lifetime.run {
+    suspend fun run(underlay: Underlay, endpoints: HubEndpoints): Boolean = lifetime.run {
         withContext(Dispatchers.IO) {
-            var pendingConfig = InterfaceConfig()
+            var pendingConfig: InterfaceConfig? = null
             while (currentCoroutineContext().isActive) {
-                val profile = store.activeProfile() ?: return@withContext
+                val profile = store.activeProfile() ?: return@withContext false
                 SystemTelemetry.updateProfile(profile)
-                val installedRoutes = if (acceptExternalRoutes.value) pendingConfig.externalRoutes else emptySet()
-                val installedDns = if (acceptDns.value) pendingConfig.osDns else OsDnsConfig()
-                pendingConfig = runSingleInterface(
-                    underlay, endpoints, profile, installedRoutes, installedDns,
-                    if (installedDns.enabled) pendingConfig.cachedDns else DnsConfig(),
-                    if (installedDns.enabled) pendingConfig.cachedExternalCidrs else emptyList(),
-                ) ?: return@withContext
+                val effectiveConfig = pendingConfig ?: warmCache.seed(
+                    profile,
+                    underlay.lan,
+                    acceptExternalRoutes.value,
+                    acceptDns.value,
+                )
+                val installedRoutes = if (acceptExternalRoutes.value) effectiveConfig.externalRoutes else emptySet()
+                val installedDns = if (acceptDns.value) effectiveConfig.osDns else OsDnsConfig()
+                pendingConfig = try {
+                    runSingleInterface(
+                        underlay, endpoints, profile, installedRoutes, installedDns,
+                        if (installedDns.enabled) effectiveConfig.cachedDns else DnsConfig(),
+                        if (installedDns.enabled) effectiveConfig.cachedExternalCidrs else emptyList(),
+                    )
+                } catch (e: AgentException) {
+                    if (e.failure == AgentFailure.REVOKED) warmCache.clear()
+                    throw e
+                } ?: return@withContext true
             }
+            true
+        }
+    }
+
+    private fun establishInterface(
+        underlay: Underlay,
+        profile: Profile,
+        externalRoutes: Set<Prefix>,
+        osDns: OsDnsConfig,
+    ): ParcelFileDescriptor {
+        val cfg = profile.config
+        val ip = cfg.address.ip
+        val chosenMtu = tunnelMtu(underlay)
+        DiagnosticsLog.i("Tunnel") {
+            "establishing interface addr=${cfg.address} mtu=$chosenMtu(link=${underlay.links.mtu}) " +
+                "transport=${underlay.transport} iface=${underlay.links.interfaceName} " +
+                "hubRoutes=${cfg.hub.allowed.size} extRoutes=${externalRoutes.size} " +
+                "osDns=${osDns.enabled}(search=${osDns.searchDomain ?: "-"})"
+        }
+        val builder = service.Builder()
+            .setSession("Warren")
+            .setMtu(chosenMtu)
+            .addAddress(ip.inet(), cfg.address.bits)
+            .allowFamily(OsConstants.AF_INET6)
+            .setConfigureIntent(pending)
+            .setUnderlyingNetworks(arrayOf(underlay.network))
+            .setMetered(false)
+        (cfg.hub.allowed + externalRoutes).forEach { builder.addRoute(it.network().inet(), it.bits) }
+        if (osDns.enabled) {
+            builder.addDnsServer(Ipv4.parse(cfg.control.host).inet())
+            osDns.searchDomain?.let(builder::addSearchDomain)
+        }
+        return checkNotNull(builder.establish()) { "VPN permission is unavailable" }
+    }
+
+    private fun currentVpnNetwork(cm: ConnectivityManager?): Network? =
+        runCatching {
+            val active = cm?.activeNetwork ?: return@runCatching null
+            if (cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) active else null
+        }.getOrNull()
+
+    private suspend fun awaitVpnReady(
+        cm: ConnectivityManager?,
+        tunnelIp: InetAddress,
+        previousVpn: Network?,
+        timeoutMs: Long = VPN_READY_TIMEOUT_MS,
+    ) {
+        if (cm == null) return
+        val ready = CompletableDeferred<Unit>()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (network == previousVpn) return
+                if (linkProperties.linkAddresses.any { it.address == tunnelIp } && linkProperties.routes.isNotEmpty()) {
+                    ready.complete(Unit)
+                }
+            }
+        }
+        val registered = runCatching {
+            cm.registerNetworkCallback(request, callback)
+            true
+        }.getOrDefault(false)
+        if (!registered) return
+        val startNanos = SystemClock.elapsedRealtimeNanos()
+        try {
+            val settled = withTimeoutOrNull(timeoutMs) { ready.await() } != null
+            val waitMs = (SystemClock.elapsedRealtimeNanos() - startNanos) / 1_000_000L
+            DiagnosticsLog.d("Tunnel") { "vpn interface ready=$settled waitMs=$waitMs" }
+        } finally {
+            runCatching { cm.unregisterNetworkCallback(callback) }
         }
     }
 
@@ -172,32 +381,17 @@ internal class TunnelSession(
         val ip = profile.config.address.ip
         var installed = profile.config
         val relaySession = java.util.UUID.randomUUID().toString().replace("-", "")
-        val chosenMtu = tunnelMtu(underlay)
-        DiagnosticsLog.i("Tunnel") {
-            "establishing interface addr=${profile.config.address} mtu=$chosenMtu(link=${underlay.links.mtu}) " +
-                "transport=${underlay.transport} iface=${underlay.links.interfaceName} " +
-                "hubRoutes=${profile.config.hub.allowed.size} extRoutes=${installedExternalRoutes.size} " +
-                "osDns=${installedDns.enabled}(search=${installedDns.searchDomain ?: "-"})"
-        }
-        val builder = service.Builder()
-            .setSession("Warren")
-            .setMtu(chosenMtu)
-            .addAddress(ip.inet(), profile.config.address.bits)
-            .allowFamily(OsConstants.AF_INET6)
-            .setConfigureIntent(pending)
-            .setUnderlyingNetworks(arrayOf(underlay.network))
-            .setMetered(false)
-        (profile.config.hub.allowed + installedExternalRoutes).forEach { builder.addRoute(it.network().inet(), it.bits) }
-        if (installedDns.enabled) {
-            builder.addDnsServer(Ipv4.parse(installed.control.host).inet())
-            installedDns.searchDomain?.let(builder::addSearchDomain)
-        }
-        val fd = checkNotNull(builder.establish()) { "VPN permission is unavailable" }.detachFd()
+        val cm = runCatching { service.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        val previousVpn = currentVpnNetwork(cm)
+        val fd = establishInterface(underlay, profile, installedExternalRoutes, installedDns).detachFd()
         DiagnosticsLog.syncNative()
         check(WireGuard.open(fd, ip.bits, Ipv4.parse(installed.control.host).bits, installed.control.port))
         DiagnosticsLog.i("Tunnel") { "native engine opened fd=$fd local=$ip control=${installed.control}" }
         var rebuildConfig: InterfaceConfig? = null
         var reachedConnected = false
+        var currentExternalRoutes = installedExternalRoutes
+        var currentOsDns = installedDns
+        var interfaceChangeNanos = SystemClock.elapsedRealtimeNanos()
         try {
             bindSockets(underlay)
             var appliedDnsWire = ""
@@ -211,20 +405,64 @@ internal class TunnelSession(
                 }
             }
             applyDns(nativeDnsConfig(installed.control.host, installed.hub.allowed, initialDns,
-                installedDns.enabled, underlayDns.value, initialExternalCidrs, underlay.links.interfaceName))
+                currentOsDns.enabled, underlayDns.value, initialExternalCidrs, underlay.links.interfaceName))
             var hubSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
             installHub(hubSpec, replacePeers = true, endpoints = endpoints)
             val port = WireGuard.lanPort().also { check(it in 1..65535) }
             DiagnosticsLog.i("Tunnel") { "lan listen_port=$port" }
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
             fun clearLan() = check(WireGuard.setLan(emptyLan, "", 0, ""))
+            fun applyLan(cfg: AgentConfig, peers: List<Peer>, activeSubnets: Set<Prefix>, deadline: Long) {
+                val relay = cfg.relay
+                val relayConfig = relay?.let { r ->
+                    val server = endpoints.select(cfg.hub.endpoint).copy(port = r.port)
+                    buildString {
+                        appendLine("$server ${r.secret}")
+                        r.peers.forEach { p ->
+                            val direct = p.direct?.takeIf { at ->
+                                val host = Ipv4.parse(at.host)
+                                underlay.lan.any { it.contains(host) && it.ip != host }
+                            }
+                            appendLine("${p.address} ${direct ?: "-"} ${p.key}")
+                        }
+                    }
+                }.orEmpty()
+                val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
+                check(WireGuard.setLan(directUapi(emptyLan, peers, relay, activeSubnets), addresses, deadline, relayConfig))
+            }
             fun scheduleRebuild(subnets: Set<Prefix>, osDns: OsDnsConfig, cfg: AgentConfig? = null) {
                 clearLan()
-                rebuildConfig = InterfaceConfig(subnets, osDns, cfg?.dns ?: DnsConfig(),
-                    cfg?.relay?.routes.orEmpty().map { it.cidr })
+                rebuildConfig = InterfaceConfig(
+                    subnets,
+                    osDns,
+                    cfg?.dns ?: initialDns,
+                    cfg?.relay?.routes?.map { it.cidr } ?: initialExternalCidrs,
+                )
+            }
+            fun swapInterface(nextExternalRoutes: Set<Prefix>, nextOsDns: OsDnsConfig, cfg: AgentConfig?): Boolean {
+                if (cfg != null) {
+                    applyDns(cfg.nativeDnsConfig(nextOsDns.enabled, underlayDns.value, underlay.links.interfaceName))
+                } else if (!nextOsDns.enabled) {
+                    applyDns("enabled=0\n")
+                }
+                val newFd = establishInterface(underlay, profile, nextExternalRoutes, nextOsDns).detachFd()
+                if (!WireGuard.swapTun(newFd)) {
+                    DiagnosticsLog.w("Tunnel") { "seamless TUN swap failed; falling back to full rebuild" }
+                    return false
+                }
+                currentExternalRoutes = nextExternalRoutes
+                currentOsDns = nextOsDns
+                interfaceChangeNanos = SystemClock.elapsedRealtimeNanos()
+                DiagnosticsLog.i("Tunnel") {
+                    "swapped interface seamlessly fd=$newFd extRoutes=${nextExternalRoutes.size} " +
+                        "osDns=${nextOsDns.enabled}(search=${nextOsDns.searchDomain ?: "-"})"
+                }
+                return true
             }
             clearLan()
-            // Serialize publication with LAN replacement so the ticker cannot publish obsolete proof.
+            awaitVpnReady(cm, ip.inet(), previousVpn)
+            interfaceChangeNanos = SystemClock.elapsedRealtimeNanos()
+            // Serialize publication with LAN replacement and TUN swaps so the ticker cannot publish obsolete proof.
             withContext(Dispatchers.IO.limitedParallelism(1)) {
                 withLiveRoutes(
                     underlay.wifi,
@@ -236,7 +474,9 @@ internal class TunnelSession(
                     var latestPeers: List<Peer> = emptyList()
                     var latestResolved: List<ResolvedExternalRoute> = emptyList()
                     var latestDns: DnsSnapshot? = null
+                    var lanDeadline = 0L
                     fun resetToRecovering(failed: Boolean = false) {
+                        lanDeadline = 0L
                         clear()
                         clearLan()
                         publish(VpnStatus(Phase.RECOVERING, failed = failed))
@@ -244,8 +484,8 @@ internal class TunnelSession(
                     coroutineScope {
                         val pollJob = launch {
                             var first = true
-                            var lanDeadline = 0L
                             var failures = 0
+                            var transientSetupRetries = 0
                             val poll = if (underlay.lan.isEmpty()) PeerPoll.NO_LAN else PeerPoll.LAN
                             while (currentCoroutineContext().isActive) {
                                 val before = SystemClock.elapsedRealtime()
@@ -254,7 +494,10 @@ internal class TunnelSession(
                                 val readMargin = if (wait == 0) 10 else poll.readMarginSecs
                                 val (updated, nextDeadline) = try {
                                     val reply = AgentClient.poll(profile.config, wait, underlay.lan, port,
-                                        relaySession, readMarginSecs = readMargin, onForbidden = ::revoke)
+                                        relaySession, readMarginSecs = readMargin, onForbidden = {
+                                            warmCache.clear()
+                                            revoke()
+                                        })
                                     val elapsedMs = SystemClock.elapsedRealtime() - before
                                     val nowNanos = SystemClock.elapsedRealtimeNanos()
                                     val renewed = poll.renewedDeadline(requestNanos, nowNanos)
@@ -267,9 +510,29 @@ internal class TunnelSession(
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: IOException) {
-                                    if (e is AgentException && e.failure == AgentFailure.REVOKED) throw e
-                                    failures++
+                                    if (e is AgentException && e.failure == AgentFailure.REVOKED) {
+                                        warmCache.clear()
+                                        throw e
+                                    }
                                     val nowNanos = SystemClock.elapsedRealtimeNanos()
+                                    val transientDelay = transientSetupRetryDelayMs(
+                                        first = first,
+                                        nowNanos = nowNanos,
+                                        interfaceChangeNanos = interfaceChangeNanos,
+                                        transientRetries = transientSetupRetries,
+                                        isTransientError = e !is AgentException && isTransientTunnelSetupError(e),
+                                    )
+                                    if (transientDelay != null) {
+                                        transientSetupRetries++
+                                        DiagnosticsLog.i("Tunnel") {
+                                            "retrying transient tunnel-setup error in ${transientDelay}ms " +
+                                                "(attempt=$transientSetupRetries/${TRANSIENT_SETUP_BACKOFFS_MS.size}): " +
+                                                "${e.javaClass.simpleName}: ${e.message}"
+                                        }
+                                        delay(transientDelay)
+                                        continue
+                                    }
+                                    failures++
                                     val action = decidePollFailure(first, failures, endpoints.hasAlternative(),
                                         e is AgentException, nowNanos, lanDeadline)
                                     DiagnosticsLog.w("Tunnel", e) {
@@ -284,7 +547,21 @@ internal class TunnelSession(
                                             continue
                                         }
                                         PollFailureAction.FAIL_OVER_NOW -> {
-                                            resetToRecovering(); endpoints.failed(); throw e
+                                            if (reachedConnected) {
+                                                resetToRecovering()
+                                            } else {
+                                                lanDeadline = 0L
+                                                clear()
+                                                clearLan()
+                                            }
+                                            endpoints.failed()
+                                            val nextSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
+                                            installHub(nextSpec, replacePeers = true, endpoints = endpoints)
+                                            hubSpec = nextSpec
+                                            failures = 0
+                                            transientSetupRetries = 0
+                                            first = true
+                                            continue
                                         }
                                         PollFailureAction.EXHAUSTED -> {
                                             resetToRecovering(failed = true); endpoints.failed(); throw e
@@ -296,45 +573,42 @@ internal class TunnelSession(
                                     continue
                                 }
                                 failures = 0
+                                transientSetupRetries = 0
                                 first = false
                                 lanDeadline = nextDeadline
-                                if (updated != null) profile = profile.withConfig(updated)
+                                if (updated != null) {
+                                    profile = profile.withConfig(updated)
+                                    store.saveConfig(profile)
+                                    SystemTelemetry.updateProfile(profile)
+                                    warmCache.update(profile)
+                                }
                                 val resolvedExternalRoutes = profile.config.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan)
                                 val activeSubnets = resolvedExternalRoutes.activeSubnets()
                                 val nextOsDns = profile.config.desiredOsDns(acceptDns.value)
                                 val baseChanged = updated != null && (updated.address != installed.address ||
                                     updated.hub.allowed != installed.hub.allowed || updated.control != installed.control)
-                                if (baseChanged || installedExternalRoutes != activeSubnets || installedDns != nextOsDns) {
+                                if (baseChanged) {
                                     DiagnosticsLog.i("Tunnel") {
-                                        "scheduling interface rebuild baseChanged=$baseChanged " +
-                                            "extRoutesChanged=${installedExternalRoutes != activeSubnets} " +
-                                            "osDnsChanged=${installedDns != nextOsDns}"
-                                    }
-                                    if (updated != null) {
-                                        store.saveConfig(profile)
-                                        SystemTelemetry.updateProfile(profile)
+                                        "scheduling interface rebuild baseChanged=true " +
+                                            "extRoutesChanged=${currentExternalRoutes != activeSubnets} " +
+                                            "osDnsChanged=${currentOsDns != nextOsDns}"
                                     }
                                     scheduleRebuild(activeSubnets, nextOsDns, profile.config)
                                     return@launch
                                 }
+                                if (currentExternalRoutes != activeSubnets || currentOsDns != nextOsDns) {
+                                    DiagnosticsLog.i("Tunnel") {
+                                        "swapping interface in-place extRoutesChanged=${currentExternalRoutes != activeSubnets} " +
+                                            "osDnsChanged=${currentOsDns != nextOsDns}"
+                                    }
+                                    if (!swapInterface(activeSubnets, nextOsDns, profile.config)) {
+                                        scheduleRebuild(activeSubnets, nextOsDns, profile.config)
+                                        return@launch
+                                    }
+                                }
                                 applyDns(profile.config.nativeDnsConfig(acceptDns.value, underlayDns.value, underlay.links.interfaceName))
                                 val peers = profile.config.eligibleLan(underlay.lan)
-                                val relay = profile.config.relay
-                                val relayConfig = relay?.let { r ->
-                                    val server = endpoints.select(profile.config.hub.endpoint).copy(port = r.port)
-                                    buildString {
-                                        appendLine("$server ${r.secret}")
-                                        r.peers.forEach { p ->
-                                            val direct = p.direct?.takeIf { at ->
-                                                val host = Ipv4.parse(at.host)
-                                                underlay.lan.any { it.contains(host) && it.ip != host }
-                                            }
-                                            appendLine("${p.address} ${direct ?: "-"} ${p.key}")
-                                        }
-                                    }
-                                }.orEmpty()
-                                val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
-                                check(WireGuard.setLan(directUapi(emptyLan, peers, relay, activeSubnets), addresses, lanDeadline, relayConfig))
+                                applyLan(profile.config, peers, activeSubnets, lanDeadline)
                                 val dnsSnapshot = profile.config.resolveDns(acceptDns.value)
                                 val routesChanged = resolvedExternalRoutes != latestResolved || dnsSnapshot != latestDns
                                 latestConfig = profile.config
@@ -342,8 +616,6 @@ internal class TunnelSession(
                                 latestResolved = resolvedExternalRoutes
                                 latestDns = dnsSnapshot
                                 if (updated != null) {
-                                    store.saveConfig(profile)
-                                    SystemTelemetry.updateProfile(profile)
                                     val candidate = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
                                     if (candidate != hubSpec) {
                                         val replace = candidate.needsPeerReplacement(hubSpec)
@@ -363,17 +635,37 @@ internal class TunnelSession(
                             }
                         }
                         val prefJob = launch {
-                            acceptExternalRoutes.drop(1).collect { accept ->
-                                val cfg = latestConfig ?: return@collect
+                            acceptExternalRoutes.collect { accept ->
+                                val cfg = latestConfig
+                                if (cfg == null) {
+                                    if (!accept && currentExternalRoutes.isNotEmpty()) {
+                                        if (!swapInterface(emptySet(), currentOsDns, null)) {
+                                            scheduleRebuild(emptySet(), currentOsDns)
+                                            pollJob.cancel()
+                                        }
+                                    }
+                                    return@collect
+                                }
                                 val resolved = cfg.resolveExternalRoutes(accept, underlay.lan)
                                 val nextActive = resolved.activeSubnets()
-                                if (installedExternalRoutes != nextActive) {
-                                    DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptExternalRoutes=$accept" }
-                                    scheduleRebuild(nextActive, cfg.desiredOsDns(acceptDns.value), cfg)
-                                    pollJob.cancel()
+                                if (currentExternalRoutes != nextActive) {
+                                    if (!accept && lanDeadline > 0L) {
+                                        applyLan(cfg, latestPeers, nextActive, lanDeadline)
+                                    }
+                                    if (!swapInterface(nextActive, cfg.desiredOsDns(acceptDns.value), cfg)) {
+                                        DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptExternalRoutes=$accept" }
+                                        scheduleRebuild(nextActive, cfg.desiredOsDns(acceptDns.value), cfg)
+                                        pollJob.cancel()
+                                    } else {
+                                        if (accept && lanDeadline > 0L) {
+                                            applyLan(cfg, latestPeers, nextActive, lanDeadline)
+                                        }
+                                        latestResolved = resolved
+                                        if (lanDeadline > 0L) update(cfg, latestPeers, resolved, latestDns)
+                                    }
                                 } else if (resolved != latestResolved) {
                                     latestResolved = resolved
-                                    if (ready) update(cfg, latestPeers, resolved, latestDns)
+                                    if (lanDeadline > 0L) update(cfg, latestPeers, resolved, latestDns)
                                 }
                             }
                         }
@@ -381,25 +673,33 @@ internal class TunnelSession(
                             acceptDns.collect { accept ->
                                 val cfg = latestConfig
                                 if (cfg == null) {
-                                    if (!accept && installedDns.enabled) {
+                                    if (!accept && currentOsDns.enabled) {
                                         applyDns("enabled=0\n")
-                                        rebuildConfig = InterfaceConfig(installedExternalRoutes, OsDnsConfig(), DnsConfig())
-                                        pollJob.cancel()
+                                        if (!swapInterface(currentExternalRoutes, OsDnsConfig(), null)) {
+                                            scheduleRebuild(currentExternalRoutes, OsDnsConfig())
+                                            pollJob.cancel()
+                                        }
                                     }
                                     return@collect
                                 }
                                 val nextOsDns = cfg.desiredOsDns(accept)
-                                if (installedDns != nextOsDns) {
-                                    DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptDns=$accept" }
-                                    val activeSubnets = cfg.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan).activeSubnets()
-                                    scheduleRebuild(activeSubnets, nextOsDns, cfg)
-                                    pollJob.cancel()
+                                if (currentOsDns != nextOsDns) {
+                                    if (!swapInterface(currentExternalRoutes, nextOsDns, cfg)) {
+                                        DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptDns=$accept" }
+                                        val activeSubnets = cfg.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan).activeSubnets()
+                                        scheduleRebuild(activeSubnets, nextOsDns, cfg)
+                                        pollJob.cancel()
+                                    } else {
+                                        val dnsSnapshot = cfg.resolveDns(accept)
+                                        latestDns = dnsSnapshot
+                                        if (lanDeadline > 0L) update(cfg, latestPeers, latestResolved, dnsSnapshot)
+                                    }
                                 } else {
                                     applyDns(cfg.nativeDnsConfig(accept, underlayDns.value, underlay.links.interfaceName))
                                     val dnsSnapshot = cfg.resolveDns(accept)
                                     if (dnsSnapshot != latestDns) {
                                         latestDns = dnsSnapshot
-                                        if (ready) update(cfg, latestPeers, latestResolved, dnsSnapshot)
+                                        if (lanDeadline > 0L) update(cfg, latestPeers, latestResolved, dnsSnapshot)
                                     }
                                 }
                             }
@@ -410,7 +710,7 @@ internal class TunnelSession(
                                 applyDns(
                                     cfg?.nativeDnsConfig(acceptDns.value, servers, underlay.links.interfaceName)
                                         ?: nativeDnsConfig(installed.control.host, installed.hub.allowed, initialDns,
-                                            installedDns.enabled && acceptDns.value, servers, initialExternalCidrs,
+                                            currentOsDns.enabled && acceptDns.value, servers, initialExternalCidrs,
                                             underlay.links.interfaceName),
                                 )
                             }
@@ -437,6 +737,7 @@ internal class TunnelSession(
 
     companion object {
         val lifetime = TunnelLifetime()
+        val warmCache = WarmInterfaceCache()
     }
 
     private fun bindSockets(underlay: Underlay) {

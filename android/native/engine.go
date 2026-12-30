@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/rand/v2"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -27,8 +29,15 @@ type subnetRoute struct {
 	bits          uint8
 }
 
+type tunSlot struct {
+	dev     tun.Device
+	retired atomic.Bool
+}
+
 type engine struct {
-	tun              tun.Device
+	tunMu            sync.Mutex
+	tunClosed        bool
+	activeTun        atomic.Pointer[tunSlot]
 	hubPort, lanPort *packetPort
 	hub, lan         *device.Device
 	relay            *relayBind
@@ -51,9 +60,11 @@ type engine struct {
 
 func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func() time.Duration) (*engine, error) {
 	e := &engine{
-		tun: in, local: local, control: control, controlPort: port, elapsed: elapsed, shutdown: make(chan struct{}),
-		hubPort: newPort(in), lanPort: newPort(in),
+		local: local, control: control, controlPort: port, elapsed: elapsed, shutdown: make(chan struct{}),
 	}
+	initialSlot := &tunSlot{dev: in}
+	e.activeTun.Store(initialSlot)
+	e.hubPort, e.lanPort = newPortWriter(e.writeTun), newPortWriter(e.writeTun)
 	e.dns = newDNSResolver(e)
 	e.hubPort.fromPeer, e.hubPort.toPeer = e.receiveHub, e.transmitHub
 	e.lanPort.fromPeer, e.lanPort.toPeer = e.receiveLAN, e.transmitLAN
@@ -93,8 +104,48 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 	}
 	diagLogf("I", "engine", "opened local=%s control=%s:%d", formatIPv4(local), formatIPv4(control), port)
 	e.work.Add(1)
-	go e.dispatch()
+	go e.dispatch(initialSlot)
 	return e, nil
+}
+
+func (e *engine) writeTun(bufs [][]byte, offset int) (int, error) {
+	slot := e.activeTun.Load()
+	if slot == nil {
+		return 0, net.ErrClosed
+	}
+	n, err := slot.dev.Write(bufs, offset)
+	if err != nil && slot.retired.Load() {
+		if next := e.activeTun.Load(); next != nil && next != slot {
+			return next.dev.Write(bufs, offset)
+		}
+	}
+	return n, err
+}
+
+func (e *engine) swapTun(newTun tun.Device) error {
+	if newTun == nil {
+		return errors.New("nil tun device")
+	}
+	e.tunMu.Lock()
+	if e.tunClosed {
+		e.tunMu.Unlock()
+		_ = newTun.Close()
+		return net.ErrClosed
+	}
+	next := &tunSlot{dev: newTun}
+	old := e.activeTun.Swap(next)
+	if old != nil {
+		old.retired.Store(true)
+	}
+	e.work.Add(1)
+	go e.dispatch(next)
+	e.tunMu.Unlock()
+
+	if old != nil {
+		_ = old.dev.Close()
+	}
+	diagLogf("I", "engine", "swapped tun device seamlessly")
+	return nil
 }
 
 func (e *engine) setForwarding(enabled bool) {
@@ -251,8 +302,22 @@ func (e *engine) close() {
 	if nativeDebug.Load() {
 		diagLogf("I", "engine", "closing engine\n%s", e.metricsSnapshot(time.Now()))
 	}
+	e.tunMu.Lock()
+	if e.tunClosed {
+		e.tunMu.Unlock()
+		return
+	}
+	e.tunClosed = true
+	old := e.activeTun.Swap(nil)
+	if old != nil {
+		old.retired.Store(true)
+	}
+	e.tunMu.Unlock()
+
 	close(e.shutdown)
-	e.tun.Close()
+	if old != nil {
+		_ = old.dev.Close()
+	}
 	e.dns.v4Sock.close()
 	e.dns.v6Sock.close()
 	e.work.Wait()
@@ -296,18 +361,20 @@ func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packe
 	return true
 }
 
-func (e *engine) dispatch() {
+func (e *engine) dispatch(slot *tunSlot) {
 	defer e.work.Done()
 	buf := make([]byte, mtu+64)
 	packets, sizes := [][]byte{buf}, []int{0}
 	for {
-		n, err := e.tun.Read(packets, sizes, 0)
+		n, err := slot.dev.Read(packets, sizes, 0)
 		if err != nil {
-			e.metrics.tunRxErrs.Add(1)
-			select {
-			case <-e.shutdown:
-			default:
-				diagLogf("W", "engine", "tun read error: %v", err)
+			if !slot.retired.Load() {
+				e.metrics.tunRxErrs.Add(1)
+				select {
+				case <-e.shutdown:
+				default:
+					diagLogf("W", "engine", "tun read error: %v", err)
+				}
 			}
 			return
 		}

@@ -20,6 +20,7 @@ import org.slopworks.warren.agent.AgentClient
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.Endpoint
+import org.slopworks.warren.agent.ExternalRoute
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
@@ -220,6 +221,53 @@ class LiveRoutesTest {
                 assertTrue("Expected REVOKED AgentException, got $caught", caught is AgentException && caught.failure == AgentFailure.REVOKED)
             }
             replies.await()
+        }
+    }
+
+    @Test
+    fun updateDuringRouteLoadingPreservesInFlightFetchAndAppliesLatestExternalRoutesAndDns() = runBlocking {
+        loopbackServer().use { server ->
+            val current = config(server, revision)
+            val fetchStarted = CompletableDeferred<Unit>()
+            val releaseFetch = CompletableDeferred<Unit>()
+            var fetchCount = 0
+            val replies = async(Dispatchers.IO) {
+                server.accept().use { socket ->
+                    fetchCount++
+                    assertEquals(path(revision), socket.readRequestPath(assertLoopback = true))
+                    fetchStarted.complete(Unit)
+                    releaseFetch.await()
+                    socket.writeHttp("200 OK", pageBody(revision, "fresh"))
+                }
+            }
+            val statuses = mutableListOf<VpnStatus>()
+            val loaded = CompletableDeferred<Unit>()
+            val extRoute = ExternalRoute(Ipv4.parse("127.0.0.3"), Prefix.parse("10.50.0.0/16"), "Lab")
+            val activeResolved = listOf(ResolvedExternalRoute(extRoute, ExternalRouteStatus.ACTIVE))
+            val optedOutResolved = listOf(ResolvedExternalRoute(extRoute, ExternalRouteStatus.OPTED_OUT))
+            val dnsOn = DnsSnapshot(domain = "warren.internal", active = true)
+            val dnsOff = DnsSnapshot(domain = "warren.internal", active = false)
+
+            withLiveRoutes(true, { setOf("127.0.0.3") }, publish = {
+                statuses.add(it)
+                if (it.peers != null) loaded.complete(Unit)
+            }, disableForwarding = { throw AssertionError("unexpected revoke") }) {
+                update(current, listOf(lanPeer), activeResolved, dnsOn)
+                withTimeout(5000) { fetchStarted.await() }
+                assertFalse(ready)
+                // Preference toggles while routesLoading is true update latest state without restarting fetch.
+                update(current, listOf(lanPeer), optedOutResolved, dnsOff)
+                assertEquals(VpnStatus(Phase.CONNECTED, dns = dnsOff, routesLoading = true), statuses.last())
+                releaseFetch.complete(Unit)
+                withTimeout(5000) { loaded.await() }
+                assertTrue(ready)
+            }
+            replies.await()
+            assertEquals(1, fetchCount)
+            val finalStatus = statuses.last()
+            assertEquals(dnsOff, finalStatus.dns)
+            assertEquals(listOf(ExternalRouteStatus.OPTED_OUT), finalStatus.externalRoutes.map(ExternalRoutePath::status))
+            assertEquals(listOf("cached", "fresh"), finalStatus.peers!!.map(PeerPath::name))
         }
     }
 

@@ -8,6 +8,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,12 +19,30 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-// The VPN service serializes tunnel lifecycle calls; tunnelMu also guards
-// asynchronous diagnostic snapshots against concurrent open/close.
+// tunnelMu serializes open/close against all JNI operations and asynchronous
+// diagnostic snapshots. Lock ordering is always tunnelMu -> engine locks.
 var (
 	tunnelMu sync.RWMutex
 	tunnel   *engine
 )
+
+// createTunFromFD transfers ownership of fd to a wireguard-go tun.Device.
+// On error, fd is closed only if os.NewFile has not taken ownership of it,
+// preventing a double-close when the *os.File finalizer runs.
+func createTunFromFD(fd int) (tun.Device, error) {
+	if fd < 0 {
+		return nil, errors.New("invalid tun fd")
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	dev, _, err := tun.CreateUnmonitoredTUNFromFD(fd)
+	if err != nil {
+		return nil, err
+	}
+	return dev, nil
+}
 
 //export warrenKeyPair
 func warrenKeyPair() *C.char {
@@ -50,13 +69,14 @@ func warrenOpen(fd C.int, local, control C.uint32_t, port C.uint16_t) C.int {
 	defer tunnelMu.Unlock()
 	if tunnel != nil {
 		diagLogf("E", "bridge", "warrenOpen rejected: tunnel already open")
-		unix.Close(int(fd))
+		if fd >= 0 {
+			_ = unix.Close(int(fd))
+		}
 		return 0
 	}
-	in, _, err := tun.CreateUnmonitoredTUNFromFD(int(fd))
+	in, err := createTunFromFD(int(fd))
 	if err != nil {
 		diagLogf("E", "bridge", "CreateUnmonitoredTUNFromFD(fd=%d) failed: %v", int(fd), err)
-		unix.Close(int(fd))
 		return 0
 	}
 	if tunnel, err = newEngine(in, uint32(local), uint32(control), uint16(port), elapsedRealtime); err != nil {
@@ -68,8 +88,33 @@ func warrenOpen(fd C.int, local, control C.uint32_t, port C.uint16_t) C.int {
 	return 1
 }
 
+//export warrenSwapTun
+func warrenSwapTun(fd C.int) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
+	if tunnel == nil {
+		diagLogf("E", "bridge", "warrenSwapTun rejected: tunnel not open")
+		if fd >= 0 {
+			_ = unix.Close(int(fd))
+		}
+		return 0
+	}
+	in, err := createTunFromFD(int(fd))
+	if err != nil {
+		diagLogf("E", "bridge", "warrenSwapTun CreateUnmonitoredTUNFromFD(fd=%d) failed: %v", int(fd), err)
+		return 0
+	}
+	if err := tunnel.swapTun(in); err != nil {
+		diagLogf("E", "bridge", "warrenSwapTun failed: %v", err)
+		return 0
+	}
+	return 1
+}
+
 //export warrenSetForwarding
 func warrenSetForwarding(enabled C.int) {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel != nil {
 		tunnel.setForwarding(enabled != 0)
 	}
@@ -77,6 +122,8 @@ func warrenSetForwarding(enabled C.int) {
 
 //export warrenSocket
 func warrenSocket(mesh, ipv6 C.int) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return -1
 	}
@@ -97,6 +144,8 @@ func warrenSocket(mesh, ipv6 C.int) C.int {
 
 //export warrenLanPort
 func warrenLanPort() C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return 0
 	}
@@ -113,6 +162,8 @@ func warrenLanPort() C.int {
 
 //export warrenSetHub
 func warrenSetHub(config *C.char) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return 0
 	}
@@ -125,6 +176,8 @@ func warrenSetHub(config *C.char) C.int {
 
 //export warrenSetLAN
 func warrenSetLAN(config, ips, relay *C.char, deadline C.int64_t) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return 0
 	}
@@ -137,6 +190,8 @@ func warrenSetLAN(config, ips, relay *C.char, deadline C.int64_t) C.int {
 
 //export warrenSetDNS
 func warrenSetDNS(config *C.char) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return 0
 	}
@@ -149,6 +204,8 @@ func warrenSetDNS(config *C.char) C.int {
 
 //export warrenDNSSocket
 func warrenDNSSocket(ipv6 C.int) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return -1
 	}
@@ -160,6 +217,8 @@ func warrenDNSSocket(ipv6 C.int) C.int {
 
 //export warrenDirectPaths
 func warrenDirectPaths() *C.char {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
 	if tunnel == nil {
 		return C.CString("")
 	}

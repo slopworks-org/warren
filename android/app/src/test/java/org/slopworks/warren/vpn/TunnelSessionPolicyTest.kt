@@ -2,17 +2,25 @@ package org.slopworks.warren.vpn
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.slopworks.warren.base64Key
 import org.slopworks.warren.agent.AgentConfig
+import org.slopworks.warren.agent.DnsConfig
+import org.slopworks.warren.agent.DnsHost
 import org.slopworks.warren.agent.Endpoint
+import org.slopworks.warren.agent.ExternalRoute
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Pairs
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.RelayConfig
+import java.io.IOException
+import java.net.BindException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 
 class TunnelSessionPolicyTest {
     private val privKey = "a".repeat(64)
@@ -138,5 +146,90 @@ class TunnelSessionPolicyTest {
         assertEquals(1280, tunnelMtu(snap(Transport.OTHER, 1400)))
         assertEquals(1280, tunnelMtu(snap(Transport.OTHER, 1280)))
         assertEquals(MIN_TUNNEL_MTU, tunnelMtu(snap(Transport.OTHER, 0)))
+    }
+
+    @Test
+    fun warmInterfaceCacheSeedsFiltersConflictsAndClearsOnIdentityMismatch() {
+        val cache = WarmInterfaceCache()
+        val routeLan = Prefix.parse("192.168.1.0/24")
+        val routeLab = Prefix.parse("10.50.0.0/16")
+        val dns = DnsConfig(domain = "warren.internal", hosts = listOf(DnsHost("nas", Ipv4.parse("10.77.0.9"))))
+        val rich = Profile(
+            "https://hub.example", privKey,
+            AgentConfig(
+                "", 42u, 7u, "Pixel", Prefix.parse("10.77.0.2/16"), Endpoint("10.77.0.1", 7180),
+                Peer(hubPubKeyHex, Endpoint("hub.example", 51820), listOf(Prefix.parse("10.77.0.0/16")), 25),
+                emptyList(), null, null,
+                RelayConfig(
+                    51821, "d".repeat(64), emptyList(), emptyList(),
+                    listOf(
+                        ExternalRoute(Ipv4.parse("10.77.0.3"), routeLan, "Home"),
+                        ExternalRoute(Ipv4.parse("10.77.0.3"), routeLab, "Lab"),
+                    ),
+                ),
+                dns,
+            ),
+        )
+        val bootstrap = bootstrapProfile()
+
+        // Cold cache seeds empty.
+        assertEquals(InterfaceConfig(), cache.seed(bootstrap, emptyList(), acceptExternalRoutes = true, acceptDns = true))
+
+        cache.update(rich)
+
+        // Matching identity on cellular seeds both external routes and OS DNS.
+        val cellularSeed = cache.seed(bootstrap, emptyList(), acceptExternalRoutes = true, acceptDns = true)
+        assertEquals(setOf(routeLan, routeLab), cellularSeed.externalRoutes)
+        assertEquals(OsDnsConfig(enabled = true, searchDomain = "warren.internal"), cellularSeed.osDns)
+        assertEquals(dns, cellularSeed.cachedDns)
+        assertEquals(listOf(routeLan, routeLab), cellularSeed.cachedExternalCidrs)
+
+        // Wi-Fi LAN overlap filters out conflicting external route.
+        val wifiSeed = cache.seed(bootstrap, listOf(Prefix.parse("192.168.1.42/24")), acceptExternalRoutes = true, acceptDns = true)
+        assertEquals(setOf(routeLab), wifiSeed.externalRoutes)
+
+        // Opt-out preferences suppress OS routes and DNS without wiping cache.
+        val optedOut = cache.seed(bootstrap, emptyList(), acceptExternalRoutes = false, acceptDns = false)
+        assertEquals(emptySet<Prefix>(), optedOut.externalRoutes)
+        assertEquals(OsDnsConfig(), optedOut.osDns)
+        assertEquals(OsDnsConfig(enabled = true, searchDomain = "warren.internal"),
+            cache.seed(bootstrap, emptyList(), acceptExternalRoutes = true, acceptDns = true).osDns)
+
+        // Identity mismatch clears cache and returns empty.
+        val otherServer = Profile("https://other.example", privKey, bootstrap.config)
+        assertEquals(InterfaceConfig(), cache.seed(otherServer, emptyList(), acceptExternalRoutes = true, acceptDns = true))
+        assertEquals(InterfaceConfig(), cache.seed(bootstrap, emptyList(), acceptExternalRoutes = true, acceptDns = true))
+
+        // Explicit clear (revocation / profile replacement) empties cache.
+        cache.update(rich)
+        cache.clear()
+        assertEquals(InterfaceConfig(), cache.seed(bootstrap, emptyList(), acceptExternalRoutes = true, acceptDns = true))
+    }
+
+    @Test
+    fun transientTunnelSetupErrorClassificationAndBackoffBudget() {
+        class FakeErrno(val code: Int) : Exception("errno=$code")
+        val transientErrnos = setOf(103, 101, 99, 113, 13, 22)
+        val extract: (Throwable) -> Int? = { (it as? FakeErrno)?.code }
+
+        assertTrue(isTransientTunnelSetupError(BindException("Cannot assign requested address"), transientErrnos, extract))
+        assertTrue(isTransientTunnelSetupError(ConnectException("abort").initCause(FakeErrno(103)), transientErrnos, extract))
+        assertTrue(isTransientTunnelSetupError(IOException("wrap", IOException("inner", FakeErrno(101))), transientErrnos, extract))
+        assertFalse(isTransientTunnelSetupError(ConnectException("refused").initCause(FakeErrno(111)), transientErrnos, extract))
+        assertFalse(isTransientTunnelSetupError(SocketTimeoutException("timeout"), transientErrnos, extract))
+
+        val changedAt = 10_000_000_000L
+        val withinWindow = changedAt + 500_000_000L
+        val afterWindow = changedAt + INTERFACE_SETTLE_WINDOW_NANOS + 1L
+
+        // Backoff progression and hard cap.
+        assertEquals(
+            listOf(50L, 100L, 150L, 250L, 400L, null),
+            (0..5).map { transientSetupRetryDelayMs(first = true, withinWindow, changedAt, it, isTransientError = true) },
+        )
+        // Post-swap transient errors retry within the settle window, but not after it expires.
+        assertEquals(50L, transientSetupRetryDelayMs(first = false, withinWindow, changedAt, 0, isTransientError = true))
+        assertNull(transientSetupRetryDelayMs(first = false, afterWindow, changedAt, 0, isTransientError = true))
+        assertNull(transientSetupRetryDelayMs(first = true, withinWindow, changedAt, 0, isTransientError = false))
     }
 }

@@ -193,4 +193,25 @@ class TunnelControlStateTest {
         control.publishIfCurrent(gen, VpnStatus(Phase.CONNECTED))
         assertEquals(Phase.OFF, control.status.value.phase)
     }
+
+    @Test
+    fun beginDisconnectIfCurrentIgnoresStaleGenerationAndStopsCurrentGeneration() {
+        val control = TunnelControlState()
+        val gen1 = control.beginConnect()
+        val gen2 = control.beginConnect()
+
+        // Stale generation cannot tear down a newer connect generation.
+        assertNull(control.beginDisconnectIfCurrent(gen1))
+        assertEquals(true, control.desired)
+        assertEquals(gen2, control.generation)
+        assertEquals(Phase.CONNECTING, control.status.value.phase)
+
+        // Matching generation transitions desired to false and advances generation.
+        val disconnectGen = control.beginDisconnectIfCurrent(gen2)
+        assertTrue(disconnectGen != null && disconnectGen > gen2)
+        assertEquals(false, control.desired)
+        assertFalse(control.isCurrentDesired(gen2))
+        assertTrue(control.finishStopIfCurrent(disconnectGen!!, failed = true))
+        assertEquals(VpnStatus(Phase.OFF, failed = true), control.status.value)
+    }
 }

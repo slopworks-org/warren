@@ -190,4 +190,65 @@ class UnderlayTest {
             UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only), UnderlaySnapshot(202, Transport.OTHER, cellularIpv6Only),
         ), changes)
     }
+
+    @Test
+    fun wifiTwoStageUlaThenGuaProvisioningKeepsSession() {
+        val changes = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int> { changes.add(it) }
+        val ulaStage = wifi.copy(
+            addresses = wifi.addresses + (ip("fdd0:1234:5678::42") to 64),
+            routes = wifi.routes + route("fdd0:1234:5678::", 64),
+        )
+        val guaStage = ulaStage.copy(
+            addresses = ulaStage.addresses + (ip("2a02:db8:1::99") to 64),
+            routes = ulaStage.routes + setOf(route("2a02:db8:1::", 64), wifiV6),
+        )
+        val secondDefault = guaStage.copy(
+            routes = guaStage.routes + wifiV6.copy(gateway = "fe80::99"),
+        )
+
+        tracker.available(105); tracker.capabilities(105, Transport.WIFI)
+        tracker.properties(105, wifi)
+        tracker.properties(105, ulaStage)
+        tracker.properties(105, guaStage)
+        assertEquals(listOf(UnderlaySnapshot(105, Transport.WIFI, wifi)), changes)
+
+        // Adding a conflicting second IPv6 default route must still rebind.
+        tracker.properties(105, secondDefault)
+        assertEquals(listOf(
+            UnderlaySnapshot(105, Transport.WIFI, wifi),
+            UnderlaySnapshot(105, Transport.WIFI, secondDefault),
+        ), changes)
+    }
+
+    @Test
+    fun ipv6OnlyCellularAdditionalUnicastPrefixRouteKeepsSession() {
+        val changes = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int> { changes.add(it) }
+        val ipv6Only = UnderlayLinks(
+            "rmnet_data1",
+            setOf(ip("2001:db8::1") to 64),
+            setOf(wifiV6, route("2001:db8::", 64)),
+            1420,
+        )
+        val withNat64AndPrivacy = ipv6Only.copy(
+            addresses = ipv6Only.addresses + (ip("2001:db8::beef") to 64),
+            routes = ipv6Only.routes + route("64:ff9b::", 96),
+        )
+        val withBroadPrefix = withNat64AndPrivacy.copy(
+            routes = withNat64AndPrivacy.routes + route("2000::", 3),
+        )
+
+        tracker.available(301); tracker.capabilities(301, Transport.OTHER)
+        tracker.properties(301, ipv6Only)
+        tracker.properties(301, withNat64AndPrivacy)
+        assertEquals(listOf(UnderlaySnapshot(301, Transport.OTHER, ipv6Only)), changes)
+
+        // Overly broad prefix (< /10) must still trigger a rebind.
+        tracker.properties(301, withBroadPrefix)
+        assertEquals(listOf(
+            UnderlaySnapshot(301, Transport.OTHER, ipv6Only),
+            UnderlaySnapshot(301, Transport.OTHER, withBroadPrefix),
+        ), changes)
+    }
 }
