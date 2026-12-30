@@ -9,9 +9,12 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type lanRelay struct {
@@ -499,4 +502,149 @@ func TestHubInPlaceAllowedIpsUpdatePreservesSession(t *testing.T) {
 	)))
 	a.tun.read <- ipPacket(a.ip, lab.peers[1].ip, 3)
 	expectPacket(t, hub2Tun.written, 3)
+}
+
+func TestSwapTunPreservesSessionsDnsAndZeroRxErrors(t *testing.T) {
+	t.Cleanup(func() {
+		setDebugLogging(false)
+		_ = drainNativeLogs()
+	})
+	setDebugLogging(true)
+	_ = drainNativeLogs()
+
+	lab := newNativeLab(t)
+	a, b := &lab.peers[0], &lab.peers[1]
+	lab.send(t, 0, 1, true)
+	lab.renewLAN(t)
+	lab.proveLAN(t)
+	lab.send(t, 0, 2, false)
+
+	requireOK(t, a.engine.dns.configure("enabled=1\nvirtual_ip=10.77.0.1\ndomain=warren.internal\nhost=nas 10.77.0.9\n"))
+	uapiField := func(conf, key string) string {
+		for line := range strings.SplitSeq(conf, "\n") {
+			if v, ok := strings.CutPrefix(line, key+"="); ok {
+				return v
+			}
+		}
+		return ""
+	}
+	before, err := a.engine.hub.IpcGet()
+	requireOK(t, err)
+	handshakeBefore := uapiField(before, "last_handshake_time_sec")
+	if handshakeBefore == "" || handshakeBefore == "0" {
+		t.Fatalf("expected active hub handshake before swap, got %q", handshakeBefore)
+	}
+
+	oldTun := a.tun
+	newTun := memoryBuf(16)
+	requireOK(t, a.engine.swapTun(newTun))
+	a.tun = newTun
+
+	select {
+	case <-oldTun.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old TUN was not closed by swapTun")
+	}
+
+	if errs := a.engine.metrics.tunRxErrs.Load(); errs != 0 {
+		t.Fatalf("expected zero tunRxErrs after swapTun, got %d", errs)
+	}
+	logs := drainNativeLogs()
+	if strings.Contains(logs, "tun read error") {
+		t.Fatalf("unexpected spurious tun read error after swapTun:\n%s", logs)
+	}
+
+	after, err := a.engine.hub.IpcGet()
+	requireOK(t, err)
+	if handshakeAfter := uapiField(after, "last_handshake_time_sec"); handshakeAfter != handshakeBefore {
+		t.Fatalf("swapTun cleared hub handshake: before=%s after=%s", handshakeBefore, handshakeAfter)
+	}
+
+	// Verify hub inbound, LAN direct bidirectional, and DNS reply all work on the swapped TUN.
+	lab.hubPort.enqueue(ipPacket(b.ip, a.ip, 10))
+	expectPacket(t, newTun.written, 10)
+	lab.send(t, 0, 11, false)
+	lab.send(t, 1, 12, false)
+
+	sendDNSQuery(t, newTun.read, 54321, 0x1234, "nas.warren.internal", dnsmessage.TypeA)
+	reply := readDNSReply(t, newTun.written, 5*time.Second)
+	if reply.hdr.RCode != dnsmessage.RCodeSuccess || len(reply.answers) != 1 {
+		t.Fatalf("expected DNS answer on swapped TUN, got rcode=%v answers=%d", reply.hdr.RCode, len(reply.answers))
+	}
+}
+
+func TestSwapTunConcurrentWritersAndPostClose(t *testing.T) {
+	lab := newNativeLab(t)
+	a, b := &lab.peers[0], &lab.peers[1]
+	requireOK(t, a.engine.dns.configure("enabled=1\nvirtual_ip=10.77.0.1\ndomain=warren.internal\nhost=nas 10.77.0.9\n"))
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		pkt := ipPacket(b.ip, a.ip, 77)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = a.engine.hubPort.Write([][]byte{pkt}, 0)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		payload := buildDNSQuery(t, 0x4242, "nas.warren.internal", dnsmessage.TypeA)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				a.engine.dns.writeReply(testControlIP, 55000, payload)
+			}
+		}
+	}()
+
+	drainDone := make(chan struct{})
+	var drainWG sync.WaitGroup
+	drain := func(m *memoryTun) {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			for {
+				select {
+				case <-m.written:
+				case <-m.done:
+					return
+				case <-drainDone:
+					return
+				}
+			}
+		}()
+	}
+	drain(a.tun)
+	for range 8 {
+		next := memoryBuf(64)
+		drain(next)
+		requireOK(t, a.engine.swapTun(next))
+		a.tun = next
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	close(drainDone)
+	drainWG.Wait()
+
+	// Closing the engine makes subsequent swapTun fail with net.ErrClosed and close the new TUN.
+	a.engine.close()
+	extra := memory()
+	if err := a.engine.swapTun(extra); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed from swapTun after close, got %v", err)
+	}
+	select {
+	case <-extra.done:
+	default:
+		t.Fatal("rejected TUN was not closed after swapTun on closed engine")
+	}
 }

@@ -50,17 +50,17 @@ internal data class UnderlayLinks(
         if (addedRoutes.any { it.destination !is Inet6Address || !it.unicast }) return false
         val hasIpv4Default = previous.addresses.any { it.first is Inet4Address } &&
             previous.routes.any { it.destination is Inet4Address && it.prefixLength == 0 && it.unicast }
-        if (addedRoutes.isEmpty()) {
-            val hasIpv6Default = previous.addresses.any { it.first is Inet6Address && !it.first.isLinkLocalAddress } &&
-                previous.routes.any { it.destination is Inet6Address && it.prefixLength == 0 && it.unicast }
-            return hasIpv4Default || hasIpv6Default
+        val hasIpv6Default = previous.addresses.any { it.first is Inet6Address && !it.first.isLinkLocalAddress } &&
+            previous.routes.any { it.destination is Inet6Address && it.prefixLength == 0 && it.unicast }
+        if (!hasIpv4Default && !hasIpv6Default) return false
+        if (addedRoutes.isEmpty()) return true
+        val addedDefaults = addedRoutes.count { it.prefixLength == 0 }
+        if (addedDefaults > 1) return false
+        if (addedDefaults == 1 && previous.routes.any { it.destination is Inet6Address && it.prefixLength == 0 }) {
+            return false
         }
-        if (!hasIpv4Default) return false
-        val oldIpv6 = previous.routes.filter { it.destination is Inet6Address }
-        if (oldIpv6.any { it.prefixLength == 0 } || addedRoutes.count { it.prefixLength == 0 } > 1) return false
         return addedRoutes.filter { it.prefixLength != 0 }.all { route ->
-            route.prefixLength >= 10 && !route.destination.isLinkLocalAddress &&
-                oldIpv6.all { it.prefixLength >= 10 && it.destination.isLinkLocalAddress }
+            route.prefixLength >= 10 && !route.destination.isLinkLocalAddress
         }
     }
 }

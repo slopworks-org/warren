@@ -12,7 +12,7 @@ import (
 const mtu = 1376
 
 type packetPort struct {
-	tun      tun.Device
+	write    func([][]byte, int) (int, error)
 	incoming chan []byte
 	done     chan struct{}
 	events   chan tun.Event
@@ -24,7 +24,11 @@ type packetPort struct {
 }
 
 func newPort(input tun.Device) *packetPort {
-	return &packetPort{tun: input, incoming: make(chan []byte, 256), done: make(chan struct{}), events: make(chan tun.Event)}
+	return newPortWriter(input.Write)
+}
+
+func newPortWriter(write func([][]byte, int) (int, error)) *packetPort {
+	return &packetPort{write: write, incoming: make(chan []byte, 256), done: make(chan struct{}), events: make(chan tun.Event)}
 }
 
 func (p *packetPort) File() *os.File           { return nil }
@@ -56,7 +60,7 @@ func (p *packetPort) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 func (p *packetPort) Write(bufs [][]byte, offset int) (int, error) {
 	for i, buf := range bufs {
 		if p.fromPeer(buf[offset:]) {
-			if _, err := p.tun.Write(bufs[i:i+1], offset); err != nil {
+			if _, err := p.write(bufs[i:i+1], offset); err != nil {
 				if p.onTxErr != nil {
 					p.onTxErr(err)
 				}
