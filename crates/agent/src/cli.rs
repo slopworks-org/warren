@@ -11,7 +11,8 @@ warren — Warren agent
 
 USAGE:
     warren up --server <URL> (--token <TOKEN> | --token-stdin) [--name <NAME>]
-              [--interface <IFACE>] [--gateway] [--no-accept-routes] [--no-accept-dns]
+              [--interface <IFACE>] [--gateway] [--advertise-exit-node]
+              [--no-accept-routes] [--no-accept-dns]
               [--manage-firewall <on|off> | --no-manage-firewall] [--fwmark <VAL>]
               [--dns-manage-os <on|off>] [--dns-listen <ADDR|auto>] [--force]
     warren run                 keep the tunnel up (run this as a service)
@@ -20,6 +21,12 @@ USAGE:
     warren routes [--gateway <on|off>] [--accept <on|off>]
                   [--manage-firewall <on|off>] [--fwmark <u32|0xHEX|off>]
                                show or update local subnet routing settings
+    warren exit [status]       show exit node advertise and client routing state
+    warren exit list           list available exit nodes
+    warren exit advertise <on|off>
+                               advertise this device as an exit node (Linux/OpenWrt)
+    warren exit use <NAME|IP>  route internet traffic through an authorized exit node
+    warren exit off            disable exit node routing (return to direct internet)
     warren dns [--accept <on|off>] [--manage-os <on|off>]
                [--listen <127.x.x.x:port|auto>]
                                show or update local split-DNS settings
@@ -63,11 +70,22 @@ pub enum Service {
     Restart,
 }
 
+/// Subcommands under `warren exit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExitCommand {
+    Status,
+    List,
+    Advertise(bool),
+    Use(String),
+    Off,
+}
+
 /// Optional enrollment overrides passed to `warren up`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpOptions {
     pub token_stdin: bool,
     pub gateway: Option<bool>,
+    pub advertise_exit_node: Option<bool>,
     pub accept_routes: Option<bool>,
     pub manage_firewall: Option<bool>,
     pub fwmark: Option<u32>,
@@ -85,6 +103,7 @@ pub enum Command {
     Run,
     Status { json: bool },
     Routes { gateway: Option<bool>, accept: Option<bool>, manage_firewall: Option<bool>, fwmark: Option<u32> },
+    Exit(ExitCommand),
     Dns { accept: Option<bool>, manage_os: Option<bool>, listen: Option<DnsListen> },
     Update { check: bool, remote: Option<bool>, channel: Option<UpdateChannel> },
     Down,
@@ -114,7 +133,32 @@ fn parse_on_off(flag: &str, value: &str) -> Result<bool> {
     }
 }
 
-fn parse_command(it: &mut impl Iterator<Item = String>) -> Result<Command> {
+fn parse_exit_command(it: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Result<Command> {
+    if it.peek().is_some_and(|w| w.starts_with('-')) {
+        return Ok(Command::Exit(ExitCommand::Status));
+    }
+    match it.next().as_deref() {
+        None | Some("status") => Ok(Command::Exit(ExitCommand::Status)),
+        Some("list") => Ok(Command::Exit(ExitCommand::List)),
+        Some("off") => Ok(Command::Exit(ExitCommand::Off)),
+        Some("advertise") => {
+            let val = it.next().ok_or_else(|| Error::Usage("`warren exit advertise` needs on or off".into()))?;
+            Ok(Command::Exit(ExitCommand::Advertise(parse_on_off("advertise", &val)?)))
+        }
+        Some("use") => {
+            let target = it
+                .next()
+                .filter(|s| !s.starts_with('-'))
+                .ok_or_else(|| Error::Usage("`warren exit use` needs a node name or overlay IP".into()))?;
+            let validated = crate::routing::parse_use_exit(&target)?;
+            Ok(Command::Exit(ExitCommand::Use(validated)))
+        }
+        Some("help") => Ok(Command::Help),
+        Some(other) => Err(Error::Usage(format!("unknown exit command {other:?}"))),
+    }
+}
+
+fn parse_command(it: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Result<Command> {
     match it.next().as_deref() {
         Some("service") => match it.next().as_deref() {
             Some("install") => Ok(Command::Service(Service::Install)),
@@ -127,6 +171,7 @@ fn parse_command(it: &mut impl Iterator<Item = String>) -> Result<Command> {
         Some("run") => Ok(Command::Run),
         Some("status") => Ok(Command::Status { json: false }),
         Some("routes") => Ok(Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: None }),
+        Some("exit") => parse_exit_command(it),
         Some("dns") => Ok(Command::Dns { accept: None, manage_os: None, listen: None }),
         Some("update") => Ok(Command::Update { check: false, remote: None, channel: None }),
         Some("down") => Ok(Command::Down),
@@ -138,7 +183,7 @@ fn parse_command(it: &mut impl Iterator<Item = String>) -> Result<Command> {
 
 impl Args {
     pub fn parse(words: impl IntoIterator<Item = String>) -> Result<Args> {
-        let mut it = words.into_iter();
+        let mut it = words.into_iter().peekable();
         let command = parse_command(&mut it)?;
         let mut args = Args {
             command,
@@ -186,6 +231,7 @@ impl Args {
             "--log-level" => self.log_level = Some(value()?),
             "--force"
             | "--forget"
+            | "--advertise-exit-node"
             | "--no-accept-routes"
             | "--no-accept-dns"
             | "--no-manage-firewall"
@@ -213,6 +259,7 @@ impl Args {
             (Command::Up(o), "--token-stdin") => o.token_stdin = true,
             (Command::Status { json }, "--json") => *json = true,
             (Command::Up(o), "--gateway") if !has_inline => o.gateway = Some(true),
+            (Command::Up(o), "--advertise-exit-node") if !has_inline => o.advertise_exit_node = Some(true),
             (Command::Routes { gateway, .. }, "--gateway") => *gateway = Some(parse_on_off(flag, &value()?)?),
             (Command::Routes { accept, .. } | Command::Dns { accept, .. }, "--accept") => {
                 *accept = Some(parse_on_off(flag, &value()?)?);
@@ -281,6 +328,7 @@ mod tests {
             Command::Up(UpOptions {
                 token_stdin: true,
                 gateway: None,
+                advertise_exit_node: None,
                 accept_routes: None,
                 manage_firewall: Some(false),
                 fwmark: Some(0x0020_0000),
@@ -403,6 +451,40 @@ mod tests {
             "up --server https://x --token wrt_a --no-manage-firewall=1",
             "up --server https://x --token wrt_a --accept off",
             "up --server https://x --token wrt_a --dns-listen 192.168.1.1:53",
+        ] {
+            assert!(parse(invalid).is_err(), "expected error for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn parses_exit_subcommands_and_up_advertise_flag() {
+        assert_eq!(parse("exit").unwrap().command, Command::Exit(ExitCommand::Status));
+        assert_eq!(parse("exit status").unwrap().command, Command::Exit(ExitCommand::Status));
+        let with_dir = parse("exit --config-dir /tmp/w").unwrap();
+        assert_eq!(with_dir.command, Command::Exit(ExitCommand::Status));
+        assert_eq!(with_dir.paths.config_dir, PathBuf::from("/tmp/w"));
+        assert_eq!(parse("exit --help").unwrap().command, Command::Help);
+        assert_eq!(parse("exit list").unwrap().command, Command::Exit(ExitCommand::List));
+        assert_eq!(parse("exit advertise on").unwrap().command, Command::Exit(ExitCommand::Advertise(true)));
+        assert_eq!(parse("exit advertise off").unwrap().command, Command::Exit(ExitCommand::Advertise(false)));
+        assert_eq!(
+            parse("exit use home-router").unwrap().command,
+            Command::Exit(ExitCommand::Use("home-router".into()))
+        );
+        assert_eq!(parse("exit use 10.77.0.2").unwrap().command, Command::Exit(ExitCommand::Use("10.77.0.2".into())));
+        assert_eq!(parse("exit off").unwrap().command, Command::Exit(ExitCommand::Off));
+
+        let up_exit = parse("up --server https://x --token wrt_a --advertise-exit-node").unwrap();
+        assert_eq!(up_exit.command, Command::Up(UpOptions { advertise_exit_node: Some(true), ..UpOptions::default() }));
+
+        for invalid in [
+            "exit advertise",
+            "exit advertise yes",
+            "exit use",
+            "exit use --config-dir /tmp",
+            "exit bogus",
+            "up --server https://x --token wrt_a --advertise-exit-node=on",
+            "status --advertise-exit-node",
         ] {
             assert!(parse(invalid).is_err(), "expected error for {invalid:?}");
         }

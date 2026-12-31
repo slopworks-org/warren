@@ -142,6 +142,8 @@ type engineMetrics struct {
 	lanTxPkts, lanTxBytes, lanRxPkts, lanRxBytes     atomic.Uint64
 	lanTxDrop, lanTxFallback, lanRxDrop, lanQueueDrop atomic.Uint64
 
+	exitTxPkts, exitRxPkts, exitDrop atomic.Uint64
+
 	relayTxPkts, relayTxBytes, relayRxPkts, relayRxBytes     atomic.Uint64
 	relayRegSent, relayKeepalive                             atomic.Uint64
 	relayDropAuth, relayDropReplay, relayDropUnknown         atomic.Uint64
@@ -272,6 +274,9 @@ func (e *engine) metricsSnapshot(now time.Time) string {
 	peerCount := len(e.peers)
 	pinnedCount := len(e.pinned)
 	subnetCount := len(e.subnets)
+	exitSelected := e.exitSelected
+	exitGW := e.exitGW
+	exitActive := exitSelected && exitGW != 0 && e.peers[exitGW] != nil && e.authorized(elapsedNow)
 	var directList []string
 	for ip, p := range e.peers {
 		if e.direct(ip, elapsedNow) {
@@ -297,6 +302,12 @@ func (e *engine) metricsSnapshot(now time.Time) string {
 	fmt.Fprintf(&b, "\nlan tx=%d(%dB) rx=%d(%dB) tx_drop=%d fallback=%d rx_drop=%d q_drop=%d",
 		m.lanTxPkts.Load(), m.lanTxBytes.Load(), m.lanRxPkts.Load(), m.lanRxBytes.Load(),
 		m.lanTxDrop.Load(), m.lanTxFallback.Load(), m.lanRxDrop.Load(), m.lanQueueDrop.Load())
+	exitGWStr := "none"
+	if exitGW != 0 {
+		exitGWStr = formatIPv4(exitGW)
+	}
+	fmt.Fprintf(&b, "\nexit exit_selected=%t exit_active=%t exit_gw=%s tx=%d rx=%d drop=%d",
+		exitSelected, exitActive, exitGWStr, m.exitTxPkts.Load(), m.exitRxPkts.Load(), m.exitDrop.Load())
 	fmt.Fprintf(&b, "\nrelay tx=%d(%dB) rx=%d(%dB) reg=%d pong=%d drop_auth=%d drop_replay=%d drop_unk=%d send_err=%d direct_tx=%d direct_rx=%d direct_err=%d",
 		m.relayTxPkts.Load(), m.relayTxBytes.Load(), m.relayRxPkts.Load(), m.relayRxBytes.Load(),
 		m.relayRegSent.Load(), m.relayKeepalive.Load(), m.relayDropAuth.Load(), m.relayDropReplay.Load(),

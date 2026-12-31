@@ -10,11 +10,13 @@ use crate::selfupdate::{open_policy_dir, policy_lock_path};
 use crate::state::{self, Paths};
 use crate::update_files::lock;
 use os::{BackendKind, OsDns};
+pub use server::ExitDnsMode;
 use server::{DnsServer, DnsTable};
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs::File;
 use std::net::SocketAddrV4;
+use std::path::PathBuf;
 use warren_proto::dns::format_nameserver;
 use warren_proto::{DnsConfig, DnsHost, Kv};
 
@@ -321,13 +323,14 @@ fn select_backend(manage_os: bool) -> BackendKind {
     if manage_os { os::detect_backend() } else { BackendKind::StubOnly }
 }
 
-fn target_listen_addrs(backend: &BackendKind, listen: Option<SocketAddrV4>) -> Vec<SocketAddrV4> {
-    if let Some(addr) = listen { vec![addr] } else { os::preferred_listen_addrs(backend) }
+fn target_listen_addrs(backend: &BackendKind, listen: Option<SocketAddrV4>, full_tunnel: bool) -> Vec<SocketAddrV4> {
+    if let Some(addr) = listen { vec![addr] } else { os::preferred_listen_addrs(backend, full_tunnel) }
 }
 
 /// Owns the live local DNS resolver and OS DNS hooks inside the daemon loop.
 pub struct DnsManager {
     backend: BackendKind,
+    backup_dir: PathBuf,
     os_dns: OsDns,
     server: Option<DnsServer>,
     server_desired_addrs: Vec<SocketAddrV4>,
@@ -337,16 +340,25 @@ pub struct DnsManager {
 }
 
 impl DnsManager {
-    /// Initializes a DNS manager for the current platform with the initial `policy`.
+    /// Initializes a DNS manager for the current platform with the initial `policy` and persistent `backup_dir`.
     #[must_use]
-    pub fn new(policy: DnsPolicy) -> Self {
+    pub fn new(policy: DnsPolicy, backup_dir: PathBuf) -> Self {
         let backend = select_backend(policy.manage_os);
-        let os_dns = OsDns::new(backend.clone());
+        let os_dns = OsDns::new(backend.clone(), backup_dir.clone());
         let status = DnsStatus {
             backend: if policy.accept_dns { "disabled" } else { "opted_out" }.to_string(),
             ..DnsStatus::default()
         };
-        Self { backend, os_dns, server: None, server_desired_addrs: Vec::new(), policy, status, active_iface: None }
+        Self {
+            backend,
+            backup_dir,
+            os_dns,
+            server: None,
+            server_desired_addrs: Vec::new(),
+            policy,
+            status,
+            active_iface: None,
+        }
     }
 
     /// Updates the local DNS policy and reports whether it changed.
@@ -376,7 +388,7 @@ impl DnsManager {
                 self.os_dns.teardown(target.as_deref());
             }
             self.backend = select_backend(self.policy.manage_os);
-            self.os_dns = OsDns::new(self.backend.clone());
+            self.os_dns = OsDns::new(self.backend.clone(), self.backup_dir.clone());
         }
     }
 
@@ -397,9 +409,18 @@ impl DnsManager {
         };
     }
 
-    /// Reconciles the local stub and OS DNS hooks with the current config, policy, and routes.
-    pub fn reconcile(&mut self, iface: &str, cfg: &DnsConfig, effective: &EffectiveRoutes, tunnel_active: bool) {
-        if !tunnel_active || cfg.is_empty() || !self.policy.accept_dns {
+    /// Reconciles the local stub and OS DNS hooks with the current config, policy, routes, and exit-DNS mode.
+    pub fn reconcile(
+        &mut self,
+        iface: &str,
+        cfg: &DnsConfig,
+        effective: &EffectiveRoutes,
+        tunnel_active: bool,
+        exit_mode: &ExitDnsMode,
+    ) {
+        let full_tunnel = *exit_mode != ExitDnsMode::Off;
+        let want_split = self.policy.accept_dns && !cfg.is_empty();
+        if !tunnel_active || (!want_split && !full_tunnel) {
             self.stop_active(Some(iface));
             self.sync_backend(iface);
             let backend = if self.policy.accept_dns { "disabled" } else { "opted_out" };
@@ -408,13 +429,15 @@ impl DnsManager {
         }
 
         self.sync_backend(iface);
-        let desired_addrs = target_listen_addrs(&self.backend, self.policy.listen);
+        let desired_addrs = target_listen_addrs(&self.backend, self.policy.listen, full_tunnel);
         if self.server.is_some() && self.server_desired_addrs != desired_addrs {
             self.server = None;
             self.server_desired_addrs.clear();
         }
 
-        let table = DnsTable::from_config(cfg);
+        let empty_cfg = DnsConfig::default();
+        let active_cfg = if self.policy.accept_dns { cfg } else { &empty_cfg };
+        let table = DnsTable::from_config(active_cfg, exit_mode);
         let listen = if let Some(srv) = &self.server {
             srv.update_table(table);
             srv.local_addr()
@@ -422,13 +445,13 @@ impl DnsManager {
             match DnsServer::start(&desired_addrs, table) {
                 Ok(srv) => {
                     let addr = srv.local_addr();
-                    crate::log!(Info, "local split-DNS resolver started", listen = addr);
+                    crate::log!(Info, "local DNS resolver started", listen = addr);
                     self.server = Some(srv);
                     self.server_desired_addrs = desired_addrs;
                     addr
                 }
                 Err(e) => {
-                    crate::log!(Error, "cannot start local split-DNS resolver", error = e);
+                    crate::log!(Error, "cannot start local DNS resolver", error = e);
                     self.stop_active(Some(iface));
                     self.set_status("disabled", None, cfg, &BTreeSet::new(), effective);
                     return;
@@ -437,7 +460,7 @@ impl DnsManager {
         };
 
         self.active_iface = Some(iface.to_string());
-        let (backend_name, conflicted_zones) = match self.os_dns.apply(iface, listen, cfg) {
+        let (backend_name, conflicted_zones) = match self.os_dns.apply(iface, listen, active_cfg, exit_mode) {
             Ok(report) => {
                 for zone in &report.conflicted_zones {
                     crate::log!(
@@ -449,7 +472,7 @@ impl DnsManager {
                 (report.backend, report.conflicted_zones)
             }
             Err(e) => {
-                crate::log!(Warn, "cannot apply OS split-DNS hooks; local stub remains active", error = e);
+                crate::log!(Warn, "cannot apply OS DNS hooks; local stub remains active", error = e);
                 ("stub-only", BTreeSet::new())
             }
         };
@@ -562,16 +585,33 @@ mod tests {
             rules: Vec::new(),
             hosts: vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }],
         };
-        let mut mgr = DnsManager::new(DnsPolicy { accept_dns: true, manage_os: false, listen: Some(addr1) });
-        mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true);
+        let mut mgr = DnsManager::new(
+            DnsPolicy { accept_dns: true, manage_os: false, listen: Some(addr1) },
+            PathBuf::from(crate::state::DEFAULT_RUN_DIR),
+        );
+        mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true, &ExitDnsMode::Off);
         assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("stub-only", Some(addr1)));
 
         assert!(mgr.set_policy(DnsPolicy { accept_dns: true, manage_os: false, listen: Some(addr2) }));
-        mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true);
+        mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true, &ExitDnsMode::Off);
         assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("stub-only", Some(addr2)));
 
         assert!(mgr.set_policy(DnsPolicy { accept_dns: false, manage_os: false, listen: Some(addr2) }));
-        mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true);
+        mgr.reconcile("warren0", &cfg, &EffectiveRoutes::default(), true, &ExitDnsMode::Off);
+        assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("opted_out", None));
+
+        // Exit DNS keeps stub running even when split-DNS is empty or opted out.
+        mgr.reconcile(
+            "warren0",
+            &DnsConfig::default(),
+            &EffectiveRoutes::default(),
+            true,
+            &ExitDnsMode::Active(vec![Ipv4Addr::new(1, 1, 1, 1)]),
+        );
+        assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("stub-only", Some(addr2)));
+        mgr.reconcile("warren0", &DnsConfig::default(), &EffectiveRoutes::default(), true, &ExitDnsMode::FailClosed);
+        assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("stub-only", Some(addr2)));
+        mgr.reconcile("warren0", &DnsConfig::default(), &EffectiveRoutes::default(), true, &ExitDnsMode::Off);
         assert_eq!((mgr.status().backend.as_str(), mgr.status().listen), ("opted_out", None));
     }
 

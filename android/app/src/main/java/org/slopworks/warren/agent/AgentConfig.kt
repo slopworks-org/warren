@@ -1,5 +1,6 @@
 package org.slopworks.warren.agent
 
+import androidx.compose.runtime.Immutable
 import java.net.InetAddress
 import java.util.Base64
 
@@ -26,27 +27,31 @@ internal data class Ipv4(val bits: Int) {
 }
 
 internal data class Prefix(val ip: Ipv4, val bits: Int) {
-    init { require(bits in 1..32) }
+    init { require(bits in 0..32) }
 
-    val mask: Int get() = -1 shl (32 - bits)
+    val mask: Int get() = if (bits == 0) 0 else -1 shl (32 - bits)
     fun network(): Ipv4 = Ipv4(ip.bits and mask)
     fun isCanonical(): Boolean = (ip.bits and mask) == ip.bits
     fun contains(other: Ipv4) = (ip.bits and mask) == (other.bits and mask)
 
     fun overlaps(other: Prefix): Boolean {
-        val commonMask = -1 shl (32 - minOf(bits, other.bits))
+        val minBits = minOf(bits, other.bits)
+        val commonMask = if (minBits == 0) 0 else -1 shl (32 - minBits)
         return (ip.bits and commonMask) == (other.ip.bits and commonMask)
     }
 
     override fun toString() = "$ip/$bits"
 
     companion object {
+        internal val IPV4_DEFAULT = Prefix(Ipv4(0), 0)
         internal val SPECIAL_RANGES = listOf("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4").map(::parse)
 
         fun parse(text: String): Prefix {
             val slash = text.indexOf('/')
             require(slash > 0 && slash == text.lastIndexOf('/'))
-            return Prefix(Ipv4.parse(text.substring(0, slash)), text.substring(slash + 1).toInt())
+            val bits = text.substring(slash + 1).toInt()
+            require(bits in 1..32)
+            return Prefix(Ipv4.parse(text.substring(0, slash)), bits)
         }
 
         fun parseSubnet(text: String): Prefix = parse(text).also { p ->
@@ -117,12 +122,25 @@ internal data class ExternalRoute(val gatewayIp: Ipv4, val cidr: Prefix, val lab
     }
 }
 
+@Immutable
+internal data class ExitNode(val overlayIp: String, val name: String) {
+    companion object {
+        fun parse(row: String): Pair<Ipv4, ExitNode> {
+            val parts = row.split(' ', limit = 2)
+            val ip = Ipv4.parse(parts[0])
+            val name = validateOptionalLabel(parts.getOrNull(1)).orEmpty()
+            return ip to ExitNode(ip.toString(), name)
+        }
+    }
+}
+
 internal class RelayConfig(
     val port: Int,
     val secret: String,
     val peers: List<EncryptedPeer>,
     val hubIps: List<Ipv4>,
     val routes: List<ExternalRoute> = emptyList(),
+    val exitNodes: List<ExitNode> = emptyList(),
 )
 
 private fun isAsciiAlphaNum(ch: Char) = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
@@ -217,6 +235,8 @@ internal class AgentConfig(
     val routePage: RoutePage?,
     val relay: RelayConfig? = null,
     val dns: DnsConfig = DnsConfig(),
+    val exitNodes: List<ExitNode> = relay?.exitNodes.orEmpty(),
+    val exitDns: List<String> = emptyList(),
 ) {
     val requiresEncryption = relay != null || Pairs.parse(wire).requiresEncryption()
     val isBootstrap get() = version == BOOTSTRAP_VERSION
@@ -263,13 +283,15 @@ internal class AgentConfig(
                 fields.encode("mac"), fields.one("version").toULong(), fields.one("device_id").toULong(),
                 fields.one("name"), address, control, hub, lan, routePeers, routePage, relay,
                 parseDns(fields, address, controlIp),
+                relay?.exitNodes.orEmpty(),
+                parseExitDns(fields, controlIp),
             )
         }
 
         private fun parseRelay(
             fields: Pairs, address: Prefix, controlIp: Ipv4, hub: Peer, lan: List<Peer>, lanIps: List<Ipv4>,
         ): RelayConfig? {
-            if (listOf("relay_port", "relay_secret", "e2ee_peer", "e2ee_route", "hub_ip").all { fields.all(it).isEmpty() }) return null
+            if (listOf("relay_port", "relay_secret", "e2ee_peer", "e2ee_route", "e2ee_exit", "hub_ip").all { fields.all(it).isEmpty() }) return null
             val port = fields.one("relay_port").toInt().also { require(it in 1..65535) }
             val secret = fields.one("relay_secret").also { require(it.matches(Regex("[0-9a-f]{64}"))) }
             val peers = fields.all("e2ee_peer").map(EncryptedPeer::parse)
@@ -291,7 +313,34 @@ internal class AgentConfig(
                 require(key in subnetKeys && seenMeta.add(key))
                 key to meta.label
             }
-            return RelayConfig(port, secret, peers, hubIps, allSubnets.map { (gw, cidr) -> ExternalRoute(gw, cidr, labels[gw to cidr]) })
+            val seenExits = mutableSetOf<Ipv4>()
+            val exitNodes = fields.all("e2ee_exit").map { line ->
+                val (ip, node) = ExitNode.parse(line)
+                require(ip in pins && seenExits.add(ip))
+                ip to node
+            }.sortedBy { it.first.bits.toUInt() }.map { it.second }
+            return RelayConfig(
+                port,
+                secret,
+                peers,
+                hubIps,
+                allSubnets.map { (gw, cidr) -> ExternalRoute(gw, cidr, labels[gw to cidr]) },
+                exitNodes,
+            )
+        }
+
+        private fun parseExitDns(fields: Pairs, controlIp: Ipv4): List<String> {
+            val values = fields.all("exit_dns")
+            if (values.isEmpty()) return emptyList()
+            require(values.size == 1)
+            val raw = values.single()
+            require(raw.isNotEmpty())
+            val seen = linkedSetOf<Ipv4>()
+            for (part in raw.split(',')) {
+                val ip = Ipv4.parse(part)
+                require(Prefix.SPECIAL_RANGES.none { it.contains(ip) } && ip != controlIp && seen.add(ip) && seen.size <= 4)
+            }
+            return seen.map { it.toString() }
         }
 
         private fun parseDns(fields: Pairs, address: Prefix, controlIp: Ipv4): DnsConfig {

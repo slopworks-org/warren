@@ -588,3 +588,97 @@ func TestDNSIgnoresNonResponseQRAndPrunesBreakerOnConfigure(t *testing.T) {
 		t.Fatalf("unexpected breaker pruning result: hasStale=%v hasKept=%v", hasStale, hasKept)
 	}
 }
+
+func TestDNSExitModeTunnelsPublicQueriesAndFailsClosedWithoutUnderlayLeak(t *testing.T) {
+	const exitDNSIP = 0x01010101 // 1.1.1.1
+	lab := newTwoGatewayLab(t, 64)
+
+	underlayAddr, underlayHits := startMockUDPDNS(t, map[string][4]byte{
+		"example.com": {93, 184, 216, 34},
+		"leak.test":   {198, 51, 100, 1},
+	})
+	var exitDNSHits atomic.Int32
+	startTunDNSResponder(t, lab.gw1Tun, func(pkt []byte) {
+		select {
+		case lab.gw1Tun.read <- pkt:
+		case <-lab.gw1Tun.done:
+		}
+	}, exitDNSIP, map[string][4]byte{
+		"example.com": {93, 184, 216, 34},
+	}, nil, &exitDNSHits)
+
+	lab.client.setExit(testGW1IP, true)
+	requireOK(t, lab.client.configurePeers(
+		lab.clientUAPI([]string{"0.0.0.0/0"}, nil),
+		"10.77.0.3\n10.77.0.4",
+		lab.clientSpec,
+		lab.now()+testAuthorizationTTL,
+	))
+	lab.registerAll(t)
+
+	// 1. Exit mode active even with enabled=0 (simulating acceptDns=false) and default exit servers (1.1.1.1, 9.9.9.9).
+	requireOK(t, lab.client.dns.configure(strings.Join([]string{
+		"enabled=0",
+		"virtual_ip=10.77.0.1",
+		"hub_cidr=10.77.0.0/16",
+		"exit_mode=1",
+		"exit_available=1",
+		"underlay=" + underlayAddr,
+	}, "\n")))
+
+	sendDNSQuery(t, lab.clientTun.read, 51001, 0xa001, "example.com", dnsmessage.TypeA)
+	expectAnswerA(t, readDNSReply(t, lab.clientTun.written, 3*time.Second), [4]byte{93, 184, 216, 34})
+	if exitDNSHits.Load() != 1 || underlayHits.Load() != 0 {
+		t.Fatalf("expected exit DNS via tunnel with zero underlay hits, got exit=%d underlay=%d",
+			exitDNSHits.Load(), underlayHits.Load())
+	}
+
+	// 2. Exit mode + internal domain still answers local names and tunnels public queries.
+	requireOK(t, lab.client.dns.configure(strings.Join([]string{
+		"enabled=1",
+		"virtual_ip=10.77.0.1",
+		"hub_cidr=10.77.0.0/16",
+		"domain=warren.internal",
+		"host=nas 10.77.0.4",
+		"exit_mode=1",
+		"exit_available=1",
+		"exit_servers=1.1.1.1",
+		"underlay=" + underlayAddr,
+	}, "\n")))
+	sendDNSQuery(t, lab.clientTun.read, 51002, 0xa002, "nas.warren.internal", dnsmessage.TypeA)
+	expectAnswerA(t, readDNSReply(t, lab.clientTun.written, 2*time.Second), [4]byte{10, 77, 0, 4})
+
+	// 3. Exit unavailable -> immediate SERVFAIL with zero underlay and zero tunnel hits.
+	lab.client.setExit(0, true)
+	requireOK(t, lab.client.dns.configure(strings.Join([]string{
+		"enabled=1",
+		"virtual_ip=10.77.0.1",
+		"hub_cidr=10.77.0.0/16",
+		"domain=warren.internal",
+		"host=nas 10.77.0.4",
+		"rule=ext.test " + underlayAddr,
+		"exit_mode=1",
+		"exit_available=0",
+		"exit_servers=1.1.1.1",
+		"underlay=" + underlayAddr,
+	}, "\n")))
+
+	start := time.Now()
+	sendDNSQuery(t, lab.clientTun.read, 51003, 0xa003, "example.com", dnsmessage.TypeA)
+	if rep := readDNSReply(t, lab.clientTun.written, 2*time.Second); rep.hdr.RCode != dnsmessage.RCodeServerFailure || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("expected fast SERVFAIL when exit unavailable, got %v (%v)", rep.hdr.RCode, time.Since(start))
+	}
+
+	// Split rule pointing at a public/loopback server also fails closed without touching underlay.
+	sendDNSQuery(t, lab.clientTun.read, 51004, 0xa004, "a.ext.test", dnsmessage.TypeA)
+	if rep := readDNSReply(t, lab.clientTun.written, 2*time.Second); rep.hdr.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL for split rule while exit unavailable, got %v", rep.hdr.RCode)
+	}
+	if underlayHits.Load() != 0 {
+		t.Fatalf("underlay DNS leaked during exit mode (%d hits)", underlayHits.Load())
+	}
+
+	// Local internal names still resolve while exit node is unavailable!
+	sendDNSQuery(t, lab.clientTun.read, 51005, 0xa005, "nas.warren.internal", dnsmessage.TypeA)
+	expectAnswerA(t, readDNSReply(t, lab.clientTun.written, 2*time.Second), [4]byte{10, 77, 0, 4})
+}

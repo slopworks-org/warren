@@ -1,6 +1,6 @@
 //! Restart privileged commands through sudo before they access system state.
 
-use crate::cli::{Args, Command};
+use crate::cli::{Args, Command, ExitCommand};
 use std::os::unix::process::CommandExt;
 
 fn needs_root(command: &Command) -> bool {
@@ -11,6 +11,7 @@ fn needs_root(command: &Command) -> bool {
             | Command::Version
             | Command::Update { check: true, remote: None, .. }
             | Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: None }
+            | Command::Exit(ExitCommand::Status | ExitCommand::List)
             | Command::Dns { accept: None, manage_os: None, listen: None }
     )
 }
@@ -53,6 +54,9 @@ mod tests {
             Command::Routes { gateway: None, accept: Some(false), manage_firewall: None, fwmark: None },
             Command::Routes { gateway: None, accept: None, manage_firewall: Some(false), fwmark: None },
             Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: Some(1) },
+            Command::Exit(ExitCommand::Advertise(true)),
+            Command::Exit(ExitCommand::Use("home".into())),
+            Command::Exit(ExitCommand::Off),
             Command::Dns { accept: Some(false), manage_os: None, listen: None },
             Command::Dns { accept: None, manage_os: Some(false), listen: None },
             Command::Dns { accept: None, manage_os: None, listen: Some(crate::dns::DnsListen::Auto) },
@@ -65,6 +69,8 @@ mod tests {
             Command::Help,
             Command::Version,
             Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: None },
+            Command::Exit(ExitCommand::Status),
+            Command::Exit(ExitCommand::List),
             Command::Dns { accept: None, manage_os: None, listen: None },
             Command::Update { check: true, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
         ] {

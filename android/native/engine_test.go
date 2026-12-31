@@ -648,3 +648,142 @@ func TestSwapTunConcurrentWritersAndPostClose(t *testing.T) {
 		t.Fatal("rejected TUN was not closed after swapTun on closed engine")
 	}
 }
+
+func TestExitNodeFullTunnelAntiSpoofingHubExemptionAndFailClosed(t *testing.T) {
+	const (
+		internetIP = 0x08080808 // 8.8.8.8
+		hubPeerIP  = 0x0a4d0063 // 10.77.0.99
+		gw2SubIP   = 0xac140509 // 172.20.5.9 (behind GW2)
+	)
+	lab := newTwoGatewayLab(t, 16)
+	lab.client.setHubCIDRs([]netip.Prefix{netip.MustParsePrefix("10.77.0.0/16")})
+	lab.client.setExit(testGW1IP, true)
+
+	// GW1 is the active exit node (with 0.0.0.0/0); GW2 advertises 172.20.0.0/16.
+	deadline := lab.now() + testAuthorizationTTL
+	uapiWithExit := lab.clientUAPI([]string{"0.0.0.0/0"}, []string{"172.20.0.0/16"})
+	requireOK(t, lab.client.configurePeers(uapiWithExit, "10.77.0.3\n10.77.0.4", lab.clientSpec, deadline))
+	lab.registerAll(t)
+
+	// 1. Internet traffic routes through GW1 (exit node), and return traffic reaches client TUN.
+	lab.clientTun.read <- ipPacket(testClientIP, internetIP, 10)
+	expectPacket(t, lab.gw1Tun.written, 10)
+	lab.gw1Tun.read <- ipPacket(internetIP, testClientIP, 11)
+	expectPacket(t, lab.clientTun.written, 11)
+
+	// 2. Direct pinned peer (GW2) and subnet route (172.20.5.9) still route to GW2, not exit node.
+	lab.clientTun.read <- ipPacket(testClientIP, testGW2IP, 12)
+	expectPacket(t, lab.gw2Tun.written, 12)
+	lab.clientTun.read <- ipPacket(testClientIP, gw2SubIP, 13)
+	expectPacket(t, lab.gw2Tun.written, 13)
+
+	// 3. Hub/control overlay stays on hubPort even while exit node is active.
+	lab.clientTun.read <- ipPacket(testClientIP, testControlIP, 14)
+	expectPacket(t, lab.hubTun.written, 14)
+	lab.clientTun.read <- ipPacket(testClientIP, hubPeerIP, 15)
+	expectPacket(t, lab.hubTun.written, 15)
+
+	// 4. Anti-spoofing: exit node cannot spoof overlay, control, local, or hub cannot inject internet.
+	for _, spoofed := range []uint32{testControlIP, testClientIP, hubPeerIP} {
+		if lab.client.receiveLAN(ipPacket(spoofed, testClientIP, 20)) {
+			t.Fatalf("receiveLAN accepted spoofed source %s from exit path", formatIPv4(spoofed))
+		}
+	}
+	if lab.client.receiveHub(ipPacket(internetIP, testClientIP, 21)) || lab.client.transmitHub(ipPacket(testClientIP, internetIP, 22)) {
+		t.Fatal("hub permitted non-overlay traffic while exit mode is active")
+	}
+
+	// 5. Metrics snapshot exposes exit state and counters.
+	snap := lab.client.metricsSnapshot(time.Now())
+	for _, want := range []string{"exit_selected=true", "exit_active=true", "exit_gw=10.77.0.3"} {
+		if !strings.Contains(snap, want) {
+			t.Fatalf("expected %q in metrics snapshot:\n%s", want, snap)
+		}
+	}
+	if lab.client.metrics.exitTxPkts.Load() == 0 || lab.client.metrics.exitRxPkts.Load() == 0 {
+		t.Fatalf("expected non-zero exit tx/rx metrics: tx=%d rx=%d",
+			lab.client.metrics.exitTxPkts.Load(), lab.client.metrics.exitRxPkts.Load())
+	}
+
+	// 6. Selected exit node becomes unavailable -> internet drops fail-closed, control stays alive!
+	lab.client.setExit(0, true)
+	requireOK(t, lab.client.configurePeers(lab.clientUAPI(nil, []string{"172.20.0.0/16"}), "10.77.0.3\n10.77.0.4", lab.clientSpec, lab.now()+testAuthorizationTTL))
+	dropsBefore := lab.client.metrics.exitDrop.Load()
+	lab.clientTun.read <- ipPacket(testClientIP, internetIP, 30)
+	expectNoPacket(t, lab.hubTun.written, 100*time.Millisecond, "internet packet leaked to hub when exit node unavailable")
+	expectNoPacket(t, lab.gw1Tun.written, 50*time.Millisecond, "internet packet reached unavailable exit node")
+	if lab.client.metrics.exitDrop.Load() <= dropsBefore {
+		t.Fatal("expected exitDrop counter to increment when exit node unavailable")
+	}
+	// Control polling over hub still works while fail-closed!
+	lab.clientTun.read <- ipPacket(testClientIP, testControlIP, 31)
+	expectPacket(t, lab.hubTun.written, 31)
+
+	// 7. Lease expiry fails closed for exit traffic (never falls back to hub).
+	lab.client.setExit(testGW1IP, true)
+	requireOK(t, lab.client.configurePeers(uapiWithExit, "10.77.0.3\n10.77.0.4", lab.clientSpec, lab.now()+testAuthorizationTTL))
+	lab.elapsed.Add(int64(testAuthorizationTTL))
+	if lab.client.transmitLAN(ipPacket(testClientIP, internetIP, 32)) || lab.client.receiveLAN(ipPacket(internetIP, testClientIP, 33)) {
+		t.Fatal("expired lease allowed exit traffic")
+	}
+	lab.clientTun.read <- ipPacket(testClientIP, internetIP, 34)
+	expectNoPacket(t, lab.hubTun.written, 100*time.Millisecond, "expired exit packet leaked to hub")
+	expectNoPacket(t, lab.gw1Tun.written, 50*time.Millisecond, "expired exit packet reached gateway")
+
+	// 8. parseSubnetRoutesWithExit rejects 0.0.0.0/0 on non-exit peer or multiple peers.
+	pins := map[uint32]bool{testGW1IP: true, testGW2IP: true}
+	if _, err := parseSubnetRoutesWithExit(uapiWithExit, pins, testGW2IP); err == nil {
+		t.Fatal("expected 0.0.0.0/0 on non-exit peer to be rejected")
+	}
+	if _, err := parseSubnetRoutesWithExit(lab.clientUAPI([]string{"0.0.0.0/0"}, []string{"0.0.0.0/0"}), pins, testGW1IP); err == nil {
+		t.Fatal("expected duplicate 0.0.0.0/0 to be rejected")
+	}
+}
+
+func TestExitNodeBlocksIPv6AndRepliesICMPv6AdminProhibited(t *testing.T) {
+	lab := newNativeLab(t)
+	a := &lab.peers[0]
+	a.engine.setHubCIDRs([]netip.Prefix{netip.MustParsePrefix("10.77.0.0/16")})
+	a.engine.setExit(testGW1IP, true)
+
+	// Build a minimal IPv6 TCP packet from dummy ULA to 2606:4700:4700::1111.
+	srcV6 := netip.MustParseAddr("fd77:6172:7265:6e00:1::2").As16()
+	dstV6 := netip.MustParseAddr("2606:4700:4700::1111").As16()
+	v6 := make([]byte, 60)
+	v6[0], v6[6], v6[7] = 0x60, 6, 64
+	binary.BigEndian.PutUint16(v6[4:6], 20)
+	copy(v6[8:24], srcV6[:])
+	copy(v6[24:40], dstV6[:])
+
+	dropsBefore := a.engine.metrics.exitDrop.Load()
+	a.tun.read <- v6
+
+	// Client TUN receives ICMPv6 Type 1 Code 1 (Administratively Prohibited), zero leak to hub.
+	select {
+	case reply := <-a.tun.written:
+		if len(reply) < 48 || reply[0]>>4 != 6 || reply[6] != 58 || reply[40] != 1 || reply[41] != 1 {
+			t.Fatalf("expected ICMPv6 Type 1 Code 1 reply, got len=%d ver=%d nh=%d type=%d code=%d",
+				len(reply), reply[0]>>4, reply[6], reply[40], reply[41])
+		}
+		if string(reply[24:40]) != string(srcV6[:]) {
+			t.Fatal("ICMPv6 reply destination did not match original IPv6 source")
+		}
+		icmpLen := int(binary.BigEndian.Uint16(reply[4:6]))
+		if c := rfc1071(uint32(icmpLen)+58, reply[8:40+icmpLen]); c != 0 {
+			t.Fatalf("invalid ICMPv6 checksum: %04x", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ICMPv6 administratively prohibited reply")
+	}
+	expectNoPacket(t, lab.hubTun.written, 100*time.Millisecond, "IPv6 packet leaked to hub in exit mode")
+	if a.engine.metrics.exitDrop.Load() <= dropsBefore {
+		t.Fatal("expected exitDrop to increment for blocked IPv6 packet")
+	}
+
+	// Multicast IPv6 packet is dropped silently with no ICMPv6 reply.
+	mcast := append([]byte(nil), v6...)
+	mcastDst := netip.MustParseAddr("ff02::1").As16()
+	copy(mcast[24:40], mcastDst[:])
+	a.tun.read <- mcast
+	expectNoPacket(t, a.tun.written, 100*time.Millisecond, "multicast IPv6 packet must not trigger ICMPv6 reply")
+}

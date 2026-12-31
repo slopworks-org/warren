@@ -8,10 +8,10 @@ var callStatus = rpc.declare({ object: 'luci.warren', method: 'status' });
 var callSetSettings = rpc.declare({
 	object: 'luci.warren',
 	method: 'set_settings',
-	params: ['gateway', 'accept_routes', 'manage_firewall', 'fwmark', 'accept_dns', 'dns_manage_os', 'dns_listen']
+	params: ['gateway', 'accept_routes', 'manage_firewall', 'fwmark', 'accept_dns', 'dns_manage_os', 'dns_listen', 'exit_node']
 });
 
-var BOOL_FIELDS = ['accept_routes', 'gateway', 'manage_firewall', 'accept_dns', 'dns_manage_os'];
+var BOOL_FIELDS = ['accept_routes', 'gateway', 'exit_node', 'manage_firewall', 'accept_dns', 'dns_manage_os'];
 
 function errMsg(e) { return String(e && e.message ? e.message : e); }
 function alertBox(kind, content) { return E('div', { 'class': 'alert-message ' + kind }, content); }
@@ -155,7 +155,8 @@ return view.extend({
 			Boolean(inp.gateway.checked), Boolean(inp.accept_routes.checked), Boolean(inp.manage_firewall.checked),
 			fwmark === '' ? 'off' : fwmark,
 			Boolean(inp.accept_dns.checked), Boolean(inp.dns_manage_os.checked),
-			dnsListen === '' ? 'auto' : dnsListen
+			dnsListen === '' ? 'auto' : dnsListen,
+			Boolean(inp.exit_node.checked)
 		).then(function(res) {
 			if (res && res.ok) {
 				ui.addNotification(null, E('p', _('Warren settings saved and applied.')), 'info');
@@ -210,6 +211,7 @@ return view.extend({
 			section(_('Subnet Routing'), [
 				[_('Accept external subnet routes'), 'accept_routes', _('Off by default on OpenWrt. Warning: enabling this installs remote subnet routes directly into the router main routing table, which may affect LAN or policy-based routing.')],
 				[_('Act as subnet gateway'), 'gateway', _('Off by default. Advertises subnets approved for this router to peers through the Warren hub.')],
+				[_('Advertise as exit node'), 'exit_node', _('Off by default. Opts this router in to forward internet traffic for authorized Warren peers once approved on the server.')],
 				[_('Manage firewall rules automatically'), 'manage_firewall', _('Off by default on OpenWrt. On OpenWrt, configuring firewall zones manually in Network → Firewall is recommended instead of automatic firewall rule management.')]
 			]),
 			section(_('DNS'), [

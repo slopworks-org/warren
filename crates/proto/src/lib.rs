@@ -17,6 +17,10 @@ pub use dns::{DnsConfig, DnsHost, DnsRule};
 pub use error::Error;
 pub use kv::Kv;
 
+/// Default upstream IPv4 DNS resolvers used by clients when an exit node is active
+/// and the server does not push custom `exit_dns` servers.
+pub const DEFAULT_EXIT_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)];
+
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -389,6 +393,29 @@ impl PeerRoute {
     }
 }
 
+/// An authorized exit node peer reachable through the relay.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExitNode {
+    /// Overlay IPv4 address of the exit node peer.
+    pub overlay_ip: Ipv4Addr,
+    /// Optional human-readable display name for the exit node (at most 64 chars, single line).
+    pub name: String,
+}
+
+impl ExitNode {
+    fn encode(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() { self.overlay_ip.to_string() } else { format!("{} {name}", self.overlay_ip) }
+    }
+
+    fn parse(line: &str) -> Result<Self, Error> {
+        let (ip_str, raw_name) = line.split_once(' ').map_or((line, ""), |(ip, n)| (ip, n));
+        let overlay_ip: Ipv4Addr = ip_str.parse().map_err(|_| Error::BadField("e2ee_exit"))?;
+        let name = sanitize_route_label(raw_name).map_err(|_| Error::BadField("e2ee_exit"))?;
+        Ok(Self { overlay_ip, name })
+    }
+}
+
 /// A short-lived relay credential issued only on the WireGuard control channel.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayConfig {
@@ -448,6 +475,13 @@ pub struct AgentConfig {
     pub gateway_routes: Vec<SubnetRoute>,
     /// Split DNS rules and internal device naming records.
     pub dns: DnsConfig,
+    /// Whether this device is locally opted in and server-approved to act as an exit node.
+    pub exit_self: bool,
+    /// Authorized exit nodes reachable through the relay, sorted by `overlay_ip`.
+    pub exit_nodes: Vec<ExitNode>,
+    /// Optional upstream IPv4 DNS resolvers to use while routing through an exit node.
+    /// Empty means clients fall back to [`DEFAULT_EXIT_DNS`].
+    pub exit_dns: Vec<Ipv4Addr>,
     /// Requested agent version, empty when there is no dashboard request.
     /// This is a hint. The agent's local policy and official release decide what runs.
     pub update: String,
@@ -483,6 +517,16 @@ impl AgentConfig {
         if !self.dns.is_empty() {
             self.dns.push_kv(kv);
         }
+        if self.exit_self {
+            kv.push("exit_self", "1");
+        }
+        for exit in &self.exit_nodes {
+            kv.push("e2ee_exit", exit.encode());
+        }
+        if !self.exit_dns.is_empty() {
+            let ips: Vec<String> = self.exit_dns.iter().map(ToString::to_string).collect();
+            kv.push("exit_dns", ips.join(","));
+        }
         if !self.update.is_empty() {
             kv.push("update", &self.update);
             if let Some(generation) = &self.update_generation {
@@ -506,12 +550,77 @@ impl AgentConfig {
             peers: kv.get_all("peer").map(|l| PeerConfig::parse(l, "peer")).collect::<Result<Vec<_>, _>>()?,
             gateway_routes: parse_gateway_routes(kv, kv.req("address")?, kv.req("control")?)?,
             dns: dns::parse_config(kv, kv.req("address")?, kv.req("control")?)?,
+            exit_self: parse_exit_self(kv)?,
+            exit_nodes: Vec::new(),
+            exit_dns: parse_exit_dns(kv, kv.req("control")?)?,
             update: kv.get("update").unwrap_or_default().to_string(),
             update_generation: kv.get("update_generation").map(str::to_string),
         };
         cfg.relay = relay::parse_config(kv, &cfg)?;
+        cfg.exit_nodes = parse_exit_nodes(kv, cfg.relay.as_ref())?;
         Ok(cfg)
     }
+}
+
+fn parse_exit_self(kv: &Kv) -> Result<bool, Error> {
+    if kv.get_all("exit_self").nth(1).is_some() {
+        return Err(Error::BadField("exit_self"));
+    }
+    match kv.get("exit_self") {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err(Error::BadField("exit_self")),
+    }
+}
+
+fn parse_exit_nodes(kv: &Kv, relay: Option<&RelayConfig>) -> Result<Vec<ExitNode>, Error> {
+    let raw: Vec<&str> = kv.get_all("e2ee_exit").collect();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(relay) = relay else {
+        return Err(Error::MissingField("relay_port"));
+    };
+    let peer_ips: std::collections::BTreeSet<Ipv4Addr> =
+        relay.peers.iter().filter_map(PeerConfig::overlay_ip).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut exits = Vec::with_capacity(raw.len());
+    for line in raw {
+        let exit = ExitNode::parse(line)?;
+        if !peer_ips.contains(&exit.overlay_ip) || !seen.insert(exit.overlay_ip) {
+            return Err(Error::BadField("e2ee_exit"));
+        }
+        exits.push(exit);
+    }
+    exits.sort_by_key(|e| e.overlay_ip);
+    Ok(exits)
+}
+
+fn parse_exit_dns(kv: &Kv, control: &str) -> Result<Vec<Ipv4Addr>, Error> {
+    if kv.get_all("exit_dns").nth(1).is_some() {
+        return Err(Error::BadField("exit_dns"));
+    }
+    let Some(raw) = kv.get("exit_dns") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_empty() {
+        return Err(Error::BadField("exit_dns"));
+    }
+    let control_ip = control.parse::<SocketAddrV4>().ok().map(|a| *a.ip());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ips = Vec::new();
+    for part in raw.split(',') {
+        let ip: Ipv4Addr = part.parse().map_err(|_| Error::BadField("exit_dns"))?;
+        if !dns::is_valid_nameserver_ip(ip)
+            || control_ip == Some(ip)
+            || !seen.insert(ip)
+            || ips.len() >= dns::MAX_DNS_NAMESERVERS
+        {
+            return Err(Error::BadField("exit_dns"));
+        }
+        ips.push(ip);
+    }
+    Ok(ips)
 }
 
 fn parse_gateway_routes(kv: &Kv, address: &str, control: &str) -> Result<Vec<SubnetRoute>, Error> {
@@ -576,7 +685,7 @@ mod tests {
     fn agent_config_roundtrip() {
         let cfg = test_base_config();
         let text = cfg.to_kv().encode();
-        for absent in ["update", "gateway_route", "e2ee_route", "dns_"] {
+        for absent in ["update", "gateway_route", "e2ee_route", "dns_", "exit_self", "e2ee_exit", "exit_dns"] {
             assert!(!text.contains(absent));
         }
         assert_eq!(cfg, AgentConfig::from_kv(&Kv::parse(&text).unwrap()).unwrap());
@@ -837,6 +946,112 @@ mod tests {
         dup_host.push("dns_host", "laptop 10.77.0.5");
         dup_host.push("dns_host", "LAPTOP 10.77.0.6");
         assert_eq!(AgentConfig::from_kv(&dup_host), Err(Error::BadField("dns_host")));
+    }
+
+    #[test]
+    fn exit_nodes_roundtrip_validation_and_legacy_hash_stability() {
+        assert_eq!(DEFAULT_EXIT_DNS, [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]);
+
+        let base = test_base_config();
+        let peer_a = peer(2, &["10.77.0.10/32"], 0);
+        let peer_b = peer(3, &["10.77.0.11/32"], 0);
+        let full = AgentConfig {
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [4; 32],
+                peers: vec![peer_a.clone(), peer_b.clone()],
+                routes: Vec::new(),
+            }),
+            exit_self: true,
+            exit_nodes: vec![
+                ExitNode { overlay_ip: Ipv4Addr::new(10, 77, 0, 10), name: "Home Exit".into() },
+                ExitNode { overlay_ip: Ipv4Addr::new(10, 77, 0, 11), name: String::new() },
+            ],
+            exit_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)],
+            ..base.clone()
+        };
+        let encoded = full.to_kv().encode();
+        assert!(encoded.contains("exit_self=1\n"));
+        assert!(encoded.contains("e2ee_exit=10.77.0.10 Home Exit\n"));
+        assert!(encoded.contains("e2ee_exit=10.77.0.11\n"));
+        assert!(encoded.contains("exit_dns=1.1.1.1,9.9.9.9\n"));
+        assert_eq!(AgentConfig::from_kv(&Kv::parse(&encoded).unwrap()).unwrap(), full);
+
+        // Unsorted e2ee_exit lines normalize into deterministic overlay_ip order.
+        let mut unsorted = base.to_kv();
+        RelayConfig { port: 51821, secret: [4; 32], peers: vec![peer_a.clone(), peer_b.clone()], routes: Vec::new() }
+            .push_kv(&mut unsorted);
+        unsorted.push("e2ee_exit", "10.77.0.11 Second");
+        unsorted.push("e2ee_exit", "10.77.0.10 First");
+        let parsed_sorted = AgentConfig::from_kv(&unsorted).unwrap();
+        assert_eq!(
+            parsed_sorted.exit_nodes,
+            vec![
+                ExitNode { overlay_ip: Ipv4Addr::new(10, 77, 0, 10), name: "First".into() },
+                ExitNode { overlay_ip: Ipv4Addr::new(10, 77, 0, 11), name: "Second".into() },
+            ]
+        );
+
+        // exit_self validation.
+        for bad in ["0", "true", "2", ""] {
+            let mut kv = base.to_kv();
+            kv.push("exit_self", bad);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("exit_self")), "{bad:?}");
+        }
+        let mut dup_self = base.to_kv();
+        dup_self.push("exit_self", "1");
+        dup_self.push("exit_self", "1");
+        assert_eq!(AgentConfig::from_kv(&dup_self), Err(Error::BadField("exit_self")));
+
+        // e2ee_exit validation: dangling without relay, not in relay.peers, duplicate, bad IP, overlong name.
+        let mut dangling = base.to_kv();
+        dangling.push("e2ee_exit", "10.77.0.10 Home");
+        assert_eq!(AgentConfig::from_kv(&dangling), Err(Error::MissingField("relay_port")));
+
+        let make_relay = || {
+            let mut kv = base.to_kv();
+            RelayConfig { port: 51821, secret: [4; 32], peers: vec![peer_a.clone()], routes: Vec::new() }
+                .push_kv(&mut kv);
+            kv
+        };
+        for bad_exit in [
+            "10.77.0.99 Unknown",
+            "10.77.0.5 Self",
+            "10.77.0.1 Hub",
+            "not-an-ip Name",
+            &format!("10.77.0.10 {}", "x".repeat(65)),
+        ] {
+            let mut kv = make_relay();
+            kv.push("e2ee_exit", bad_exit);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("e2ee_exit")), "{bad_exit:?}");
+        }
+        let mut dup_exit = make_relay();
+        dup_exit.push("e2ee_exit", "10.77.0.10 First");
+        dup_exit.push("e2ee_exit", "10.77.0.10 Second");
+        assert_eq!(AgentConfig::from_kv(&dup_exit), Err(Error::BadField("e2ee_exit")));
+
+        // exit_dns validation: empty, reserved ranges, control IP, port suffix, duplicates, >4, repeated key.
+        for bad_dns in [
+            "",
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "10.77.0.1",
+            "1.1.1.1:53",
+            "1.1.1.1,1.1.1.1",
+            "1.1.1.1,",
+            "1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9",
+        ] {
+            let mut kv = base.to_kv();
+            kv.push("exit_dns", bad_dns);
+            assert_eq!(AgentConfig::from_kv(&kv), Err(Error::BadField("exit_dns")), "{bad_dns:?}");
+        }
+        let mut dup_dns = base.to_kv();
+        dup_dns.push("exit_dns", "1.1.1.1");
+        dup_dns.push("exit_dns", "9.9.9.9");
+        assert_eq!(AgentConfig::from_kv(&dup_dns), Err(Error::BadField("exit_dns")));
     }
 
     #[test]

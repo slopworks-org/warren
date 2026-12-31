@@ -12,6 +12,7 @@ internal object WireGuard {
     external fun lanPort(): Int
     external fun setHub(config: String): Boolean
     external fun setLan(config: String, ips: String, deadlineNanos: Long, relay: String): Boolean
+    external fun setExit(gw: String, selected: Boolean): Boolean
     external fun setDns(config: String): Boolean
     external fun dnsSockets(): IntArray
     external fun directPaths(): String

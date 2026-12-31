@@ -53,7 +53,7 @@ fn tag(key: &[u8; 32], label: &[u8], head: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// Validate the entire routing policy before the agent changes either device.
 pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayConfig>, Error> {
-    if !["relay_port", "relay_secret", "e2ee_peer", "e2ee_route"].iter().any(|key| kv.get(key).is_some()) {
+    if !["relay_port", "relay_secret", "e2ee_peer", "e2ee_route", "e2ee_exit"].iter().any(|key| kv.get(key).is_some()) {
         return Ok(None);
     }
     for key in ["relay_port", "relay_secret"] {

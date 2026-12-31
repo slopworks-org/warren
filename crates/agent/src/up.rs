@@ -97,7 +97,7 @@ pub fn run(args: &Args, opts: UpOptions) -> Result<()> {
     if args.token.is_some() && opts.token_stdin {
         return Err(Error::Usage("--token and --token-stdin cannot be used together".into()));
     }
-    crate::routing::validate_overrides(opts.gateway, opts.manage_firewall, opts.fwmark)?;
+    crate::routing::validate_overrides(opts.gateway, opts.manage_firewall, opts.fwmark, opts.advertise_exit_node)?;
     let raw_token = if opts.token_stdin {
         read_token_from(io::stdin())?
     } else if let Some(t) = &args.token {
@@ -159,6 +159,9 @@ pub fn run(args: &Args, opts: UpOptions) -> Result<()> {
     if opts.gateway.is_some() || opts.accept_routes.is_some() || opts.manage_firewall.is_some() || opts.fwmark.is_some()
     {
         crate::routing::store(paths, opts.gateway, opts.accept_routes, opts.manage_firewall, opts.fwmark)?;
+    }
+    if opts.advertise_exit_node.is_some() {
+        crate::routing::store_exit(paths, opts.advertise_exit_node, crate::routing::ExitSelection::Unchanged)?;
     }
     if opts.accept_dns.is_some() || opts.dns_manage_os.is_some() || opts.dns_listen.is_some() {
         crate::dns::store(paths, opts.accept_dns, opts.dns_manage_os, opts.dns_listen)?;

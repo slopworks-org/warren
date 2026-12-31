@@ -27,10 +27,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
+import org.slopworks.warren.vpn.ExitNodeState
 
 private enum class ConnectionSheet { ACTIONS, DETAILS }
 
@@ -62,6 +66,19 @@ internal fun HomeScreen(
         }
         Landing(stringResource(title), illustration = { TunnelIllustration(status) }) {
             state.error?.let { ErrorMessage(it, Modifier.padding(bottom = 4.dp)) }
+            if (status == WarrenVpnStatus.CONNECTED) {
+                when (val exit = state.exitNodeState) {
+                    is ExitNodeState.Unavailable -> HomeExitUnavailableBanner(
+                        selectedIp = exit.selectedIp,
+                        onTurnOff = { onAction(WarrenAction.SelectExitNode(null)) },
+                    )
+                    is ExitNodeState.Active -> HomeExitActiveChip(
+                        label = exit.node.name.ifBlank { exit.node.overlayIp },
+                        onClick = onRoutes,
+                    )
+                    ExitNodeState.Off -> Unit
+                }
+            }
             val off = status == WarrenVpnStatus.OFF
             MainAction(
                 label = stringResource(if (off || status == WarrenVpnStatus.CONNECTING) R.string.warren_ui_connect else R.string.warren_ui_disconnect),
@@ -110,7 +127,14 @@ internal fun HomeScreen(
                 onUpdates()
             }
         }
-        ConnectionSheet.DETAILS -> ConnectionDetailsSheet(state, onAction, closeSheet)
+        ConnectionSheet.DETAILS -> ConnectionDetailsSheet(
+            state = state,
+            onAction = onAction,
+            onOpenRoutes = if (status == WarrenVpnStatus.CONNECTED) {
+                { closeSheet(); onRoutes() }
+            } else null,
+            onDismiss = closeSheet,
+        )
         null -> Unit
     }
     if (confirmReplacement) {
@@ -145,11 +169,70 @@ private fun ActionRow(icon: Int, title: String, onClick: () -> Unit) {
 }
 
 @Composable
+private fun HomeExitUnavailableBanner(selectedIp: String, onTurnOff: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(14.dp),
+        color = colors.errorContainer,
+        contentColor = colors.onErrorContainer,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 13.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(stringResource(R.string.warren_ui_exit_node_unavailable_title), style = MaterialTheme.typography.titleSmall)
+                Text(
+                    stringResource(R.string.warren_ui_exit_node_unavailable_detail, selectedIp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            TextButton(onClick = onTurnOff) {
+                Text(stringResource(R.string.warren_ui_exit_node_turn_off), color = colors.onErrorContainer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeExitActiveChip(label: String, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surfaceContainer,
+        contentColor = colors.onSurface,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            WarrenIcon(R.drawable.warren_ui_internet, Modifier.size(18.dp), tint = colors.primary)
+            Text(
+                stringResource(R.string.warren_ui_exit_node_active_banner, label),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
+}
+
+@Composable
 private fun ConnectionDetailsSheet(
     state: WarrenUiState.Home,
     onAction: (WarrenAction) -> Unit,
+    onOpenRoutes: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
+    val internetDescription = when (val exit = state.exitNodeState) {
+        ExitNodeState.Off -> stringResource(R.string.warren_ui_direct)
+        is ExitNodeState.Active -> stringResource(R.string.warren_ui_external_route_via, exit.node.name.ifBlank { exit.node.overlayIp })
+        is ExitNodeState.Unavailable -> stringResource(R.string.warren_ui_exit_node_paused)
+    }
     WarrenSheet(stringResource(R.string.warren_ui_connection_details), onDismiss) {
         DetailRow(R.drawable.warren_ui_cloud, stringResource(R.string.warren_ui_server), state.server)
         DetailRow(
@@ -157,7 +240,12 @@ private fun ConnectionDetailsSheet(
             stringResource(R.string.warren_ui_resources),
             stringResource(if (state.hasActiveExternalRoutes) R.string.warren_ui_through_vpn_with_external else R.string.warren_ui_through_vpn),
         )
-        DetailRow(R.drawable.warren_ui_internet, stringResource(R.string.warren_ui_other_internet), stringResource(R.string.warren_ui_direct))
+        DetailRow(
+            R.drawable.warren_ui_internet,
+            stringResource(R.string.warren_ui_other_internet),
+            internetDescription,
+            onClick = onOpenRoutes,
+        )
         DetailRow(
             icon = R.drawable.warren_ui_lan,
             title = stringResource(R.string.warren_ui_accept_external_routes),
@@ -185,13 +273,11 @@ private fun DetailRow(
     description: String,
     checked: Boolean? = null,
     onCheckedChange: ((Boolean) -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(14.dp)
-    val modifier = if (checked != null && onCheckedChange != null) {
-        Modifier.fillMaxWidth().clip(shape).toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
-    } else Modifier
-    Surface(modifier = modifier, shape = shape, color = colors.surfaceContainer) {
+    val content: @Composable () -> Unit = {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -206,5 +292,13 @@ private fun DetailRow(
                 Switch(checked = checked, onCheckedChange = null, modifier = Modifier.clearAndSetSemantics {})
             }
         }
+    }
+    if (onClick != null && checked == null) {
+        Surface(onClick = onClick, shape = shape, color = colors.surfaceContainer, content = content)
+    } else {
+        val modifier = if (checked != null && onCheckedChange != null) {
+            Modifier.fillMaxWidth().clip(shape).toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+        } else Modifier
+        Surface(modifier = modifier, shape = shape, color = colors.surfaceContainer, content = content)
     }
 }

@@ -341,6 +341,8 @@ impl<'a> Forget<'a> {
             crate::routing::ACCEPT_ROUTES_NAME,
             crate::routing::MANAGE_FIREWALL_NAME,
             crate::routing::FWMARK_NAME,
+            crate::routing::EXIT_NODE_NAME,
+            crate::routing::USE_EXIT_NAME,
             crate::dns::ACCEPT_DNS_NAME,
             crate::dns::DNS_MANAGE_OS_NAME,
             crate::dns::DNS_LISTEN_NAME,

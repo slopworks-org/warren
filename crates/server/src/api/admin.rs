@@ -273,6 +273,14 @@ fn save_settings(caller: &Caller, new: &Settings) -> ApiResult<Json<Settings>> {
             "turn on two-factor authentication for your own account before requiring it".into(),
         ));
     }
+    let hub_ip = server_ip(caller.state.network);
+    for raw in &new.exit_dns {
+        if let Ok(ip) = raw.trim().parse::<std::net::Ipv4Addr>()
+            && ip == hub_ip
+        {
+            return Err(ApiError::bad("exit DNS nameserver cannot be the Warren server address"));
+        }
+    }
     let old = caller.state.db.settings()?;
     let saved = caller.state.db.set_settings(new)?;
     rebuild(&caller.state)?;
@@ -301,6 +309,7 @@ pub struct PatchSettingsReq {
     session_ttl_hours: Option<u32>,
     token_ttl_minutes: Option<u32>,
     dns_domain: Option<String>,
+    exit_dns: Option<Vec<String>>,
 }
 
 /// `PATCH /api/v1/settings`.
@@ -315,6 +324,7 @@ pub async fn patch_settings(caller: Caller, Json(req): Json<PatchSettingsReq>) -
             session_ttl_hours: req.session_ttl_hours.unwrap_or(cur.session_ttl_hours),
             token_ttl_minutes: req.token_ttl_minutes.unwrap_or(cur.token_ttl_minutes),
             dns_domain: req.dns_domain.unwrap_or(cur.dns_domain),
+            exit_dns: req.exit_dns.unwrap_or(cur.exit_dns),
         },
     )
 }

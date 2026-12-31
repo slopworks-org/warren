@@ -1,8 +1,11 @@
 //! OS-specific split-DNS integration and residual cleanup.
 
+use crate::dns::server::ExitDnsMode;
 use crate::error::{Error, Result};
 use crate::state::write_file_atomic;
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsStr;
 #[cfg(any(target_os = "linux", test))]
 use std::fmt::Write as _;
 use std::fs;
@@ -13,12 +16,14 @@ use std::io;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4};
 #[cfg(any(target_os = "linux", test))]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(target_os = "macos", test))]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
-use std::path::{Component, PathBuf};
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use warren_proto::DnsConfig;
 #[cfg(any(target_os = "linux", test))]
 use warren_proto::DnsHost;
@@ -27,14 +32,30 @@ use warren_proto::dns::normalize_dns_domain;
 /// First line written to every Warren-managed resolver configuration file.
 pub const MARKER: &str = "# Managed by warren — do not edit";
 
+/// RFC 5737 TEST-NET-1 address routed into Warren's fail-closed exit table/tunnel so DNS never leaks.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const FAIL_CLOSED_DNS_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
 #[cfg(any(target_os = "linux", test))]
 const HOSTS_BEGIN: &str = "# BEGIN WARREN MANAGED HOSTS";
 #[cfg(any(target_os = "linux", test))]
 const HOSTS_END: &str = "# END WARREN MANAGED HOSTS";
 #[cfg(target_os = "macos")]
 const MACOS_RESOLVER_DIR: &str = "/etc/resolver";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_DNS_BACKUP_NAME: &str = "macos-dns-backup";
 #[cfg(target_os = "linux")]
 const LINUX_HOSTS_PATH: &str = "/etc/hosts";
+#[cfg(target_os = "linux")]
+const LINUX_RESOLV_PATH: &str = "/etc/resolv.conf";
+#[cfg(any(target_os = "linux", test))]
+const LINUX_RESOLV_BACKUP_NAME: &str = "resolv.conf.bak";
+#[cfg(any(target_os = "linux", test))]
+const RESOLV_BACKUP_SYMLINK_MAGIC: &[u8] = b"WARREN-RESOLV-BACKUP-V1\nsymlink\n";
+#[cfg(any(target_os = "linux", test))]
+const RESOLV_BACKUP_FILE_MAGIC: &[u8] = b"WARREN-RESOLV-BACKUP-V1\nfile\n";
+#[cfg(any(target_os = "linux", test))]
+const RESOLV_BACKUP_MISSING_MAGIC: &[u8] = b"WARREN-RESOLV-BACKUP-V1\nmissing\n";
 
 /// Detected OS DNS backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,15 +111,22 @@ pub fn detect_backend() -> BackendKind {
 
 /// Returns ordered local UDP bind addresses preferred for `backend`.
 #[must_use]
-pub fn preferred_listen_addrs(backend: &BackendKind) -> Vec<SocketAddrV4> {
+pub fn preferred_listen_addrs(backend: &BackendKind, full_tunnel: bool) -> Vec<SocketAddrV4> {
     let ephemeral = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     match backend {
         #[cfg(target_os = "linux")]
         BackendKind::SystemdResolved | BackendKind::HostsFallback => {
             vec![SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 100), 53), ephemeral]
         }
+        #[cfg(target_os = "macos")]
+        BackendKind::MacosResolver if full_tunnel => {
+            vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53), ephemeral]
+        }
         BackendKind::StubOnly => vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5355), ephemeral],
-        _ => vec![ephemeral],
+        _ => {
+            let _ = full_tunnel;
+            vec![ephemeral]
+        }
     }
 }
 
@@ -144,44 +172,81 @@ fn write_hosts_file(path: &Path, data: &[u8]) -> io::Result<()> {
 #[derive(Debug)]
 pub struct OsDns {
     backend: BackendKind,
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    backup_dir: PathBuf,
     #[cfg(target_os = "linux")]
-    last_resolved: Option<(String, SocketAddrV4, Vec<String>)>,
+    last_resolved: Option<(String, SocketAddrV4, Vec<String>, bool)>,
+    #[cfg(target_os = "macos")]
+    last_macos_exit_dns: Option<Vec<String>>,
 }
 
 impl OsDns {
-    /// Creates a new OS DNS controller for `backend`.
+    /// Creates a new OS DNS controller for `backend` storing persistent backup state under `backup_dir`.
     #[must_use]
-    pub const fn new(backend: BackendKind) -> Self {
+    pub fn new(backend: BackendKind, backup_dir: PathBuf) -> Self {
+        #[cfg(not(any(target_os = "linux", target_os = "macos", test)))]
+        let _ = backup_dir;
         Self {
             backend,
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            backup_dir,
             #[cfg(target_os = "linux")]
             last_resolved: None,
+            #[cfg(target_os = "macos")]
+            last_macos_exit_dns: None,
         }
     }
 
-    /// Reconciles OS split-DNS configuration with `cfg` pointing at `listen`.
-    pub fn apply(&mut self, iface: &str, listen: SocketAddrV4, cfg: &DnsConfig) -> Result<ApplyReport> {
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_backup_path(&self) -> PathBuf {
+        self.backup_dir.join(MACOS_DNS_BACKUP_NAME)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn linux_backup_path(&self) -> PathBuf {
+        self.backup_dir.join(LINUX_RESOLV_BACKUP_NAME)
+    }
+
+    /// Reconciles OS split-DNS and optional full-tunnel exit DNS configuration with `cfg` pointing at `listen`.
+    pub fn apply(
+        &mut self,
+        iface: &str,
+        listen: SocketAddrV4,
+        cfg: &DnsConfig,
+        exit_mode: &ExitDnsMode,
+    ) -> Result<ApplyReport> {
         let zones = collect_zones(cfg);
+        let full_tunnel = *exit_mode != ExitDnsMode::Off;
         match &self.backend {
             #[cfg(target_os = "macos")]
             BackendKind::MacosResolver => {
                 let _ = iface;
                 let conflicted_zones = reconcile_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), listen, &zones)?;
+                if full_tunnel {
+                    let desired_servers = macos_exit_dns_servers(listen, exit_mode);
+                    if self.last_macos_exit_dns.as_ref() != Some(&desired_servers) {
+                        apply_macos_exit_dns(&self.macos_backup_path(), &desired_servers)?;
+                        self.last_macos_exit_dns = Some(desired_servers);
+                    }
+                } else if self.last_macos_exit_dns.is_some() || self.macos_backup_path().exists() {
+                    restore_macos_exit_dns(&self.macos_backup_path())?;
+                    self.last_macos_exit_dns = None;
+                }
                 Ok(ApplyReport { backend: "macos-resolver", conflicted_zones })
             }
             #[cfg(target_os = "linux")]
             BackendKind::OpenWrtDnsmasq(conf_paths) => {
                 let _ = iface;
-                if reconcile_openwrt_files(conf_paths, listen, &zones)? {
+                if reconcile_openwrt_files(conf_paths, listen, &zones, full_tunnel)? {
                     reload_openwrt_dnsmasq();
                 }
                 Ok(ApplyReport { backend: "openwrt-dnsmasq", conflicted_zones: BTreeSet::new() })
             }
             #[cfg(target_os = "linux")]
             BackendKind::SystemdResolved => {
-                let desired = (iface.to_string(), listen, zones);
+                let desired = (iface.to_string(), listen, zones, full_tunnel);
                 if self.last_resolved.as_ref() != Some(&desired) {
-                    if let Err(err) = apply_systemd_resolved(iface, listen, &desired.2) {
+                    if let Err(err) = apply_systemd_resolved(iface, listen, &desired.2, full_tunnel) {
                         self.last_resolved = None;
                         return Err(err);
                     }
@@ -191,15 +256,41 @@ impl OsDns {
             }
             #[cfg(not(target_os = "macos"))]
             BackendKind::HostsFallback => {
-                let _ = (iface, listen);
+                let _ = (iface, listen, full_tunnel);
                 #[cfg(target_os = "linux")]
-                let backend = match reconcile_hosts_file(Path::new(LINUX_HOSTS_PATH), cfg.domain.as_deref(), &cfg.hosts)
-                {
-                    Ok(_) if cfg.domain.is_some() && !cfg.hosts.is_empty() => "hosts-only",
-                    Ok(_) => "stub-only",
-                    Err(e) => {
-                        crate::log!(Warn, "cannot update /etc/hosts for internal DNS names", error = e);
-                        "stub-only"
+                let backend = {
+                    let hosts_ok = reconcile_hosts_file(Path::new(LINUX_HOSTS_PATH), cfg.domain.as_deref(), &cfg.hosts)
+                        .inspect_err(|e| {
+                            crate::log!(Warn, "cannot update /etc/hosts for internal DNS names", error = e);
+                        })
+                        .is_ok();
+                    if full_tunnel {
+                        let nameservers = linux_resolv_conf_nameservers(listen, exit_mode);
+                        if listen.port() != 53 {
+                            crate::log!(
+                                Warn,
+                                "local DNS stub is not on port 53; writing exit DNS directly to /etc/resolv.conf",
+                                listen = listen
+                            );
+                        }
+                        match apply_resolv_conf(Path::new(LINUX_RESOLV_PATH), &self.linux_backup_path(), &nameservers) {
+                            Ok(()) => "resolv-conf",
+                            Err(e) => {
+                                crate::log!(Warn, "cannot update /etc/resolv.conf for exit DNS", error = e);
+                                if hosts_ok && cfg.domain.is_some() && !cfg.hosts.is_empty() {
+                                    "hosts-only"
+                                } else {
+                                    "stub-only"
+                                }
+                            }
+                        }
+                    } else {
+                        restore_resolv_conf(Path::new(LINUX_RESOLV_PATH), &self.linux_backup_path());
+                        if hosts_ok && cfg.domain.is_some() && !cfg.hosts.is_empty() {
+                            "hosts-only"
+                        } else {
+                            "stub-only"
+                        }
                     }
                 };
                 #[cfg(not(target_os = "linux"))]
@@ -210,17 +301,23 @@ impl OsDns {
                 Ok(ApplyReport { backend, conflicted_zones: BTreeSet::new() })
             }
             BackendKind::StubOnly => {
-                let _ = (iface, listen, zones);
+                let _ = (iface, listen, zones, full_tunnel);
                 Ok(ApplyReport { backend: "stub-only", conflicted_zones: BTreeSet::new() })
             }
         }
     }
 
-    /// Removes all OS split-DNS hooks installed by this controller.
+    /// Removes all OS split-DNS and exit-DNS hooks installed by this controller.
     pub fn teardown(&mut self, iface: Option<&str>) {
         match &self.backend {
             #[cfg(target_os = "macos")]
-            BackendKind::MacosResolver => prune_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), &BTreeSet::new()),
+            BackendKind::MacosResolver => {
+                prune_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), &BTreeSet::new());
+                self.last_macos_exit_dns = None;
+                if let Err(e) = restore_macos_exit_dns(&self.macos_backup_path()) {
+                    crate::log!(Warn, "cannot restore macOS DNS servers", error = e);
+                }
+            }
             #[cfg(target_os = "linux")]
             BackendKind::OpenWrtDnsmasq(conf_paths) => {
                 if remove_openwrt_files(conf_paths) {
@@ -229,7 +326,8 @@ impl OsDns {
             }
             #[cfg(target_os = "linux")]
             BackendKind::SystemdResolved => {
-                if let Some(target) = self.last_resolved.take().map(|(i, _, _)| i).or_else(|| iface.map(str::to_string))
+                if let Some(target) =
+                    self.last_resolved.take().map(|(i, _, _, _)| i).or_else(|| iface.map(str::to_string))
                 {
                     revert_systemd_resolved(&target);
                 }
@@ -237,7 +335,10 @@ impl OsDns {
             #[cfg(not(target_os = "macos"))]
             BackendKind::HostsFallback => {
                 #[cfg(target_os = "linux")]
-                cleanup_hosts_file(Path::new(LINUX_HOSTS_PATH));
+                {
+                    cleanup_hosts_file(Path::new(LINUX_HOSTS_PATH));
+                    restore_resolv_conf(Path::new(LINUX_RESOLV_PATH), &self.linux_backup_path());
+                }
             }
             BackendKind::StubOnly => {}
         }
@@ -246,9 +347,14 @@ impl OsDns {
 }
 
 /// Removes any leftover Warren-managed OS DNS state after a crash or on `warren down`.
-pub fn cleanup_residual(iface: Option<&str>) {
+pub fn cleanup_residual(iface: Option<&str>, backup_dir: &Path) {
     #[cfg(target_os = "macos")]
-    prune_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), &BTreeSet::new());
+    {
+        prune_macos_resolver_dir(Path::new(MACOS_RESOLVER_DIR), &BTreeSet::new());
+        if let Err(e) = restore_macos_exit_dns(&backup_dir.join(MACOS_DNS_BACKUP_NAME)) {
+            crate::log!(Warn, "cannot restore macOS DNS servers", error = e);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         if remove_openwrt_files(&openwrt_dnsmasq_paths(Path::new("/"), true)) {
@@ -260,8 +366,9 @@ pub fn cleanup_residual(iface: Option<&str>) {
             revert_systemd_resolved(iface);
         }
         cleanup_hosts_file(Path::new(LINUX_HOSTS_PATH));
+        restore_resolv_conf(Path::new(LINUX_RESOLV_PATH), &backup_dir.join(LINUX_RESOLV_BACKUP_NAME));
     }
-    let _ = iface;
+    let _ = (iface, backup_dir);
 }
 
 enum ManagedFile {
@@ -325,6 +432,165 @@ fn reconcile_macos_resolver_dir(dir: &Path, listen: SocketAddrV4, zones: &[Strin
     }
     prune_macos_resolver_dir(dir, &active);
     Ok(conflicts)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_exit_dns_servers(listen: SocketAddrV4, exit_mode: &ExitDnsMode) -> Vec<String> {
+    if listen.port() == 53 {
+        return vec![listen.ip().to_string()];
+    }
+    match exit_mode {
+        ExitDnsMode::Active(ips) if !ips.is_empty() => ips.iter().map(ToString::to_string).collect(),
+        ExitDnsMode::FailClosed | ExitDnsMode::Active(_) | ExitDnsMode::Off => vec![FAIL_CLOSED_DNS_IP.to_string()],
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_service_for_device(service_order: &str, device: &str) -> Option<String> {
+    let mut current_service: Option<String> = None;
+    for line in service_order.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('(')
+            && let Some((num, name)) = rest.split_once(") ")
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            current_service = Some(name.trim().to_string());
+        } else if trimmed.starts_with("(Hardware Port:")
+            && let Some(dev) = trimmed.split("Device:").nth(1)
+        {
+            let dev_name = dev.trim().trim_end_matches(')').trim();
+            if dev_name == device {
+                return current_service;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_getdnsservers(output: &str) -> Vec<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed.starts_with("There aren't any DNS Servers") {
+        return Vec::new();
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn encode_macos_dns_backup(service: &str, servers: &[String]) -> String {
+    let list = if servers.is_empty() { "empty".to_string() } else { servers.join(",") };
+    format!("{service}\t{list}\n")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_dns_backup(text: &str) -> Option<(String, Vec<String>)> {
+    let line = text.lines().next()?;
+    let (service, rest) = line.split_once('\t')?;
+    let service = service.trim();
+    if service.is_empty() {
+        return None;
+    }
+    let rest = rest.trim();
+    let servers = if rest.is_empty() || rest.eq_ignore_ascii_case("empty") {
+        Vec::new()
+    } else {
+        rest.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+    };
+    Some((service.to_string(), servers))
+}
+
+#[cfg(target_os = "macos")]
+fn active_macos_network_service() -> Option<String> {
+    let route = std::process::Command::new("/sbin/route").args(["-n", "get", "default"]).output().ok()?;
+    if !route.status.success() {
+        return None;
+    }
+    let device = String::from_utf8_lossy(&route.stdout).lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim() == "interface").then(|| v.trim().to_string())
+    })?;
+    let order = std::process::Command::new("/usr/sbin/networksetup").arg("-listnetworkserviceorder").output().ok()?;
+    if !order.status.success() {
+        return None;
+    }
+    parse_macos_service_for_device(&String::from_utf8_lossy(&order.stdout), &device)
+}
+
+#[cfg(target_os = "macos")]
+fn run_networksetup(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("/usr/sbin/networksetup")
+        .args(args)
+        .output()
+        .map_err(Error::io("running networksetup"))?;
+    if !out.status.success() {
+        return Err(Error::io("configuring macOS DNS via networksetup")(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim(),
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_exit_dns(backup_path: &Path, servers: &[String]) -> Result<()> {
+    let service = if let Ok(text) = fs::read_to_string(backup_path)
+        && let Some((svc, _)) = parse_macos_dns_backup(&text)
+    {
+        svc
+    } else {
+        let Some(svc) = active_macos_network_service() else {
+            return Err(Error::io("detecting active macOS network service")(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no active default network service found",
+            )));
+        };
+        let current_out = run_networksetup(&["-getdnsservers", &svc])?;
+        let current = parse_macos_getdnsservers(&current_out);
+        let encoded = encode_macos_dns_backup(&svc, &current);
+        write_file_atomic(backup_path, encoded.as_bytes(), 0o644, false)
+            .map_err(Error::io(format!("writing {}", backup_path.display())))?;
+        svc
+    };
+
+    let mut args: Vec<&str> = vec!["-setdnsservers", &service];
+    if servers.is_empty() {
+        args.push("empty");
+    } else {
+        args.extend(servers.iter().map(String::as_str));
+    }
+    run_networksetup(&args).map(drop)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn restore_macos_exit_dns_with(backup_path: &Path, mut run_cmd: impl FnMut(&[&str]) -> Result<()>) -> Result<()> {
+    let text = match fs::read_to_string(backup_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(format!("reading {}", backup_path.display()))(e)),
+    };
+    if let Some((service, servers)) = parse_macos_dns_backup(&text) {
+        let mut args: Vec<&str> = vec!["-setdnsservers", &service];
+        if servers.is_empty() {
+            args.push("empty");
+        } else {
+            args.extend(servers.iter().map(String::as_str));
+        }
+        run_cmd(&args)?;
+    }
+    match fs::remove_file(backup_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io(format!("removing {}", backup_path.display()))(e)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_macos_exit_dns(backup_path: &Path) -> Result<()> {
+    restore_macos_exit_dns_with(backup_path, |args| run_networksetup(args).map(drop))
 }
 
 // ---------------------------------------------------------------------------
@@ -441,8 +707,13 @@ fn validate_openwrt_target(conf_path: &Path) -> Result<Option<String>> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn reconcile_openwrt_files(conf_paths: &[PathBuf], listen: SocketAddrV4, zones: &[String]) -> Result<bool> {
-    if zones.is_empty() {
+fn reconcile_openwrt_files(
+    conf_paths: &[PathBuf],
+    listen: SocketAddrV4,
+    zones: &[String],
+    full_tunnel: bool,
+) -> Result<bool> {
+    if zones.is_empty() && !full_tunnel {
         let mut changed = false;
         for path in conf_paths {
             if validate_openwrt_target(path).is_ok_and(|e| e.is_some()) {
@@ -455,6 +726,9 @@ fn reconcile_openwrt_files(conf_paths: &[PathBuf], listen: SocketAddrV4, zones: 
     let mut desired = format!("{MARKER}\n");
     for zone in zones.iter().filter(|z| is_safe_zone(z)) {
         let _ = writeln!(desired, "server=/{zone}/{}#{}\nrebind-domain-ok=/{zone}/", listen.ip(), listen.port());
+    }
+    if full_tunnel {
+        let _ = writeln!(desired, "no-resolv\nserver={}#{}", listen.ip(), listen.port());
     }
     // Pre-validate every target so an unmanaged conflict on one instance never leaves others partially updated.
     let existing: Vec<Option<String>> = conf_paths.iter().map(|p| validate_openwrt_target(p)).collect::<Result<_>>()?;
@@ -534,18 +808,22 @@ fn run_resolvectl(args: &[String]) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_systemd_resolved(iface: &str, listen: SocketAddrV4, zones: &[String]) -> Result<()> {
+fn apply_systemd_resolved(iface: &str, listen: SocketAddrV4, zones: &[String], full_tunnel: bool) -> Result<()> {
     crate::gateway::validate_iface(iface)?;
-    if zones.is_empty() {
+    if zones.is_empty() && !full_tunnel {
         revert_systemd_resolved(iface);
         return Ok(());
     }
     let dns_arg = if listen.port() == 53 { listen.ip().to_string() } else { listen.to_string() };
     run_resolvectl(&["dns".into(), iface.into(), dns_arg])?;
     let mut domain_args = vec!["domain".into(), iface.into()];
+    if full_tunnel {
+        domain_args.push("~.".into());
+    }
     domain_args.extend(zones.iter().filter(|z| is_safe_zone(z)).map(|z| format!("~{z}")));
-    if let Err(err) =
-        run_resolvectl(&domain_args).and_then(|()| run_resolvectl(&["default-route".into(), iface.into(), "no".into()]))
+    let default_route = if full_tunnel { "yes" } else { "no" };
+    if let Err(err) = run_resolvectl(&domain_args)
+        .and_then(|()| run_resolvectl(&["default-route".into(), iface.into(), default_route.into()]))
     {
         revert_systemd_resolved(iface);
         return Err(err);
@@ -631,6 +909,155 @@ fn cleanup_hosts_file(hosts_path: &Path) {
     {
         crate::log!(Warn, "cannot clean managed entries from /etc/hosts", error = e);
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_resolv_conf_nameservers(listen: SocketAddrV4, exit_mode: &ExitDnsMode) -> Vec<Ipv4Addr> {
+    if listen.port() == 53 {
+        return vec![*listen.ip()];
+    }
+    match exit_mode {
+        ExitDnsMode::Active(ips) if !ips.is_empty() => ips.clone(),
+        ExitDnsMode::FailClosed | ExitDnsMode::Active(_) | ExitDnsMode::Off => vec![FAIL_CLOSED_DNS_IP],
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvBackup {
+    Symlink(PathBuf),
+    File(Vec<u8>),
+    Missing,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ResolvBackup {
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Symlink(target) => {
+                let mut buf = Vec::with_capacity(RESOLV_BACKUP_SYMLINK_MAGIC.len() + target.as_os_str().len());
+                buf.extend_from_slice(RESOLV_BACKUP_SYMLINK_MAGIC);
+                buf.extend_from_slice(target.as_os_str().as_bytes());
+                buf
+            }
+            Self::File(bytes) => {
+                let mut buf = Vec::with_capacity(RESOLV_BACKUP_FILE_MAGIC.len() + bytes.len());
+                buf.extend_from_slice(RESOLV_BACKUP_FILE_MAGIC);
+                buf.extend_from_slice(bytes);
+                buf
+            }
+            Self::Missing => RESOLV_BACKUP_MISSING_MAGIC.to_vec(),
+        }
+    }
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if let Some(rest) = raw.strip_prefix(RESOLV_BACKUP_SYMLINK_MAGIC) {
+            (!rest.is_empty()).then(|| Self::Symlink(PathBuf::from(OsStr::from_bytes(rest))))
+        } else if let Some(rest) = raw.strip_prefix(RESOLV_BACKUP_FILE_MAGIC) {
+            Some(Self::File(rest.to_vec()))
+        } else if raw == RESOLV_BACKUP_MISSING_MAGIC {
+            Some(Self::Missing)
+        } else {
+            // Backward compatibility with legacy raw file backups.
+            Some(Self::File(raw.to_vec()))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn replace_symlink_atomic(path: &Path, target: &Path) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let rand = crate::state::random_bytes::<8>().map_err(|e| io::Error::other(e.to_string()))?;
+    let tmp = parent.join(format!(".warren-sym-{}", warren_proto::codec::hex_encode(&rand)));
+    std::os::unix::fs::symlink(target, &tmp)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_resolv_conf(resolv_path: &Path, backup_path: &Path, nameservers: &[Ipv4Addr]) -> Result<()> {
+    let mut desired = format!("{MARKER}\n");
+    for ip in nameservers {
+        let _ = writeln!(desired, "nameserver {ip}");
+    }
+    let backup = match fs::symlink_metadata(resolv_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target =
+                fs::read_link(resolv_path).map_err(Error::io(format!("reading symlink {}", resolv_path.display())))?;
+            Some(ResolvBackup::Symlink(target))
+        }
+        Ok(meta) if meta.is_file() => {
+            let existing = fs::read(resolv_path).map_err(Error::io(format!("reading {}", resolv_path.display())))?;
+            if existing == desired.as_bytes() {
+                return Ok(());
+            }
+            if std::str::from_utf8(&existing).is_ok_and(has_warren_marker) {
+                None
+            } else {
+                Some(ResolvBackup::File(existing))
+            }
+        }
+        Ok(_) => return Err(Error::InvalidConfig("/etc/resolv.conf is not a regular file or symlink")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(ResolvBackup::Missing),
+        Err(e) => return Err(Error::io(format!("inspecting {}", resolv_path.display()))(e)),
+    };
+    if !backup_path.exists()
+        && let Some(entry) = backup
+    {
+        write_file_atomic(backup_path, &entry.encode(), 0o644, true)
+            .map_err(Error::io(format!("backing up {}", resolv_path.display())))?;
+    }
+    write_hosts_file(resolv_path, desired.as_bytes()).map_err(Error::io(format!("writing {}", resolv_path.display())))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn restore_resolv_conf(resolv_path: &Path, backup_path: &Path) {
+    let raw = match fs::read(backup_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            crate::log!(Warn, "cannot read /etc/resolv.conf backup", error = e);
+            return;
+        }
+    };
+    let Some(backup) = ResolvBackup::decode(&raw) else {
+        crate::log!(Warn, "ignoring corrupt /etc/resolv.conf backup", path = backup_path.display());
+        return;
+    };
+    let should_restore = match fs::symlink_metadata(resolv_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.is_file() => match fs::read_to_string(resolv_path) {
+            Ok(text) => has_warren_marker(&text),
+            Err(e) => {
+                crate::log!(Warn, "cannot read /etc/resolv.conf before restore", error = e);
+                return;
+            }
+        },
+        Ok(_) => false,
+        Err(e) => {
+            crate::log!(Warn, "cannot inspect /etc/resolv.conf before restore", error = e);
+            return;
+        }
+    };
+    if should_restore {
+        let res = match backup {
+            ResolvBackup::File(original) => write_hosts_file(resolv_path, &original),
+            ResolvBackup::Symlink(target) => replace_symlink_atomic(resolv_path, &target),
+            ResolvBackup::Missing => match fs::remove_file(resolv_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = res {
+            crate::log!(Warn, "cannot restore /etc/resolv.conf from backup", error = e);
+            return;
+        }
+    }
+    let _ = fs::remove_file(backup_path);
 }
 
 #[cfg(test)]
@@ -822,12 +1249,12 @@ mod tests {
 
         // Unmanaged conflict in B prevents modifying A.
         fs::write(&conf_b, "server=/manual.local/1.1.1.1\n").unwrap();
-        assert!(reconcile_openwrt_files(&paths, listen, &zones).is_err());
+        assert!(reconcile_openwrt_files(&paths, listen, &zones, false).is_err());
         assert!(!conf_a.exists() && fs::read_to_string(&conf_b).unwrap() == "server=/manual.local/1.1.1.1\n");
 
         fs::remove_file(&conf_b).unwrap();
-        assert!(reconcile_openwrt_files(&paths, listen, &zones).unwrap());
-        assert!(!reconcile_openwrt_files(&paths, listen, &zones).unwrap());
+        assert!(reconcile_openwrt_files(&paths, listen, &zones, false).unwrap());
+        assert!(!reconcile_openwrt_files(&paths, listen, &zones, false).unwrap());
         assert_eq!(
             fs::read_to_string(&conf_a).unwrap(),
             format!(
@@ -837,10 +1264,14 @@ mod tests {
         assert_eq!(fs::metadata(&conf_a).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(fs::metadata(&conf_b).unwrap().permissions().mode() & 0o777, 0o644);
 
-        assert!(reconcile_openwrt_files(&paths, listen, &[]).unwrap());
-        assert!(!conf_a.exists() && !conf_b.exists() && !reconcile_openwrt_files(&paths, listen, &[]).unwrap());
+        // Full-tunnel exit DNS adds catch-all server and no-resolv even with empty zones.
+        assert!(reconcile_openwrt_files(&paths, listen, &[], true).unwrap());
+        assert_eq!(fs::read_to_string(&conf_a).unwrap(), format!("{MARKER}\nno-resolv\nserver=127.0.0.1#54321\n"));
 
-        assert!(reconcile_openwrt_files(&paths, listen, &zones).unwrap());
+        assert!(reconcile_openwrt_files(&paths, listen, &[], false).unwrap());
+        assert!(!conf_a.exists() && !conf_b.exists() && !reconcile_openwrt_files(&paths, listen, &[], false).unwrap());
+
+        assert!(reconcile_openwrt_files(&paths, listen, &zones, false).unwrap());
         assert!(remove_openwrt_files(&paths) && !remove_openwrt_files(&paths));
 
         // Residual cleanup covers union, ignores non-OpenWrt hosts, and ignores leaf symlinks.
@@ -898,5 +1329,153 @@ mod tests {
                 && sym_conf_dir.join("warren.conf").exists()
                 && sym_inst_dir.join("warren.conf").exists()
         );
+    }
+
+    #[test]
+    fn resolv_conf_backup_restore_symlinks_and_non53() {
+        let dir = TempDir::new("dns-resolv-bak");
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join("etc/warren/resolv.conf.bak");
+        let original = "nameserver 192.168.1.1\nsearch lan\n";
+        fs::write(&resolv, original).unwrap();
+
+        // Persistent backup path lives under config_dir (not run_dir).
+        let os_dns = OsDns::new(BackendKind::StubOnly, dir.join("etc/warren"));
+        assert_eq!(os_dns.linux_backup_path(), backup);
+        assert_eq!(os_dns.macos_backup_path(), dir.join("etc/warren/macos-dns-backup"));
+
+        apply_resolv_conf(&resolv, &backup, &[Ipv4Addr::new(127, 0, 0, 100)]).unwrap();
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), format!("{MARKER}\nnameserver 127.0.0.100\n"));
+        assert_eq!(ResolvBackup::decode(&fs::read(&backup).unwrap()), Some(ResolvBackup::File(original.into())));
+
+        // Re-applying with different nameservers (e.g. FailClosed -> Active) does not overwrite the original backup.
+        apply_resolv_conf(&resolv, &backup, &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]).unwrap();
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), format!("{MARKER}\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n"));
+        assert_eq!(ResolvBackup::decode(&fs::read(&backup).unwrap()), Some(ResolvBackup::File(original.into())));
+
+        restore_resolv_conf(&resolv, &backup);
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), original);
+        assert!(!backup.exists());
+
+        // Non-53 stub port on Linux HostsFallback MUST NOT leak LAN DNS:
+        // Active writes exit upstreams directly; FailClosed writes RFC 5737 192.0.2.1.
+        assert_eq!(
+            linux_resolv_conf_nameservers(
+                SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 100), 53),
+                &ExitDnsMode::Active(vec![Ipv4Addr::new(1, 1, 1, 1)]),
+            ),
+            vec![Ipv4Addr::new(127, 0, 0, 100)]
+        );
+        assert_eq!(
+            linux_resolv_conf_nameservers(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353),
+                &ExitDnsMode::Active(vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]),
+            ),
+            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]
+        );
+        assert_eq!(
+            linux_resolv_conf_nameservers(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353), &ExitDnsMode::FailClosed),
+            vec![Ipv4Addr::new(192, 0, 2, 1)]
+        );
+
+        // Symlinked /etc/resolv.conf (NetworkManager/resolvconf/dhcpcd) is preserved atomically
+        // without mutating the symlink target!
+        let nm_target = dir.join("run-nm-resolv.conf");
+        fs::write(&nm_target, "nameserver 10.0.0.1\n").unwrap();
+        fs::remove_file(&resolv).unwrap();
+        std::os::unix::fs::symlink(&nm_target, &resolv).unwrap();
+
+        apply_resolv_conf(&resolv, &backup, &[Ipv4Addr::new(127, 0, 0, 100)]).unwrap();
+        assert!(!fs::symlink_metadata(&resolv).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), format!("{MARKER}\nnameserver 127.0.0.100\n"));
+        assert_eq!(fs::read_to_string(&nm_target).unwrap(), "nameserver 10.0.0.1\n");
+        assert_eq!(ResolvBackup::decode(&fs::read(&backup).unwrap()), Some(ResolvBackup::Symlink(nm_target.clone())));
+
+        restore_resolv_conf(&resolv, &backup);
+        assert!(fs::symlink_metadata(&resolv).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&resolv).unwrap(), nm_target);
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), "nameserver 10.0.0.1\n");
+        assert!(!backup.exists());
+
+        // Missing /etc/resolv.conf is recorded as Missing and cleanly removed on restore.
+        fs::remove_file(&resolv).unwrap();
+        apply_resolv_conf(&resolv, &backup, &[Ipv4Addr::new(192, 0, 2, 1)]).unwrap();
+        assert_eq!(ResolvBackup::decode(&fs::read(&backup).unwrap()), Some(ResolvBackup::Missing));
+        restore_resolv_conf(&resolv, &backup);
+        assert!(!resolv.exists() && !backup.exists());
+
+        // Directory at resolv_path fails explicitly without clobbering or creating backup.
+        let bad_resolv = dir.join("resolv-dir");
+        fs::create_dir(&bad_resolv).unwrap();
+        assert!(apply_resolv_conf(&bad_resolv, &backup, &[Ipv4Addr::new(127, 0, 0, 100)]).is_err());
+        assert!(!backup.exists());
+
+        // If user manually overwrote resolv.conf with unmanaged content, restore does not clobber it.
+        fs::write(&resolv, original).unwrap();
+        apply_resolv_conf(&resolv, &backup, &[Ipv4Addr::new(127, 0, 0, 100)]).unwrap();
+        fs::write(&resolv, "nameserver 8.8.8.8\n").unwrap();
+        restore_resolv_conf(&resolv, &backup);
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), "nameserver 8.8.8.8\n");
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn macos_dns_exit_servers_and_backup_preservation() {
+        let dir = TempDir::new("dns-macos-bak");
+        let order = "\
+An asterisk (*) denotes that a network service is disabled.\n\
+(1) Wi-Fi\n\
+(Hardware Port: Wi-Fi, Device: en0)\n\
+\n\
+(2) USB 10/100/1000 LAN\n\
+(Hardware Port: USB 10/100/1000 LAN, Device: en7)\n";
+        assert_eq!(parse_macos_service_for_device(order, "en0").as_deref(), Some("Wi-Fi"));
+        assert_eq!(parse_macos_service_for_device(order, "en7").as_deref(), Some("USB 10/100/1000 LAN"));
+        assert_eq!(parse_macos_service_for_device(order, "en9"), None);
+
+        assert_eq!(parse_macos_getdnsservers("There aren't any DNS Servers set on Wi-Fi.\n"), Vec::<String>::new());
+        assert_eq!(parse_macos_getdnsservers("192.168.1.1\n8.8.8.8\n"), vec!["192.168.1.1", "8.8.8.8"]);
+
+        let enc_empty = encode_macos_dns_backup("Wi-Fi", &[]);
+        assert_eq!(parse_macos_dns_backup(&enc_empty), Some(("Wi-Fi".into(), Vec::new())));
+        let enc_ips = encode_macos_dns_backup("Wi-Fi", &["192.168.1.1".into(), "8.8.8.8".into()]);
+        assert_eq!(
+            parse_macos_dns_backup(&enc_ips),
+            Some(("Wi-Fi".into(), vec!["192.168.1.1".into(), "8.8.8.8".into()]))
+        );
+
+        assert_eq!(
+            macos_exit_dns_servers(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53), &ExitDnsMode::FailClosed),
+            vec!["127.0.0.1"]
+        );
+        assert_eq!(
+            macos_exit_dns_servers(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353), &ExitDnsMode::FailClosed),
+            vec!["192.0.2.1"]
+        );
+        assert_eq!(
+            macos_exit_dns_servers(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353),
+                &ExitDnsMode::Active(vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]),
+            ),
+            vec!["1.1.1.1", "9.9.9.9"]
+        );
+
+        // Failed restore_macos_exit_dns returns Err and preserves the backup file for retry!
+        let macos_bak = dir.join("macos-dns-backup");
+        fs::write(&macos_bak, &enc_ips).unwrap();
+        let err = restore_macos_exit_dns_with(&macos_bak, |_| {
+            Err(Error::io("networksetup")(io::Error::other("simulated failure")))
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&macos_bak).unwrap(), enc_ips);
+
+        let mut called_args = Vec::new();
+        restore_macos_exit_dns_with(&macos_bak, |args| {
+            called_args = args.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(called_args, ["-setdnsservers", "Wi-Fi", "192.168.1.1", "8.8.8.8"]);
+        assert!(!macos_bak.exists());
     }
 }

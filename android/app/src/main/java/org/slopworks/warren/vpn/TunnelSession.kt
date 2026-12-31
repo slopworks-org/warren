@@ -16,7 +16,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,6 +30,7 @@ import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.DnsConfig
 import org.slopworks.warren.agent.Endpoint
+import org.slopworks.warren.agent.ExitNode
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
@@ -48,6 +52,8 @@ internal data class VpnStatus(
     val dns: DnsSnapshot? = null,
     val failed: Boolean = false,
     val routesLoading: Boolean = false,
+    val exitNodes: List<ExitNode> = emptyList(),
+    val exitNodeState: ExitNodeState = ExitNodeState.Off,
 )
 
 internal enum class PeerPoll(
@@ -77,6 +83,9 @@ internal const val CELLULAR_MAX_HUB_KEEPALIVE_SECS = 15
 internal val TRANSIENT_SETUP_BACKOFFS_MS = longArrayOf(50L, 100L, 150L, 250L, 400L)
 internal const val INTERFACE_SETTLE_WINDOW_NANOS = 2_000_000_000L
 private const val VPN_READY_TIMEOUT_MS = 200L
+// Dummy ULA address outside probePrefix (fd77:6172:7265:6e00::/96) in probe.go
+// so all IPv6 traffic enters TUN and is rejected cleanly when exit mode is active.
+private const val EXIT_IPV6_DUMMY_ADDRESS = "fd77:6172:7265:6e00:1::2"
 
 internal data class HubPeerSpec(
     val privateKey: String,
@@ -176,12 +185,38 @@ internal fun transientSetupRetryDelayMs(
     return TRANSIENT_SETUP_BACKOFFS_MS.getOrNull(transientRetries)
 }
 
+internal data class TunRouteConfig(
+    val externalRoutes: Set<Prefix> = emptySet(),
+    val exitRoutes: List<Prefix> = emptyList(),
+    val ipv6Blackhole: Boolean = false,
+    val osDns: OsDnsConfig = OsDnsConfig(),
+)
+
+internal fun AgentConfig.desiredTunConfig(
+    acceptExternalRoutes: Boolean,
+    acceptDns: Boolean,
+    exitSelected: Boolean,
+    exitAllowLan: Boolean,
+    underlayLan: List<Prefix>,
+    activeSubnets: Set<Prefix> = resolveExternalRoutes(acceptExternalRoutes, underlayLan).activeSubnets(),
+): TunRouteConfig = TunRouteConfig(
+    externalRoutes = activeSubnets,
+    exitRoutes = exitIpv4Routes(exitSelected, exitAllowLan, underlayLan, hub.allowed + activeSubnets),
+    ipv6Blackhole = exitSelected,
+    osDns = desiredOsDns(acceptDns, exitSelected),
+)
+
 internal data class InterfaceConfig(
     val externalRoutes: Set<Prefix> = emptySet(),
     val osDns: OsDnsConfig = OsDnsConfig(),
     val cachedDns: DnsConfig = DnsConfig(),
     val cachedExternalCidrs: List<Prefix> = emptyList(),
-)
+    val exitRoutes: List<Prefix> = emptyList(),
+    val ipv6Blackhole: Boolean = false,
+    val cachedExitDns: List<String> = emptyList(),
+) {
+    fun tunRouteConfig(): TunRouteConfig = TunRouteConfig(externalRoutes, exitRoutes, ipv6Blackhole, osDns)
+}
 
 internal data class ProfileIdentity(
     val server: String,
@@ -201,7 +236,7 @@ internal data class ProfileIdentity(
     }
 }
 
-// In-memory cache of the last server-advertised OS DNS and external routes so
+// In-memory cache of the last server-advertised OS DNS, exit DNS, and external routes so
 // reconnects build the right TUN config on Pass 1 without writing directory data to disk.
 internal class WarmInterfaceCache {
     private data class Entry(
@@ -210,6 +245,7 @@ internal class WarmInterfaceCache {
         val externalRoutes: Set<Prefix>,
         val cachedDns: DnsConfig,
         val cachedExternalCidrs: List<Prefix>,
+        val cachedExitDns: List<String>,
     )
 
     private val lock = Any()
@@ -224,6 +260,7 @@ internal class WarmInterfaceCache {
             externalRoutes = externalCidrs.toCollection(linkedSetOf()),
             cachedDns = cfg.dns,
             cachedExternalCidrs = externalCidrs,
+            cachedExitDns = cfg.exitDns,
         )
     }
 
@@ -232,11 +269,18 @@ internal class WarmInterfaceCache {
         underlayLan: List<Prefix>,
         acceptExternalRoutes: Boolean,
         acceptDns: Boolean,
+        exitSelected: Boolean = false,
+        exitAllowLan: Boolean = false,
     ): InterfaceConfig = synchronized(lock) {
-        val current = entry ?: return InterfaceConfig()
-        if (current.identity != ProfileIdentity.of(profile)) {
-            entry = null
-            return InterfaceConfig()
+        val current = entry
+        if (current == null || current.identity != ProfileIdentity.of(profile)) {
+            if (current != null) entry = null
+            if (!exitSelected) return InterfaceConfig()
+            return InterfaceConfig(
+                osDns = OsDnsConfig(enabled = true),
+                exitRoutes = exitIpv4Routes(true, exitAllowLan, underlayLan, profile.config.hub.allowed),
+                ipv6Blackhole = true,
+            )
         }
         val activeRoutes = if (acceptExternalRoutes) {
             current.externalRoutes
@@ -245,17 +289,94 @@ internal class WarmInterfaceCache {
         } else {
             emptySet()
         }
-        val osDns = if (acceptDns) current.osDns else OsDnsConfig()
+        val privateOsDns = if (acceptDns) current.osDns else OsDnsConfig()
+        val osDns = OsDnsConfig(
+            enabled = privateOsDns.enabled || exitSelected,
+            searchDomain = privateOsDns.searchDomain,
+        )
+        val exitRoutes = exitIpv4Routes(exitSelected, exitAllowLan, underlayLan, profile.config.hub.allowed + activeRoutes)
         InterfaceConfig(
             externalRoutes = activeRoutes,
             osDns = osDns,
             cachedDns = current.cachedDns,
             cachedExternalCidrs = current.cachedExternalCidrs,
+            exitRoutes = exitRoutes,
+            ipv6Blackhole = exitSelected,
+            cachedExitDns = current.cachedExitDns,
         )
     }
 
     fun clear() = synchronized(lock) { entry = null }
 }
+
+internal data class NativeExitState(
+    val selected: Boolean,
+    val gatewayIp: String?,
+) {
+    val available: Boolean get() = gatewayIp != null
+}
+
+internal fun resolveNativeExitState(
+    selectedExitNode: String,
+    config: AgentConfig?,
+    hasLiveLanLease: Boolean,
+): NativeExitState {
+    val selected = selectedExitNode.isNotEmpty()
+    if (!selected || !hasLiveLanLease || config == null) {
+        return NativeExitState(selected = selected, gatewayIp = null)
+    }
+    val gw = (resolveExitNode(selectedExitNode, config.exitNodes) as? ExitNodeState.Active)?.node?.overlayIp
+    return NativeExitState(selected = true, gatewayIp = gw)
+}
+
+internal class NativeExitDnsController(
+    private val setDns: (String) -> Boolean,
+    private val setExit: (String, Boolean) -> Boolean,
+) {
+    private var appliedDnsWire = ""
+    private var appliedExitGw: String? = null
+    private var appliedExitSelected: Boolean? = null
+
+    fun applyDns(wire: String) {
+        if (wire != appliedDnsWire) {
+            DiagnosticsLog.d("Tunnel") {
+                "applying native DNS config enabled=${wire.contains("enabled=1")} lines=${wire.count { it == '\n' }}"
+            }
+            check(setDns(wire))
+            appliedDnsWire = wire
+        }
+    }
+
+    fun applyExit(gw: String, selected: Boolean) {
+        if (appliedExitGw != gw || appliedExitSelected != selected) {
+            DiagnosticsLog.i("Tunnel") { "applying native exit selected=$selected gw=${gw.ifEmpty { "none" }}" }
+            check(setExit(gw, selected))
+            appliedExitGw = gw
+            appliedExitSelected = selected
+        }
+    }
+
+    fun resetToRecovering(
+        exitSelected: Boolean,
+        recoveringDnsWire: () -> String,
+        clearLan: () -> Unit,
+    ) {
+        // Mark exit DNS unavailable before tearing down LAN peers so queries
+        // during recovery fail closed immediately without tripping the breaker.
+        if (exitSelected) {
+            applyDns(recoveringDnsWire())
+        }
+        clearLan()
+        applyExit("", exitSelected)
+    }
+}
+
+private data class PrefSnapshot(
+    val acceptExternalRoutes: Boolean,
+    val acceptDns: Boolean,
+    val selectedExitNode: String,
+    val exitAllowLan: Boolean,
+)
 
 internal class TunnelSession(
     private val service: WarrenVpnService,
@@ -264,6 +385,8 @@ internal class TunnelSession(
     private val acceptExternalRoutes: StateFlow<Boolean>,
     private val acceptDns: StateFlow<Boolean>,
     private val underlayDns: StateFlow<List<InetAddress>>,
+    private val selectedExitNode: StateFlow<String> = MutableStateFlow(""),
+    private val exitAllowLan: StateFlow<Boolean> = MutableStateFlow(false),
     private val warmCache: WarmInterfaceCache = TunnelSession.warmCache,
     private val publish: (VpnStatus) -> Unit,
 ) {
@@ -273,19 +396,41 @@ internal class TunnelSession(
             while (currentCoroutineContext().isActive) {
                 val profile = store.activeProfile() ?: return@withContext false
                 SystemTelemetry.updateProfile(profile)
+                val exitSelected = selectedExitNode.value.isNotEmpty()
                 val effectiveConfig = pendingConfig ?: warmCache.seed(
                     profile,
                     underlay.lan,
                     acceptExternalRoutes.value,
                     acceptDns.value,
+                    exitSelected = exitSelected,
+                    exitAllowLan = exitAllowLan.value,
                 )
                 val installedRoutes = if (acceptExternalRoutes.value) effectiveConfig.externalRoutes else emptySet()
-                val installedDns = if (acceptDns.value) effectiveConfig.osDns else OsDnsConfig()
+                val installedExitRoutes = exitIpv4Routes(
+                    exitSelected,
+                    exitAllowLan.value,
+                    underlay.lan,
+                    profile.config.hub.allowed + installedRoutes,
+                )
+                val installedDns = OsDnsConfig(
+                    enabled = (acceptDns.value && effectiveConfig.osDns.enabled) || exitSelected,
+                    searchDomain = if (acceptDns.value) effectiveConfig.osDns.searchDomain else null,
+                )
+                val initialTunConfig = TunRouteConfig(
+                    externalRoutes = installedRoutes,
+                    exitRoutes = installedExitRoutes,
+                    ipv6Blackhole = exitSelected,
+                    osDns = installedDns,
+                )
                 pendingConfig = try {
                     runSingleInterface(
-                        underlay, endpoints, profile, installedRoutes, installedDns,
-                        if (installedDns.enabled) effectiveConfig.cachedDns else DnsConfig(),
+                        underlay,
+                        endpoints,
+                        profile,
+                        initialTunConfig,
+                        if (acceptDns.value && effectiveConfig.osDns.enabled) effectiveConfig.cachedDns else DnsConfig(),
                         if (installedDns.enabled) effectiveConfig.cachedExternalCidrs else emptyList(),
+                        effectiveConfig.cachedExitDns,
                     )
                 } catch (e: AgentException) {
                     if (e.failure == AgentFailure.REVOKED) warmCache.clear()
@@ -299,8 +444,7 @@ internal class TunnelSession(
     private fun establishInterface(
         underlay: Underlay,
         profile: Profile,
-        externalRoutes: Set<Prefix>,
-        osDns: OsDnsConfig,
+        tunConfig: TunRouteConfig,
     ): ParcelFileDescriptor {
         val cfg = profile.config
         val ip = cfg.address.ip
@@ -308,21 +452,29 @@ internal class TunnelSession(
         DiagnosticsLog.i("Tunnel") {
             "establishing interface addr=${cfg.address} mtu=$chosenMtu(link=${underlay.links.mtu}) " +
                 "transport=${underlay.transport} iface=${underlay.links.interfaceName} " +
-                "hubRoutes=${cfg.hub.allowed.size} extRoutes=${externalRoutes.size} " +
-                "osDns=${osDns.enabled}(search=${osDns.searchDomain ?: "-"})"
+                "hubRoutes=${cfg.hub.allowed.size} extRoutes=${tunConfig.externalRoutes.size} " +
+                "exitRoutes=${tunConfig.exitRoutes.size} ipv6Blackhole=${tunConfig.ipv6Blackhole} " +
+                "osDns=${tunConfig.osDns.enabled}(search=${tunConfig.osDns.searchDomain ?: "-"})"
         }
         val builder = service.Builder()
             .setSession("Warren")
             .setMtu(chosenMtu)
             .addAddress(ip.inet(), cfg.address.bits)
-            .allowFamily(OsConstants.AF_INET6)
             .setConfigureIntent(pending)
             .setUnderlyingNetworks(arrayOf(underlay.network))
             .setMetered(false)
-        (cfg.hub.allowed + externalRoutes).forEach { builder.addRoute(it.network().inet(), it.bits) }
-        if (osDns.enabled) {
+        if (tunConfig.ipv6Blackhole) {
+            builder.addAddress(EXIT_IPV6_DUMMY_ADDRESS, 128)
+            builder.addRoute("::", 0)
+        } else {
+            builder.allowFamily(OsConstants.AF_INET6)
+        }
+        (cfg.hub.allowed + tunConfig.externalRoutes + tunConfig.exitRoutes)
+            .distinct()
+            .forEach { builder.addRoute(it.network().inet(), it.bits) }
+        if (tunConfig.osDns.enabled) {
             builder.addDnsServer(Ipv4.parse(cfg.control.host).inet())
-            osDns.searchDomain?.let(builder::addSearchDomain)
+            tunConfig.osDns.searchDomain?.let(builder::addSearchDomain)
         }
         return checkNotNull(builder.establish()) { "VPN permission is unavailable" }
     }
@@ -372,10 +524,10 @@ internal class TunnelSession(
         underlay: Underlay,
         endpoints: HubEndpoints,
         initialProfile: Profile,
-        installedExternalRoutes: Set<Prefix>,
-        installedDns: OsDnsConfig,
+        initialTunConfig: TunRouteConfig,
         initialDns: DnsConfig,
         initialExternalCidrs: List<Prefix>,
+        initialExitDns: List<String>,
     ): InterfaceConfig? {
         var profile = initialProfile
         val ip = profile.config.address.ip
@@ -383,36 +535,58 @@ internal class TunnelSession(
         val relaySession = java.util.UUID.randomUUID().toString().replace("-", "")
         val cm = runCatching { service.getSystemService(ConnectivityManager::class.java) }.getOrNull()
         val previousVpn = currentVpnNetwork(cm)
-        val fd = establishInterface(underlay, profile, installedExternalRoutes, installedDns).detachFd()
+        val fd = establishInterface(underlay, profile, initialTunConfig).detachFd()
         DiagnosticsLog.syncNative()
         check(WireGuard.open(fd, ip.bits, Ipv4.parse(installed.control.host).bits, installed.control.port))
         DiagnosticsLog.i("Tunnel") { "native engine opened fd=$fd local=$ip control=${installed.control}" }
         var rebuildConfig: InterfaceConfig? = null
         var reachedConnected = false
-        var currentExternalRoutes = installedExternalRoutes
-        var currentOsDns = installedDns
+        var currentTunConfig = initialTunConfig
         var interfaceChangeNanos = SystemClock.elapsedRealtimeNanos()
         try {
             bindSockets(underlay)
-            var appliedDnsWire = ""
-            fun applyDns(wire: String) {
-                if (wire != appliedDnsWire) {
-                    DiagnosticsLog.d("Tunnel") {
-                        "applying native DNS config enabled=${wire.contains("enabled=1")} lines=${wire.count { it == '\n' }}"
-                    }
-                    check(WireGuard.setDns(wire))
-                    appliedDnsWire = wire
-                }
-            }
-            applyDns(nativeDnsConfig(installed.control.host, installed.hub.allowed, initialDns,
-                currentOsDns.enabled, underlayDns.value, initialExternalCidrs, underlay.links.interfaceName))
+            val nativeControl = NativeExitDnsController(WireGuard::setDns, WireGuard::setExit)
+            fun buildDnsWire(
+                cfg: AgentConfig?,
+                acceptPrivateDns: Boolean = acceptDns.value,
+                servers: List<InetAddress> = underlayDns.value,
+                osDnsEnabled: Boolean = currentTunConfig.osDns.enabled,
+                exitMode: Boolean,
+                exitAvailable: Boolean,
+            ): String = cfg?.nativeDnsConfig(
+                acceptDns = acceptPrivateDns,
+                underlayDns = servers,
+                underlayInterfaceName = underlay.links.interfaceName,
+                exitMode = exitMode,
+                exitAvailable = exitAvailable,
+            ) ?: nativeDnsConfig(
+                virtualIp = installed.control.host,
+                hubAllowed = installed.hub.allowed,
+                dns = initialDns,
+                enabled = osDnsEnabled && acceptPrivateDns && initialDns.hasContent,
+                underlayDns = servers,
+                externalCidrs = initialExternalCidrs,
+                underlayInterfaceName = underlay.links.interfaceName,
+                exitMode = exitMode,
+                exitAvailable = false,
+                exitDns = initialExitDns,
+            )
+            val initialExitSelected = currentTunConfig.ipv6Blackhole
+            nativeControl.applyDns(
+                buildDnsWire(
+                    cfg = null,
+                    exitMode = initialExitSelected,
+                    exitAvailable = false,
+                ),
+            )
+            nativeControl.applyExit("", initialExitSelected)
             var hubSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
             installHub(hubSpec, replacePeers = true, endpoints = endpoints)
             val port = WireGuard.lanPort().also { check(it in 1..65535) }
             DiagnosticsLog.i("Tunnel") { "lan listen_port=$port" }
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
             fun clearLan() = check(WireGuard.setLan(emptyLan, "", 0, ""))
-            fun applyLan(cfg: AgentConfig, peers: List<Peer>, activeSubnets: Set<Prefix>, deadline: Long) {
+            fun applyLan(cfg: AgentConfig, peers: List<Peer>, activeSubnets: Set<Prefix>, exitGatewayIp: String?, deadline: Long) {
                 val relay = cfg.relay
                 val relayConfig = relay?.let { r ->
                     val server = endpoints.select(cfg.hub.endpoint).copy(port = r.port)
@@ -428,34 +602,40 @@ internal class TunnelSession(
                     }
                 }.orEmpty()
                 val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
-                check(WireGuard.setLan(directUapi(emptyLan, peers, relay, activeSubnets), addresses, deadline, relayConfig))
+                check(WireGuard.setLan(directUapi(emptyLan, peers, relay, activeSubnets, exitGatewayIp), addresses, deadline, relayConfig))
             }
-            fun scheduleRebuild(subnets: Set<Prefix>, osDns: OsDnsConfig, cfg: AgentConfig? = null) {
+            fun scheduleRebuild(tunConfig: TunRouteConfig, cfg: AgentConfig? = null) {
                 clearLan()
                 rebuildConfig = InterfaceConfig(
-                    subnets,
-                    osDns,
-                    cfg?.dns ?: initialDns,
-                    cfg?.relay?.routes?.map { it.cidr } ?: initialExternalCidrs,
+                    externalRoutes = tunConfig.externalRoutes,
+                    osDns = tunConfig.osDns,
+                    cachedDns = cfg?.dns ?: initialDns,
+                    cachedExternalCidrs = cfg?.relay?.routes?.map { it.cidr } ?: initialExternalCidrs,
+                    exitRoutes = tunConfig.exitRoutes,
+                    ipv6Blackhole = tunConfig.ipv6Blackhole,
+                    cachedExitDns = cfg?.exitDns ?: initialExitDns,
                 )
             }
-            fun swapInterface(nextExternalRoutes: Set<Prefix>, nextOsDns: OsDnsConfig, cfg: AgentConfig?): Boolean {
-                if (cfg != null) {
-                    applyDns(cfg.nativeDnsConfig(nextOsDns.enabled, underlayDns.value, underlay.links.interfaceName))
-                } else if (!nextOsDns.enabled) {
-                    applyDns("enabled=0\n")
-                }
-                val newFd = establishInterface(underlay, profile, nextExternalRoutes, nextOsDns).detachFd()
+            fun swapInterface(nextTunConfig: TunRouteConfig, cfg: AgentConfig?, exitSelected: Boolean, exitAvailable: Boolean): Boolean {
+                nativeControl.applyDns(
+                    buildDnsWire(
+                        cfg = cfg,
+                        osDnsEnabled = nextTunConfig.osDns.enabled,
+                        exitMode = exitSelected,
+                        exitAvailable = exitAvailable,
+                    ),
+                )
+                val newFd = establishInterface(underlay, profile, nextTunConfig).detachFd()
                 if (!WireGuard.swapTun(newFd)) {
                     DiagnosticsLog.w("Tunnel") { "seamless TUN swap failed; falling back to full rebuild" }
                     return false
                 }
-                currentExternalRoutes = nextExternalRoutes
-                currentOsDns = nextOsDns
+                currentTunConfig = nextTunConfig
                 interfaceChangeNanos = SystemClock.elapsedRealtimeNanos()
                 DiagnosticsLog.i("Tunnel") {
-                    "swapped interface seamlessly fd=$newFd extRoutes=${nextExternalRoutes.size} " +
-                        "osDns=${nextOsDns.enabled}(search=${nextOsDns.searchDomain ?: "-"})"
+                    "swapped interface seamlessly fd=$newFd extRoutes=${nextTunConfig.externalRoutes.size} " +
+                        "exitRoutes=${nextTunConfig.exitRoutes.size} ipv6Blackhole=${nextTunConfig.ipv6Blackhole} " +
+                        "osDns=${nextTunConfig.osDns.enabled}(search=${nextTunConfig.osDns.searchDomain ?: "-"})"
                 }
                 return true
             }
@@ -474,11 +654,23 @@ internal class TunnelSession(
                     var latestPeers: List<Peer> = emptyList()
                     var latestResolved: List<ResolvedExternalRoute> = emptyList()
                     var latestDns: DnsSnapshot? = null
+                    var latestExitState: ExitNodeState = ExitNodeState.Off
                     var lanDeadline = 0L
                     fun resetToRecovering(failed: Boolean = false) {
                         lanDeadline = 0L
                         clear()
-                        clearLan()
+                        val exitSelected = selectedExitNode.value.isNotEmpty()
+                        nativeControl.resetToRecovering(
+                            exitSelected = exitSelected,
+                            recoveringDnsWire = {
+                                buildDnsWire(
+                                    cfg = latestConfig,
+                                    exitMode = true,
+                                    exitAvailable = false,
+                                )
+                            },
+                            clearLan = ::clearLan,
+                        )
                         publish(VpnStatus(Phase.RECOVERING, failed = failed))
                     }
                     coroutineScope {
@@ -584,37 +776,54 @@ internal class TunnelSession(
                                 }
                                 val resolvedExternalRoutes = profile.config.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan)
                                 val activeSubnets = resolvedExternalRoutes.activeSubnets()
-                                val nextOsDns = profile.config.desiredOsDns(acceptDns.value)
+                                val exitState = resolveExitNode(selectedExitNode.value, profile.config.exitNodes)
+                                val nativeExit = resolveNativeExitState(selectedExitNode.value, profile.config, hasLiveLanLease = true)
+                                val nextTunConfig = profile.config.desiredTunConfig(
+                                    acceptExternalRoutes.value,
+                                    acceptDns.value,
+                                    nativeExit.selected,
+                                    exitAllowLan.value,
+                                    underlay.lan,
+                                    activeSubnets,
+                                )
                                 val baseChanged = updated != null && (updated.address != installed.address ||
                                     updated.hub.allowed != installed.hub.allowed || updated.control != installed.control)
                                 if (baseChanged) {
                                     DiagnosticsLog.i("Tunnel") {
-                                        "scheduling interface rebuild baseChanged=true " +
-                                            "extRoutesChanged=${currentExternalRoutes != activeSubnets} " +
-                                            "osDnsChanged=${currentOsDns != nextOsDns}"
+                                        "scheduling interface rebuild baseChanged=true tunChanged=${currentTunConfig != nextTunConfig}"
                                     }
-                                    scheduleRebuild(activeSubnets, nextOsDns, profile.config)
+                                    scheduleRebuild(nextTunConfig, profile.config)
                                     return@launch
                                 }
-                                if (currentExternalRoutes != activeSubnets || currentOsDns != nextOsDns) {
+                                val peers = profile.config.eligibleLan(underlay.lan)
+                                nativeControl.applyExit(nativeExit.gatewayIp.orEmpty(), nativeExit.selected)
+                                applyLan(profile.config, peers, activeSubnets, nativeExit.gatewayIp, lanDeadline)
+                                nativeControl.applyDns(
+                                    buildDnsWire(
+                                        cfg = profile.config,
+                                        exitMode = nativeExit.selected,
+                                        exitAvailable = nativeExit.available,
+                                    ),
+                                )
+                                if (currentTunConfig != nextTunConfig) {
                                     DiagnosticsLog.i("Tunnel") {
-                                        "swapping interface in-place extRoutesChanged=${currentExternalRoutes != activeSubnets} " +
-                                            "osDnsChanged=${currentOsDns != nextOsDns}"
+                                        "swapping interface in-place extRoutes=${nextTunConfig.externalRoutes.size} " +
+                                            "exitRoutes=${nextTunConfig.exitRoutes.size} osDns=${nextTunConfig.osDns.enabled}"
                                     }
-                                    if (!swapInterface(activeSubnets, nextOsDns, profile.config)) {
-                                        scheduleRebuild(activeSubnets, nextOsDns, profile.config)
+                                    if (!swapInterface(nextTunConfig, profile.config, nativeExit.selected, nativeExit.available)) {
+                                        scheduleRebuild(nextTunConfig, profile.config)
                                         return@launch
                                     }
                                 }
-                                applyDns(profile.config.nativeDnsConfig(acceptDns.value, underlayDns.value, underlay.links.interfaceName))
-                                val peers = profile.config.eligibleLan(underlay.lan)
-                                applyLan(profile.config, peers, activeSubnets, lanDeadline)
                                 val dnsSnapshot = profile.config.resolveDns(acceptDns.value)
-                                val routesChanged = resolvedExternalRoutes != latestResolved || dnsSnapshot != latestDns
+                                val stateChanged = resolvedExternalRoutes != latestResolved ||
+                                    dnsSnapshot != latestDns ||
+                                    exitState != latestExitState
                                 latestConfig = profile.config
                                 latestPeers = peers
                                 latestResolved = resolvedExternalRoutes
                                 latestDns = dnsSnapshot
+                                latestExitState = exitState
                                 if (updated != null) {
                                     val candidate = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
                                     if (candidate != hubSpec) {
@@ -625,9 +834,9 @@ internal class TunnelSession(
                                     }
                                     installed = updated
                                 }
-                                if (!ready || updated != null || routesChanged) {
+                                if (!ready || updated != null || stateChanged) {
                                     reachedConnected = true
-                                    update(profile.config, peers, resolvedExternalRoutes, dnsSnapshot)
+                                    update(profile.config, peers, resolvedExternalRoutes, dnsSnapshot, exitState)
                                 }
                                 WireGuard.setForwarding(true)
                                 val elapsed = SystemClock.elapsedRealtime() - before
@@ -635,89 +844,125 @@ internal class TunnelSession(
                             }
                         }
                         val prefJob = launch {
-                            acceptExternalRoutes.collect { accept ->
+                            combine(
+                                acceptExternalRoutes,
+                                acceptDns,
+                                selectedExitNode,
+                                exitAllowLan,
+                                ::PrefSnapshot,
+                            ).distinctUntilChanged().collect { prefs ->
                                 val cfg = latestConfig
+                                val exitSelected = prefs.selectedExitNode.isNotEmpty()
                                 if (cfg == null) {
-                                    if (!accept && currentExternalRoutes.isNotEmpty()) {
-                                        if (!swapInterface(emptySet(), currentOsDns, null)) {
-                                            scheduleRebuild(emptySet(), currentOsDns)
+                                    val nextExt = if (prefs.acceptExternalRoutes) currentTunConfig.externalRoutes else emptySet()
+                                    val nextExitRoutes = exitIpv4Routes(exitSelected, prefs.exitAllowLan, underlay.lan, installed.hub.allowed + nextExt)
+                                    val nextOsDns = OsDnsConfig(
+                                        enabled = (prefs.acceptDns && initialDns.hasContent) || exitSelected,
+                                        searchDomain = if (prefs.acceptDns && initialDns.hasContent) initialDns.domain else null,
+                                    )
+                                    val nextTun = TunRouteConfig(nextExt, nextExitRoutes, exitSelected, nextOsDns)
+                                    if (nextTun != currentTunConfig) {
+                                        if (!swapInterface(nextTun, null, exitSelected, exitAvailable = false)) {
+                                            scheduleRebuild(nextTun)
                                             pollJob.cancel()
+                                            return@collect
                                         }
+                                    } else {
+                                        nativeControl.applyDns(
+                                            buildDnsWire(
+                                                cfg = null,
+                                                acceptPrivateDns = prefs.acceptDns,
+                                                osDnsEnabled = nextOsDns.enabled,
+                                                exitMode = exitSelected,
+                                                exitAvailable = false,
+                                            ),
+                                        )
                                     }
+                                    nativeControl.applyExit("", exitSelected)
                                     return@collect
                                 }
-                                val resolved = cfg.resolveExternalRoutes(accept, underlay.lan)
+                                val resolved = cfg.resolveExternalRoutes(prefs.acceptExternalRoutes, underlay.lan)
                                 val nextActive = resolved.activeSubnets()
-                                if (currentExternalRoutes != nextActive) {
-                                    if (!accept && lanDeadline > 0L) {
-                                        applyLan(cfg, latestPeers, nextActive, lanDeadline)
-                                    }
-                                    if (!swapInterface(nextActive, cfg.desiredOsDns(acceptDns.value), cfg)) {
-                                        DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptExternalRoutes=$accept" }
-                                        scheduleRebuild(nextActive, cfg.desiredOsDns(acceptDns.value), cfg)
-                                        pollJob.cancel()
-                                    } else {
-                                        if (accept && lanDeadline > 0L) {
-                                            applyLan(cfg, latestPeers, nextActive, lanDeadline)
-                                        }
-                                        latestResolved = resolved
-                                        if (lanDeadline > 0L) update(cfg, latestPeers, resolved, latestDns)
-                                    }
-                                } else if (resolved != latestResolved) {
-                                    latestResolved = resolved
-                                    if (lanDeadline > 0L) update(cfg, latestPeers, resolved, latestDns)
-                                }
-                            }
-                        }
-                        val dnsPrefJob = launch {
-                            acceptDns.collect { accept ->
-                                val cfg = latestConfig
-                                if (cfg == null) {
-                                    if (!accept && currentOsDns.enabled) {
-                                        applyDns("enabled=0\n")
-                                        if (!swapInterface(currentExternalRoutes, OsDnsConfig(), null)) {
-                                            scheduleRebuild(currentExternalRoutes, OsDnsConfig())
+                                val exitState = resolveExitNode(prefs.selectedExitNode, cfg.exitNodes)
+                                val nativeExit = resolveNativeExitState(
+                                    prefs.selectedExitNode,
+                                    cfg,
+                                    hasLiveLanLease = lanDeadline > 0L,
+                                )
+                                val nextTun = cfg.desiredTunConfig(
+                                    prefs.acceptExternalRoutes,
+                                    prefs.acceptDns,
+                                    nativeExit.selected,
+                                    prefs.exitAllowLan,
+                                    underlay.lan,
+                                    nextActive,
+                                )
+                                val dnsWire = buildDnsWire(
+                                    cfg = cfg,
+                                    acceptPrivateDns = prefs.acceptDns,
+                                    exitMode = nativeExit.selected,
+                                    exitAvailable = nativeExit.available,
+                                )
+                                val turningExitOff = !nativeExit.selected && currentTunConfig.ipv6Blackhole
+                                if (turningExitOff) {
+                                    if (currentTunConfig != nextTun) {
+                                        if (!swapInterface(nextTun, cfg, exitSelected = false, exitAvailable = false)) {
+                                            DiagnosticsLog.i("Tunnel") { "rebuilding interface after turning exit node off" }
+                                            scheduleRebuild(nextTun, cfg)
                                             pollJob.cancel()
+                                            return@collect
                                         }
                                     }
-                                    return@collect
-                                }
-                                val nextOsDns = cfg.desiredOsDns(accept)
-                                if (currentOsDns != nextOsDns) {
-                                    if (!swapInterface(currentExternalRoutes, nextOsDns, cfg)) {
-                                        DiagnosticsLog.i("Tunnel") { "rebuilding interface after acceptDns=$accept" }
-                                        val activeSubnets = cfg.resolveExternalRoutes(acceptExternalRoutes.value, underlay.lan).activeSubnets()
-                                        scheduleRebuild(activeSubnets, nextOsDns, cfg)
-                                        pollJob.cancel()
-                                    } else {
-                                        val dnsSnapshot = cfg.resolveDns(accept)
-                                        latestDns = dnsSnapshot
-                                        if (lanDeadline > 0L) update(cfg, latestPeers, latestResolved, dnsSnapshot)
+                                    nativeControl.applyExit("", false)
+                                    if (lanDeadline > 0L) {
+                                        applyLan(cfg, latestPeers, nextActive, null, lanDeadline)
                                     }
+                                    nativeControl.applyDns(dnsWire)
                                 } else {
-                                    applyDns(cfg.nativeDnsConfig(accept, underlayDns.value, underlay.links.interfaceName))
-                                    val dnsSnapshot = cfg.resolveDns(accept)
-                                    if (dnsSnapshot != latestDns) {
-                                        latestDns = dnsSnapshot
-                                        if (lanDeadline > 0L) update(cfg, latestPeers, latestResolved, dnsSnapshot)
+                                    nativeControl.applyExit(nativeExit.gatewayIp.orEmpty(), nativeExit.selected)
+                                    if (lanDeadline > 0L) {
+                                        applyLan(cfg, latestPeers, nextActive, nativeExit.gatewayIp, lanDeadline)
                                     }
+                                    nativeControl.applyDns(dnsWire)
+                                    if (currentTunConfig != nextTun) {
+                                        if (!swapInterface(nextTun, cfg, nativeExit.selected, nativeExit.available)) {
+                                            DiagnosticsLog.i("Tunnel") { "rebuilding interface after preference update" }
+                                            scheduleRebuild(nextTun, cfg)
+                                            pollJob.cancel()
+                                            return@collect
+                                        }
+                                    }
+                                }
+                                val dnsSnapshot = cfg.resolveDns(prefs.acceptDns)
+                                val changed = resolved != latestResolved || dnsSnapshot != latestDns || exitState != latestExitState
+                                latestResolved = resolved
+                                latestDns = dnsSnapshot
+                                latestExitState = exitState
+                                if (changed && lanDeadline > 0L) {
+                                    update(cfg, latestPeers, resolved, dnsSnapshot, exitState)
                                 }
                             }
                         }
                         val underlayDnsJob = launch {
                             underlayDns.collect { servers ->
                                 val cfg = latestConfig
-                                applyDns(
-                                    cfg?.nativeDnsConfig(acceptDns.value, servers, underlay.links.interfaceName)
-                                        ?: nativeDnsConfig(installed.control.host, installed.hub.allowed, initialDns,
-                                            currentOsDns.enabled && acceptDns.value, servers, initialExternalCidrs,
-                                            underlay.links.interfaceName),
+                                val nativeExit = resolveNativeExitState(
+                                    selectedExitNode.value,
+                                    cfg,
+                                    hasLiveLanLease = lanDeadline > 0L,
+                                )
+                                nativeControl.applyDns(
+                                    buildDnsWire(
+                                        cfg = cfg,
+                                        servers = servers,
+                                        exitMode = nativeExit.selected,
+                                        exitAvailable = nativeExit.available,
+                                    ),
                                 )
                             }
                         }
                         pollJob.join()
                         prefJob.cancel()
-                        dnsPrefJob.cancel()
                         underlayDnsJob.cancel()
                     }
                 }
@@ -783,6 +1028,7 @@ internal fun directUapi(
     peers: List<Peer>,
     relay: RelayConfig?,
     activeSubnets: Set<Prefix>,
+    exitGatewayIp: String? = null,
 ): String = buildString {
     append(emptyLan)
     peers.forEach { peer ->
@@ -797,6 +1043,9 @@ internal fun directUapi(
         appendLine("endpoint=e2ee/${p.address}")
         appendLine("allowed_ip=${p.address}/32")
         p.subnets.filter { it in activeSubnets }.forEach { appendLine("allowed_ip=$it") }
+        if (exitGatewayIp != null && p.address.toString() == exitGatewayIp) {
+            appendLine("allowed_ip=0.0.0.0/0")
+        }
         appendLine("persistent_keepalive_interval=${p.keepalive}")
     }
 }

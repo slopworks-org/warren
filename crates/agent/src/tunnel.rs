@@ -177,12 +177,25 @@ impl Managed {
     }
 }
 
+/// Desired client full-tunnel exit-node routing mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExitRouteMode {
+    /// Direct internet (no exit node selected, or tunnel restricted/down).
+    #[default]
+    Off,
+    /// Route internet traffic through the WireGuard interface.
+    Active,
+    /// Exit node selected but unavailable/revoked — block unmarked default traffic.
+    FailClosed,
+}
+
 /// Manages the single WireGuard interface shared by the hub control peer and E2EE peers,
-/// along with any Linux/OpenWrt gateway forwarding state.
+/// along with any Linux/OpenWrt gateway forwarding state and client exit-node routing.
 #[derive(Default)]
 pub struct Interfaces {
     managed: Managed,
     gateway: GatewayState,
+    exit_mode: ExitRouteMode,
 }
 
 impl Interfaces {
@@ -193,7 +206,15 @@ impl Interfaces {
         Ok(())
     }
 
-    pub fn intact(&self, saved: &Saved, effective: &EffectiveRoutes, routing: RoutingPolicy, proxy: &Proxy) -> bool {
+    pub fn intact(
+        &self,
+        saved: &Saved,
+        effective: &EffectiveRoutes,
+        routing: &RoutingPolicy,
+        exit_mode: ExitRouteMode,
+        hub_ip: Option<IpAddr>,
+        proxy: &Proxy,
+    ) -> bool {
         let Ok(address) = parse_ip(&saved.tunnel.address) else { return false };
         let IpAddr::V4(source) = address.addr else { return false };
         let Some(overlay) = Ipv4Cidr::parse_overlay_network(&saved.tunnel.address) else { return false };
@@ -201,16 +222,75 @@ impl Interfaces {
         let Some((iface, dev)) = self.managed.ready(&[address], saved.mtu.min(warren_proto::relay::MTU)) else {
             return false;
         };
-        if cfg!(target_os = "linux") && dev.fwmark != routing.fwmark {
+        let expected_fwmark = routing.effective_fwmark();
+        if cfg!(target_os = "linux") && dev.fwmark != expected_fwmark {
             return false;
         }
         let Ok(expected) = expected_routes(saved, effective, control.ip(), source) else { return false };
         let Ok(routes) = iface.routes() else { return false };
         let expected_source = cfg!(target_os = "linux").then_some(source);
+        let exit_ok = self.exit_routing_intact(&saved.interface, source, exit_mode, expected_fwmark, hub_ip);
         routes.len() == expected.len()
             && expected.iter().all(|prefix| routes.get(prefix) == Some(&expected_source))
             && proxy.with_installed(|peers| self.managed.matches(&dev, peers))
-            && self.gateway.intact(&saved.interface, overlay, &effective.gateway_cidrs(), routing.manage_firewall)
+            && self.gateway.intact(
+                &saved.interface,
+                overlay,
+                &effective.gateway_cidrs(),
+                effective.exit_self,
+                routing.manage_firewall,
+            )
+            && exit_ok
+    }
+
+    fn exit_routing_intact(
+        &self,
+        iface: &str,
+        source: Ipv4Addr,
+        mode: ExitRouteMode,
+        fwmark: u32,
+        hub_ip: Option<IpAddr>,
+    ) -> bool {
+        if self.exit_mode != mode {
+            return false;
+        }
+        match mode {
+            ExitRouteMode::Off => true,
+            ExitRouteMode::Active => {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = hub_ip;
+                    wg::exit_routing_intact(wg::ExitRouteTarget::Interface { iface, source }, fwmark)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (source, fwmark);
+                    wg::exit_routing_intact_macos(iface, hub_ip)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = (iface, source, fwmark, hub_ip);
+                    true
+                }
+            }
+            ExitRouteMode::FailClosed => {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = (iface, source, hub_ip);
+                    wg::exit_routing_intact(wg::ExitRouteTarget::FailClosed, fwmark)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (source, fwmark);
+                    wg::exit_routing_intact_macos(iface, hub_ip)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = (iface, source, fwmark, hub_ip);
+                    true
+                }
+            }
+        }
     }
 
     pub fn apply_gateway(
@@ -218,17 +298,68 @@ impl Interfaces {
         iface: &str,
         overlay: Ipv4Cidr,
         active_cidrs: &[Ipv4Cidr],
+        exit_node: bool,
         manage_firewall: bool,
     ) -> Result<()> {
-        self.gateway.apply(iface, overlay, active_cidrs, manage_firewall)
+        self.gateway.reconcile(iface, overlay, active_cidrs, exit_node, manage_firewall)
     }
 
     pub fn clear_gateway(&mut self, iface: Option<&str>) {
         self.gateway.clear(iface);
     }
 
+    pub fn apply_exit_routing(
+        &mut self,
+        saved: &Saved,
+        mode: ExitRouteMode,
+        fwmark: u32,
+        hub_ip: Option<IpAddr>,
+    ) -> Result<()> {
+        let active = match mode {
+            ExitRouteMode::Off => {
+                self.clear_exit_routing();
+                return Ok(());
+            }
+            ExitRouteMode::Active => true,
+            ExitRouteMode::FailClosed => false,
+        };
+        let address = parse_ip(&saved.tunnel.address)?;
+        let IpAddr::V4(source) = address.addr else {
+            return Err(Error::InvalidConfig("tunnel requires an IPv4 address"));
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let _ = hub_ip;
+            let target = if active {
+                wg::ExitRouteTarget::Interface { iface: &saved.interface, source }
+            } else {
+                wg::ExitRouteTarget::FailClosed
+            };
+            wg::apply_exit_routing(target, fwmark)?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (active, fwmark);
+            wg::apply_exit_routing_macos(&saved.interface, source, hub_ip)?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (active, source, fwmark, hub_ip);
+        }
+        self.exit_mode = mode;
+        Ok(())
+    }
+
+    pub fn clear_exit_routing(&mut self) {
+        if let Err(e) = wg::clear_exit_routing() {
+            crate::log!(Warn, "cannot clear exit-node routing", error = e);
+        }
+        self.exit_mode = ExitRouteMode::Off;
+    }
+
     pub fn remove(&mut self) -> Result<()> {
         let name = self.managed.link.as_ref().map(|link| link.iface.name().to_owned());
+        self.clear_exit_routing();
         self.gateway.clear(name.as_deref());
         self.managed.remove()
     }
@@ -237,18 +368,14 @@ impl Interfaces {
         self.managed.link.as_ref()
     }
 
-    /// Returns the resolved IPv4 endpoint of the primary hub peer, if known.
-    pub fn hub_ipv4(&self, saved: &Saved) -> Option<Ipv4Addr> {
-        let endpoint = self
-            .managed
+    /// Returns the resolved endpoint IP (IPv4 or IPv6) of the primary hub peer, if known.
+    pub fn hub_ip(&self, saved: &Saved) -> Option<IpAddr> {
+        self.managed
             .peers
             .first()
             .and_then(|p| p.endpoint)
-            .or_else(|| saved.tunnel.peers.first().and_then(|p| resolve(&p.endpoint)));
-        match endpoint?.ip() {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        }
+            .or_else(|| saved.tunnel.peers.first().and_then(|p| resolve(&p.endpoint)))
+            .map(|addr| addr.ip())
     }
 
     /// Configures the hub control peer, interface address and MTU, then builds any E2EE relay policy.
@@ -608,7 +735,14 @@ mod tests {
         let source = Ipv4Addr::new(10, 77, 0, 5);
         let eff = crate::routing::effective_routes(
             &saved.tunnel,
-            RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 },
+            &RoutingPolicy {
+                gateway: false,
+                accept_routes: true,
+                manage_firewall: false,
+                fwmark: 0,
+                exit_node: false,
+                use_exit: None,
+            },
             &local,
             server_ip,
         )
@@ -626,7 +760,14 @@ mod tests {
 
         let opted_out = crate::routing::effective_routes(
             &saved.tunnel,
-            RoutingPolicy { gateway: false, accept_routes: false, manage_firewall: false, fwmark: 0 },
+            &RoutingPolicy {
+                gateway: false,
+                accept_routes: false,
+                manage_firewall: false,
+                fwmark: 0,
+                exit_node: false,
+                use_exit: None,
+            },
             &local,
             server_ip,
         )
@@ -639,6 +780,55 @@ mod tests {
         assert_eq!(
             expected_routes(&saved, &opted_out, control_ip, source).unwrap(),
             BTreeSet::from(["10.77.0.1/32", "10.77.0.10/32", "10.77.0.11/32"].map(|s| s.parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn relay_targets_adds_default_route_only_to_active_exit_peer() {
+        let (key, hub_pub, gw1_pub, gw2_pub) = ([7; 32], [1; 32], [2; 32], [3; 32]);
+        let own_pub = state::public_key(&key);
+        let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
+        let source = Ipv4Addr::new(10, 77, 0, 5);
+        let peers = vec![test_peer(gw1_pub, &["10.77.0.10/32"]), test_peer(gw2_pub, &["10.77.0.11/32"])];
+        let saved = Saved {
+            server: "https://vpn.example.com".into(),
+            interface: "warren0".into(),
+            mtu: 1420,
+            tunnel: warren_proto::AgentConfig {
+                address: "10.77.0.5/16".into(),
+                control: "10.77.0.1:7180".into(),
+                exit_nodes: vec![warren_proto::ExitNode {
+                    overlay_ip: Ipv4Addr::new(10, 77, 0, 10),
+                    name: "home".into(),
+                }],
+                relay: Some(warren_proto::RelayConfig {
+                    port: 51821,
+                    secret: [9; 32],
+                    peers: peers.clone(),
+                    routes: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        };
+        let eff_exit = crate::routing::effective_routes(
+            &saved.tunnel,
+            &RoutingPolicy {
+                gateway: false,
+                accept_routes: false,
+                manage_firewall: false,
+                fwmark: 0,
+                exit_node: false,
+                use_exit: Some("home".into()),
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+        let targets = relay_targets(&peers, &eff_exit, &key, own_pub, [hub_pub], control_ip).unwrap();
+        assert_eq!(targets[0].allowed_ips, ["0.0.0.0/0".parse().unwrap(), "10.77.0.10/32".parse().unwrap()]);
+        assert_eq!(targets[1].allowed_ips, ["10.77.0.11/32".parse().unwrap()]);
+        assert!(
+            !expected_routes(&saved, &eff_exit, control_ip, source).unwrap().contains(&"0.0.0.0/0".parse().unwrap())
         );
     }
 }

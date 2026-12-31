@@ -215,13 +215,13 @@ const methods = {
 	set_settings: {
 		args: {
 			gateway: true, accept_routes: true, manage_firewall: true, fwmark: 'string',
-			accept_dns: true, dns_manage_os: true, dns_listen: 'string'
+			accept_dns: true, dns_manage_os: true, dns_listen: 'string', exit_node: true
 		},
 		call: function(req) {
 			let args = req.args || {}, err = check_bin();
 			if (err) return err;
 
-			let route_flags = [], dns_flags = [];
+			let route_flags = [], dns_flags = [], exit_arg = null;
 			err = add_bool_flags(args, { gateway: '--gateway', accept_routes: '--accept', manage_firewall: '--manage-firewall' }, route_flags);
 			if (err) return err;
 			if (args.fwmark != null) {
@@ -230,6 +230,11 @@ const methods = {
 				if (fw == '') fw = 'off';
 				if (!is_valid_fwmark(fw)) return fail('Invalid fwmark (use 0, off, none, decimal, or 0x... hex)');
 				push(route_flags, '--fwmark ' + shellquote(fw));
+			}
+
+			if (args.exit_node != null) {
+				if (type(args.exit_node) != 'bool') return fail('Invalid exit_node value');
+				exit_arg = args.exit_node ? 'on' : 'off';
 			}
 
 			err = add_bool_flags(args, { accept_dns: '--accept', dns_manage_os: '--manage-os' }, dns_flags);
@@ -242,7 +247,7 @@ const methods = {
 				push(dns_flags, '--listen ' + shellquote(listen));
 			}
 
-			if (!length(route_flags) && !length(dns_flags)) return fail('No settings specified');
+			if (!length(route_flags) && !length(dns_flags) && exit_arg == null) return fail('No settings specified');
 
 			let outputs = [];
 			for (let step in [
@@ -253,6 +258,11 @@ const methods = {
 				let res = run_cmd(sprintf('%s %s %s 2>&1', shellquote(WARREN_BIN), step[1], join(' ', step[0])));
 				push_out(outputs, res);
 				if (!res.ok) return fail(join('\n', outputs) || step[2]);
+			}
+			if (exit_arg != null) {
+				let res = run_cmd(sprintf('%s exit advertise %s 2>&1', shellquote(WARREN_BIN), exit_arg));
+				push_out(outputs, res);
+				if (!res.ok) return fail(join('\n', outputs) || 'Failed to update exit node setting');
 			}
 			return { ok: true, output: join('\n', outputs) };
 		}

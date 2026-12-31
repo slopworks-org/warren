@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,7 +57,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import org.slopworks.warren.R
+import org.slopworks.warren.agent.ExitNode
 import org.slopworks.warren.vpn.DnsRuleStatus
+import org.slopworks.warren.vpn.ExitNodeState
 import org.slopworks.warren.vpn.ExternalRouteStatus
 import org.slopworks.warren.vpn.PeerPath
 import kotlin.math.PI
@@ -67,6 +71,9 @@ internal fun RoutesScreen(
     routes: WarrenRoutes,
     acceptExternalRoutes: Boolean,
     acceptDns: Boolean,
+    exitNodeState: ExitNodeState,
+    availableExitNodes: List<ExitNode>,
+    exitAllowLan: Boolean,
     onAction: (WarrenAction) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -74,6 +81,7 @@ internal fun RoutesScreen(
     val peers = ready?.peers.orEmpty()
     val externalRoutes = ready?.externalRoutes.orEmpty()
     val dns = ready?.dns?.takeIf { it.hasContent }
+    val showExitSection = availableExitNodes.isNotEmpty() || exitNodeState != ExitNodeState.Off
     val colors = MaterialTheme.colorScheme
     val dark = isSystemInDarkTheme()
     val activeTile = colors.primary.copy(alpha = if (dark) 0.18f else 0.14f)
@@ -107,6 +115,50 @@ internal fun RoutesScreen(
                     stringResource(R.string.warren_ui_accept_dns_detail),
                     acceptDns,
                 ) { onAction(if (it) WarrenAction.ENABLE_DNS else WarrenAction.DISABLE_DNS) }
+            }
+            if (showExitSection) {
+                item { SectionHeading(stringResource(R.string.warren_ui_exit_node)) }
+                if (exitNodeState is ExitNodeState.Unavailable) {
+                    item(key = "exit:unavailable") {
+                        ExitNodeUnavailableCard(
+                            selectedIp = exitNodeState.selectedIp,
+                            onTurnOff = { onAction(WarrenAction.SelectExitNode(null)) },
+                        )
+                    }
+                }
+                val lastExitIndex = availableExitNodes.size
+                item(key = "exit:off") {
+                    ExitNodeOptionCard(
+                        title = stringResource(R.string.warren_ui_exit_node_off),
+                        subtitle = stringResource(R.string.warren_ui_exit_node_off_detail),
+                        selected = exitNodeState is ExitNodeState.Off,
+                        activeTile = activeTile,
+                        shape = groupedShape(0, lastExitIndex),
+                        onClick = { onAction(WarrenAction.SelectExitNode(null)) },
+                    )
+                }
+                itemsIndexed(availableExitNodes, key = { _, node -> "exit:${node.overlayIp}" }) { index, node ->
+                    val selected = exitNodeState is ExitNodeState.Active && exitNodeState.node.overlayIp == node.overlayIp
+                    ExitNodeOptionCard(
+                        title = node.name.ifBlank { node.overlayIp },
+                        subtitle = node.overlayIp.takeIf { node.name.isNotBlank() },
+                        selected = selected,
+                        activeTile = activeTile,
+                        shape = groupedShape(index + 1, lastExitIndex),
+                        onClick = { onAction(WarrenAction.SelectExitNode(node.overlayIp)) },
+                    )
+                }
+                if (exitNodeState != ExitNodeState.Off) {
+                    item(key = "exit:allow-lan") {
+                        Box(Modifier.padding(top = 6.dp)) {
+                            PreferenceToggleCard(
+                                stringResource(R.string.warren_ui_exit_allow_lan),
+                                stringResource(R.string.warren_ui_exit_allow_lan_detail),
+                                exitAllowLan,
+                            ) { onAction(WarrenAction.SetExitAllowLan(it)) }
+                        }
+                    }
+                }
             }
             if (dns != null) {
                 item { SectionHeading(stringResource(R.string.warren_ui_private_dns)) }
@@ -181,7 +233,7 @@ internal fun RoutesScreen(
                     )
                 }
             }
-            if (peers.isEmpty() && externalRoutes.isEmpty() && dns == null) {
+            if (peers.isEmpty() && externalRoutes.isEmpty() && dns == null && !showExitSection) {
                 item {
                     val message = when (routes) {
                         WarrenRoutes.Loading -> R.string.warren_ui_routes_loading
@@ -194,7 +246,7 @@ internal fun RoutesScreen(
                         color = colors.onSurfaceVariant,
                     )
                 }
-            } else if (peers.isNotEmpty() && (externalRoutes.isNotEmpty() || dns != null)) {
+            } else if (peers.isNotEmpty() && (externalRoutes.isNotEmpty() || dns != null || showExitSection)) {
                 item { SectionHeading(stringResource(R.string.warren_ui_devices)) }
             }
             itemsIndexed(peers, key = { _, peer -> peer.id }) { index, peer ->
@@ -213,6 +265,71 @@ private fun pathLabelRes(direct: Boolean, wifi: Boolean, encrypted: Boolean): In
     direct -> R.string.warren_ui_direct
     encrypted -> R.string.warren_ui_blind_relay
     else -> R.string.warren_ui_relay
+}
+
+@Composable
+private fun ExitNodeUnavailableCard(selectedIp: String, onTurnOff: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(20.dp),
+        color = colors.errorContainer,
+        contentColor = colors.onErrorContainer,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(stringResource(R.string.warren_ui_exit_node_unavailable_title), style = MaterialTheme.typography.titleSmall)
+                Text(
+                    stringResource(R.string.warren_ui_exit_node_unavailable_detail, selectedIp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            TextButton(onClick = onTurnOff) {
+                Text(stringResource(R.string.warren_ui_exit_node_turn_off), color = colors.onErrorContainer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExitNodeOptionCard(
+    title: String,
+    subtitle: String?,
+    selected: Boolean,
+    activeTile: Color,
+    shape: Shape,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().clip(shape).selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+        shape = shape,
+        color = colors.surfaceContainer,
+        contentColor = colors.onSurface,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            IconTile(
+                icon = R.drawable.warren_ui_internet,
+                containerColor = if (selected) activeTile else colors.surfaceContainerHigh,
+                contentColor = if (selected) colors.primary else colors.onSurfaceVariant,
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                subtitle?.let { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+            }
+            if (selected) {
+                WarrenIcon(R.drawable.warren_ui_check, Modifier.size(20.dp), tint = colors.primary)
+            }
+        }
+    }
 }
 
 @Composable

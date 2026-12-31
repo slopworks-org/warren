@@ -1,8 +1,10 @@
 package org.slopworks.warren.ui
 
 import androidx.compose.runtime.Immutable
+import org.slopworks.warren.agent.ExitNode
 import org.slopworks.warren.updates.UpdateChannel
 import org.slopworks.warren.vpn.DnsSnapshot
+import org.slopworks.warren.vpn.ExitNodeState
 import org.slopworks.warren.vpn.ExternalRoutePath
 import org.slopworks.warren.vpn.PeerPath
 
@@ -31,15 +33,31 @@ internal sealed interface WarrenUiState {
         val hasActiveExternalRoutes: Boolean = false,
         val dnsDomain: String? = null,
         val hasActiveDns: Boolean = false,
+        val exitNodeState: ExitNodeState = ExitNodeState.Off,
+        val availableExitNodes: List<ExitNode> = emptyList(),
+        val exitAllowLan: Boolean = false,
         val canAddTile: Boolean = false,
         val error: WarrenError? = null,
     ) : WarrenUiState
 }
 
-internal enum class WarrenAction {
-    CONNECT, DISCONNECT, SCAN_QR, CHOOSE_PHOTO, CLOSE_SCANNER, TOGGLE_TORCH,
-    ADD_TILE, REPLACE_PROFILE, RETRY_ENROLLMENT, CANCEL_ENROLLMENT,
-    ENABLE_EXTERNAL_ROUTES, DISABLE_EXTERNAL_ROUTES, ENABLE_DNS, DISABLE_DNS,
+internal sealed interface WarrenAction {
+    data object CONNECT : WarrenAction
+    data object DISCONNECT : WarrenAction
+    data object SCAN_QR : WarrenAction
+    data object CHOOSE_PHOTO : WarrenAction
+    data object CLOSE_SCANNER : WarrenAction
+    data object TOGGLE_TORCH : WarrenAction
+    data object ADD_TILE : WarrenAction
+    data object REPLACE_PROFILE : WarrenAction
+    data object RETRY_ENROLLMENT : WarrenAction
+    data object CANCEL_ENROLLMENT : WarrenAction
+    data object ENABLE_EXTERNAL_ROUTES : WarrenAction
+    data object DISABLE_EXTERNAL_ROUTES : WarrenAction
+    data object ENABLE_DNS : WarrenAction
+    data object DISABLE_DNS : WarrenAction
+    data class SelectExitNode(val ip: String?) : WarrenAction
+    data class SetExitAllowLan(val allow: Boolean) : WarrenAction
 }
 
 enum class WarrenVpnStatus { OFF, CONNECTING, CONNECTED, RECOVERING, DISCONNECTING }

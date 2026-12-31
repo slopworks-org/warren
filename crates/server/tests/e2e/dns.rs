@@ -20,26 +20,26 @@ const LANB_PREFIX: &str = "10.60.0";
 const LANB_CIDR: &str = "10.60.0.0/24";
 const LANB_DNS: &str = "10.60.0.2";
 
-const RCODE_NOERROR: u8 = 0;
-const RCODE_SERVFAIL: u8 = 2;
-const RCODE_NXDOMAIN: u8 = 3;
-const RCODE_REFUSED: u8 = 5;
-const TYPE_A: u16 = 1;
+pub(super) const RCODE_NOERROR: u8 = 0;
+pub(super) const RCODE_SERVFAIL: u8 = 2;
+pub(super) const RCODE_NXDOMAIN: u8 = 3;
+pub(super) const RCODE_REFUSED: u8 = 5;
+pub(super) const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 
-fn dns_listen(node: &Node) -> Option<SocketAddrV4> {
+pub(super) fn dns_listen(node: &Node) -> Option<SocketAddrV4> {
     node.status_kv()?.get("dns_listen")?.parse().ok()
 }
 
-fn dns_query(node: &Node, server: SocketAddrV4, id: u16, name: &str, qtype: u16) -> Option<DnsReply> {
+pub(super) fn dns_query(node: &Node, server: SocketAddrV4, id: u16, name: &str, qtype: u16) -> Option<DnsReply> {
     dns_query_in_ns(&node.ns.name, server, id, name, qtype, Duration::from_secs(4))
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct DnsReply {
-    rcode: u8,
-    ancount: u16,
-    ip: Option<Ipv4Addr>,
+pub(super) struct DnsReply {
+    pub(super) rcode: u8,
+    pub(super) ancount: u16,
+    pub(super) ip: Option<Ipv4Addr>,
 }
 
 fn encode_dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -58,7 +58,7 @@ fn encode_dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     buf
 }
 
-fn decode_qname(pkt: &[u8]) -> Option<(String, usize)> {
+pub(super) fn decode_qname(pkt: &[u8]) -> Option<(String, usize)> {
     let (mut off, mut labels) = (12, Vec::new());
     loop {
         let &len = pkt.get(off)?;
@@ -71,7 +71,7 @@ fn decode_qname(pkt: &[u8]) -> Option<(String, usize)> {
     }
 }
 
-fn encode_dns_reply(req: &[u8], q_end: usize, rcode: u8, ip: Option<Ipv4Addr>) -> Vec<u8> {
+pub(super) fn encode_dns_reply(req: &[u8], q_end: usize, rcode: u8, ip: Option<Ipv4Addr>) -> Vec<u8> {
     let mut resp = Vec::with_capacity(q_end + if ip.is_some() { 16 } else { 0 });
     resp.extend_from_slice(&req[0..2]);
     resp.extend_from_slice(&(0x8580u16 | u16::from(rcode & 0x0F)).to_be_bytes());

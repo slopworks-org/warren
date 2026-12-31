@@ -29,6 +29,29 @@ mod uapi;
 /// A 32-byte Curve25519 key, as WireGuard uses for both halves of a key pair.
 pub type Key = [u8; 32];
 
+/// Linux routing table ID dedicated to Warren exit-node full-tunnel routes.
+pub const WARREN_EXIT_TABLE: u32 = 51820;
+/// Default Linux `fwmark` (`SO_MARK`) used to bypass exit-node policy routing (`0xca6c`).
+pub const DEFAULT_EXIT_FWMARK: u32 = 51820;
+/// Linux FIB rule priority for `lookup main suppress_prefixlength 0`.
+pub const EXIT_RULE_PREF_SUPPRESS: u32 = 5200;
+/// Linux FIB rule priority for `not fwmark <mark> lookup 51820`.
+pub const EXIT_RULE_PREF_FWMARK: u32 = 5210;
+
+/// Target state for Linux exit-node policy routing (`table 51820`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitRouteTarget<'a> {
+    /// Route unmarked default traffic through WireGuard interface `iface` with preferred `source`.
+    Interface {
+        /// WireGuard interface name.
+        iface: &'a str,
+        /// Local IPv4 tunnel address used as preferred source.
+        source: Ipv4Addr,
+    },
+    /// Reject unmarked default traffic with `RTN_UNREACHABLE` so traffic fails closed.
+    FailClosed,
+}
+
 /// An IP network: address plus prefix length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AllowedIp {
@@ -459,6 +482,114 @@ pub fn wireguard_supported() -> Result<bool> {
 /// When any of the underlying address or link operations fails.
 pub fn ensure_address(name: &str, addr: AllowedIp, mtu: u32) -> Result<()> {
     Interface::lookup(name)?.ensure_addresses(&[addr], mtu)
+}
+
+/// Applies Linux policy routing (`table 51820` + `fwmark` rules + IPv6 leak block) for exit-node mode.
+///
+/// # Errors
+/// When netlink rejects a route/rule change, `fwmark` is zero, or the platform is not Linux.
+pub fn apply_exit_routing(target: ExitRouteTarget<'_>, fwmark: u32) -> Result<()> {
+    let iface = match target {
+        ExitRouteTarget::Interface { iface, .. } => iface,
+        ExitRouteTarget::FailClosed => "exit",
+    };
+    #[cfg(target_os = "linux")]
+    {
+        linux::apply_exit_routing(target, fwmark).map_err(|e| Error::new("applying exit routing on", iface, e))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fwmark;
+        Err(Error::new(
+            "applying exit routing on",
+            iface,
+            io::Error::new(io::ErrorKind::Unsupported, "Linux exit policy routing requires Linux"),
+        ))
+    }
+}
+
+/// Returns whether Linux exit-node policy routing (`table 51820` + rules) currently matches `target` and `fwmark`.
+#[must_use]
+pub fn exit_routing_intact(target: ExitRouteTarget<'_>, fwmark: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::exit_routing_intact(target, fwmark)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, fwmark);
+        false
+    }
+}
+
+/// Removes exit-node routing rules and routes installed by Warren (Linux policy routing or macOS split routes).
+///
+/// # Errors
+/// When the operating system refuses to remove an active rule or route.
+pub fn clear_exit_routing() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::clear_exit_routing().map_err(|e| Error::new("clearing exit routing", "exit", e))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        clear_exit_routing_macos()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(())
+    }
+}
+
+/// Installs macOS split `/1` exit routes (IPv4 via `iface` + IPv6 reject) and pins a host underlay bypass for `hub_ip`.
+///
+/// # Errors
+/// When the interface does not exist, `hub_ip` is missing, no underlay gateway or direct route is found,
+/// or `route(8)` fails.
+pub fn apply_exit_routing_macos(iface: &str, source: Ipv4Addr, hub_ip: Option<IpAddr>) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apply_exit_routing_macos(iface, source, hub_ip)
+            .map_err(|e| Error::new("applying macOS exit routing on", iface, e))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (source, hub_ip);
+        Err(Error::new(
+            "applying macOS exit routing on",
+            iface,
+            io::Error::new(io::ErrorKind::Unsupported, "macOS exit routing requires macOS"),
+        ))
+    }
+}
+
+/// Returns whether macOS split `/1` exit routes, IPv6 leak block, and hub bypass state currently match `iface` and `hub_ip`.
+#[must_use]
+pub fn exit_routing_intact_macos(iface: &str, hub_ip: Option<IpAddr>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::exit_routing_intact_macos(iface, hub_ip)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (iface, hub_ip);
+        false
+    }
+}
+
+/// Removes macOS split `/1` exit routes (IPv4 and IPv6) and any pinned hub host bypass route installed by Warren.
+///
+/// # Errors
+/// When `route(8)` rejects a deletion for a reason other than the route being absent.
+pub fn clear_exit_routing_macos() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::clear_exit_routing_macos().map_err(|e| Error::new("clearing macOS exit routing", "exit", e))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

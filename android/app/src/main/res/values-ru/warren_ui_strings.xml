@@ -43,6 +43,16 @@
     <string name="warren_ui_devices">Устройства</string>
     <string name="warren_ui_external_route_via">Через %1$s</string>
     <string name="warren_ui_external_route_conflict">Конфликт с локальной сетью</string>
+    <string name="warren_ui_exit_node">Выходной узел</string>
+    <string name="warren_ui_exit_node_off">Выключен</string>
+    <string name="warren_ui_exit_node_off_detail">Интернет напрямую</string>
+    <string name="warren_ui_exit_node_active_banner">Интернет через %1$s</string>
+    <string name="warren_ui_exit_node_paused">Приостановлен (выходной узел недоступен)</string>
+    <string name="warren_ui_exit_node_unavailable_title">Выбранный выходной узел недоступен</string>
+    <string name="warren_ui_exit_node_unavailable_detail">Интернет-трафик приостановлен для защиты от утечек (%1$s).</string>
+    <string name="warren_ui_exit_node_turn_off">Выключить</string>
+    <string name="warren_ui_exit_allow_lan">Разрешить локальную сеть</string>
+    <string name="warren_ui_exit_allow_lan_detail">Оставить прямой доступ к устройствам в локальной сети</string>
     <string name="warren_ui_auto_connect">Автоподключение</string>
     <string name="warren_ui_auto_connect_detail">После смены сети и перезагрузки</string>
     <string name="warren_ui_add_tile">Добавить плитку</string>

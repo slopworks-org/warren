@@ -45,6 +45,16 @@
     <string name="warren_ui_devices">Devices</string>
     <string name="warren_ui_external_route_via">Via %1$s</string>
     <string name="warren_ui_external_route_conflict">Conflicts with local network</string>
+    <string name="warren_ui_exit_node">Exit node</string>
+    <string name="warren_ui_exit_node_off">Off</string>
+    <string name="warren_ui_exit_node_off_detail">Direct internet</string>
+    <string name="warren_ui_exit_node_active_banner">Internet via %1$s</string>
+    <string name="warren_ui_exit_node_paused">Paused (exit node unavailable)</string>
+    <string name="warren_ui_exit_node_unavailable_title">Selected exit node is unavailable</string>
+    <string name="warren_ui_exit_node_unavailable_detail">Internet traffic is paused to prevent leaks (%1$s).</string>
+    <string name="warren_ui_exit_node_turn_off">Turn off</string>
+    <string name="warren_ui_exit_allow_lan">Allow local network</string>
+    <string name="warren_ui_exit_allow_lan_detail">Keep Wi-Fi and local LAN devices directly reachable</string>
     <string name="warren_ui_auto_connect">Automatic reconnection</string>
     <string name="warren_ui_auto_connect_detail">After a network change or restart</string>
     <string name="warren_ui_add_tile">Add Quick Settings tile</string>
