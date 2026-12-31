@@ -18,7 +18,7 @@ struct GroupView {
 }
 
 fn view(snap: &Snapshot, group: DeviceGroup) -> GroupView {
-    let owner = snap.users.get(&group.user_id).map(|u| u.username.clone()).unwrap_or_default();
+    let owner = snap.users.get(&group.user_id).map_or_default(|u| u.username.clone());
     let device_ids = snap.group_devices.get(&group.id).cloned().unwrap_or_default();
     GroupView { group, owner, device_ids }
 }

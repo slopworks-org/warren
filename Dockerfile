@@ -1,6 +1,6 @@
 # Multi-stage container build for warren-server.
 # Run with --network host --cap-add NET_ADMIN --device /dev/net/tun -v warren:/var/lib/warren
-FROM rust:1.99-trixie AS builder
+FROM rust:1.101-trixie AS builder
 ARG WARREN_BUILD_VERSION=""
 ENV WARREN_BUILD_VERSION=${WARREN_BUILD_VERSION}
 RUN apt-get update \

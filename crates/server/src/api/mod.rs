@@ -293,7 +293,7 @@ fn authenticate(parts: &Parts, state: &AppState) -> ApiResult<Auth> {
             return Err(ApiError::Unauthorized);
         }
         let safe = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
-        let csrf = parts.headers.get(CSRF_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
+        let csrf = parts.headers.get(CSRF_HEADER).map_or_default(HeaderValue::as_bytes);
         if !safe && !ct_eq(csrf, s.csrf.as_bytes()) {
             return Err(ApiError::Forbidden);
         }

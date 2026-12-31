@@ -215,7 +215,7 @@ fn write_json_peers(j: &mut Json, snap: &StatusSnapshot<'_>) {
     let (Some(saved), Some(dev)) = (snap.saved, snap.live_dev) else { return };
     let hub_keys: BTreeSet<wg::Key> =
         saved.tunnel.peers.iter().filter_map(|p| codec::decode_key(&p.public_key)).collect();
-    let paths = snap.live_kv.map(peer_paths).unwrap_or_default();
+    let paths = snap.live_kv.map_or_default(peer_paths);
     for peer in &dev.peers {
         let is_hub = hub_keys.contains(&peer.public_key);
         let overlay_ip = peer.allowed_ips.iter().find_map(|a| match a {
@@ -358,7 +358,7 @@ fn tunnel_status(saved: &Saved) {
     println!("Address:    {}", t.address);
     println!("Interface:  {}", saved.interface);
     for p in &t.peers {
-        let resolved = tunnel::resolve(&p.endpoint).map(|a| format!(" ({a})")).unwrap_or_default();
+        let resolved = tunnel::resolve(&p.endpoint).map_or_default(|a| format!(" ({a})"));
         println!("Server:     {}{resolved}", p.endpoint);
     }
     match wg::get_device(&saved.interface) {
