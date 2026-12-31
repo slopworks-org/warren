@@ -751,14 +751,13 @@ impl AppState {
             routes: snap
                 .device_routes
                 .get(&d.id)
-                .map(|list| list.iter().map(|r| DeviceRouteView::from_parts(d, r.clone())).collect())
-                .unwrap_or_default(),
+                .map_or_default(|list| list.iter().map(|r| DeviceRouteView::from_parts(d, r.clone())).collect()),
             e2ee_peer_count: snap
                 .acl
                 .e2ee
                 .range((d.address, Ipv4Addr::UNSPECIFIED)..=(d.address, Ipv4Addr::BROADCAST))
                 .count(),
-            owner: snap.users.get(&d.user_id).map(|u| u.username.clone()).unwrap_or_default(),
+            owner: snap.users.get(&d.user_id).map_or_default(|u| u.username.clone()),
             group_ids: snap.device_groups.get(&d.id).cloned().unwrap_or_default(),
             online: d.enabled && Self::recent(s),
             last_handshake: s.last_handshake,
