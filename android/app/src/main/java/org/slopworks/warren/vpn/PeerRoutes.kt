@@ -2,11 +2,71 @@ package org.slopworks.warren.vpn
 
 import androidx.compose.runtime.Immutable
 import org.slopworks.warren.agent.AgentConfig
+import org.slopworks.warren.agent.ExitNode
 import org.slopworks.warren.agent.ExternalRoute
 import org.slopworks.warren.agent.Ipv4
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.RoutePeer
+
+@Immutable
+internal sealed interface ExitNodeState {
+    data object Off : ExitNodeState
+    data class Active(val node: ExitNode) : ExitNodeState
+    data class Unavailable(val selectedIp: String) : ExitNodeState
+}
+
+internal fun resolveExitNode(
+    selectedIp: String,
+    availableExitNodes: List<ExitNode>,
+): ExitNodeState {
+    val trimmed = selectedIp.trim()
+    if (trimmed.isEmpty()) return ExitNodeState.Off
+    val match = availableExitNodes.firstOrNull { it.overlayIp == trimmed }
+    return if (match != null) ExitNodeState.Active(match) else ExitNodeState.Unavailable(trimmed)
+}
+
+internal fun subtractCidrs(base: Prefix, excluded: List<Prefix>): List<Prefix> {
+    var remaining = listOf(Prefix(base.network(), base.bits))
+    for (rawEx in excluded) {
+        val ex = Prefix(rawEx.network(), rawEx.bits)
+        remaining = remaining.flatMap { subtractPrefix(it, ex) }
+        if (remaining.isEmpty()) break
+    }
+    return remaining.sortedWith(compareBy<Prefix>({ it.ip.bits.toUInt() }, { it.bits }))
+}
+
+private fun subtractPrefix(target: Prefix, excluded: Prefix): List<Prefix> {
+    if (!target.overlaps(excluded)) return listOf(target)
+    if (excluded.bits <= target.bits) return emptyList()
+    val result = mutableListOf<Prefix>()
+    var currentNet = target.ip.bits
+    for (b in target.bits until excluded.bits) {
+        val splitBit = 1 shl (31 - b)
+        val nextBits = b + 1
+        val left = Prefix(Ipv4(currentNet), nextBits)
+        val right = Prefix(Ipv4(currentNet or splitBit), nextBits)
+        if (left.overlaps(excluded)) {
+            result.add(right)
+        } else {
+            result.add(left)
+            currentNet = currentNet or splitBit
+        }
+    }
+    return result
+}
+
+internal fun exitIpv4Routes(
+    exitSelected: Boolean,
+    allowLan: Boolean,
+    underlayLan: List<Prefix>,
+    keepInVpn: List<Prefix>,
+): List<Prefix> {
+    if (!exitSelected) return emptyList()
+    if (!allowLan || underlayLan.isEmpty()) return listOf(Prefix.IPV4_DEFAULT)
+    val effectiveExcluded = underlayLan.flatMap { subtractCidrs(it, keepInVpn) }
+    return subtractCidrs(Prefix.IPV4_DEFAULT, effectiveExcluded)
+}
 
 @Immutable
 internal data class PeerPath(
@@ -60,6 +120,8 @@ internal class PeerRoutes(
     directory: List<RoutePeer>? = config.routePeers,
     private val resolvedExternalRoutes: List<ResolvedExternalRoute> = emptyList(),
     val dns: DnsSnapshot? = null,
+    val exitNodes: List<ExitNode> = config.exitNodes,
+    val exitNodeState: ExitNodeState = ExitNodeState.Off,
 ) {
     private val eligible = eligibleLan.mapTo(mutableSetOf()) { it.allowed.single().ip }
     private val encrypted = config.relay?.peers.orEmpty().mapTo(mutableSetOf()) { it.address }
@@ -98,12 +160,21 @@ internal class RoutePublication(
         directory: List<RoutePeer>?,
         externalRoutes: List<ResolvedExternalRoute> = emptyList(),
         dns: DnsSnapshot? = null,
+        exitNodeState: ExitNodeState = ExitNodeState.Off,
     ) {
         if (config.legacyRoutesMayBeTruncated || (config.routePage != null && directory == null)) {
             clear()
-            publish(VpnStatus(Phase.CONNECTED, dns = dns, routesLoading = config.routePage != null))
+            publish(
+                VpnStatus(
+                    Phase.CONNECTED,
+                    dns = dns,
+                    routesLoading = config.routePage != null,
+                    exitNodes = config.exitNodes,
+                    exitNodeState = exitNodeState,
+                ),
+            )
         } else {
-            snapshot = PeerRoutes(config, peers, directory ?: config.routePeers, externalRoutes, dns)
+            snapshot = PeerRoutes(config, peers, directory ?: config.routePeers, externalRoutes, dns, config.exitNodes, exitNodeState)
             tick()
         }
     }
@@ -111,7 +182,16 @@ internal class RoutePublication(
     fun tick() {
         snapshot?.let {
             val currentProven = proven()
-            publish(VpnStatus(Phase.CONNECTED, it.paths(currentProven, wifi), it.externalPaths(currentProven, wifi), it.dns))
+            publish(
+                VpnStatus(
+                    Phase.CONNECTED,
+                    it.paths(currentProven, wifi),
+                    it.externalPaths(currentProven, wifi),
+                    it.dns,
+                    exitNodes = it.exitNodes,
+                    exitNodeState = it.exitNodeState,
+                ),
+            )
         }
     }
 }

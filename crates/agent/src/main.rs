@@ -119,6 +119,7 @@ fn main() -> ExitCode {
         Command::Routes { gateway, accept, manage_firewall, fwmark } => {
             routing::run(&args.paths, gateway, accept, manage_firewall, fwmark)
         }
+        Command::Exit(cmd) => routing::run_exit(&args.paths, cmd),
         Command::Dns { accept, manage_os, listen } => dns::run(&args.paths, accept, manage_os, listen),
         Command::Update { check, remote, channel } => selfupdate::run(&args.paths, check, remote, channel),
         Command::Down => status::down(&args),

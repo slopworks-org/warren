@@ -5,7 +5,7 @@ use super::routes::map_route_db_err;
 use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, ok, rebuild, required_name};
 use crate::agent_api::clean_name;
 use crate::auth::Perm;
-use crate::db::{Device, DeviceKind, RegTokenRow, UpdateRequest};
+use crate::db::{Device, DeviceKind, RegTokenRow, UpdateRequest, is_gateway_eligible_device};
 use crate::state::AppState;
 use crate::util::{now, random};
 use axum::Json;
@@ -129,21 +129,33 @@ pub struct UpdateReq {
     name: Option<String>,
     dns_name: Option<String>,
     enabled: Option<bool>,
+    exit_node_approved: Option<bool>,
     group_ids: Option<Vec<i64>>,
 }
 
-/// `PATCH /api/v1/devices/{id}`: rename, update DNS name, disable/enable, or update group memberships.
+/// `PATCH /api/v1/devices/{id}`: rename, update DNS name, disable/enable, approve exit node, or update group memberships.
 pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateReq>) -> JsonResult {
     let d = visible(&caller.state, &caller.auth, id)?;
     if d.kind != DeviceKind::Agent && req.enabled == Some(true) {
         return Err(ApiError::Conflict("legacy manual devices cannot be enabled; enroll with the Warren agent".into()));
+    }
+    if req.exit_node_approved == Some(true) && !is_gateway_eligible_device(&d) {
+        return Err(ApiError::bad("Only Linux and OpenWrt devices can act as exit nodes."));
     }
     let name = req.name.as_deref().map(|name| required_name(name, "device")).transpose()?;
     let groups = req.group_ids.as_deref().map(|ids| (d.user_id, ids));
     caller
         .state
         .db
-        .edit_device(id, name.as_deref(), req.dns_name.as_deref(), req.enabled, groups, Some(caller.state.network))
+        .edit_device(
+            id,
+            name.as_deref(),
+            req.dns_name.as_deref(),
+            req.enabled,
+            req.exit_node_approved,
+            groups,
+            Some(caller.state.network),
+        )
         .map_err(|e| map_route_db_err(&caller.auth, e))?;
     rebuild(&caller.state)?;
     let updated = caller.state.db.device(id)?.ok_or(ApiError::NotFound)?;
@@ -156,6 +168,9 @@ pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateR
     }
     if let Some(e) = req.enabled {
         what.push(if e { "enabled".into() } else { "disabled".into() });
+    }
+    if let Some(approved) = req.exit_node_approved {
+        what.push(if approved { "exit node approved".into() } else { "exit node unapproved".into() });
     }
     if req.group_ids.is_some() {
         what.push("groups updated".into());

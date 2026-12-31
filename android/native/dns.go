@@ -38,6 +38,11 @@ type dnsRule struct {
 	sem         chan struct{}
 }
 
+var defaultExitDNSServers = []netip.AddrPort{
+	netip.MustParseAddrPort("1.1.1.1:53"),
+	netip.MustParseAddrPort("9.9.9.9:53"),
+}
+
 type dnsConfig struct {
 	enabled                 bool
 	virtualIP               uint32
@@ -46,6 +51,9 @@ type dnsConfig struct {
 	rules                   []dnsRule
 	underlay                []netip.AddrPort
 	hubCIDRs, externalCIDRs []netip.Prefix
+	exitMode                bool
+	exitAvailable           bool
+	exitServers             []netip.AddrPort
 }
 
 type upstreamHealth struct {
@@ -348,8 +356,14 @@ func (r *dnsResolver) configure(spec string) error {
 		return err
 	}
 	r.cfg.Store(cfg)
-	keep := make(map[netip.AddrPort]struct{}, len(cfg.underlay))
+	if len(cfg.hubCIDRs) > 0 {
+		r.engine.setHubCIDRs(cfg.hubCIDRs)
+	}
+	keep := make(map[netip.AddrPort]struct{}, len(cfg.underlay)+len(cfg.exitServers))
 	for _, ns := range cfg.underlay {
+		keep[ns] = struct{}{}
+	}
+	for _, ns := range cfg.exitServers {
 		keep[ns] = struct{}{}
 	}
 	for _, rule := range cfg.rules {
@@ -358,8 +372,9 @@ func (r *dnsResolver) configure(spec string) error {
 		}
 	}
 	r.breaker.prune(keep)
-	diagLogf("I", "dns", "configured enabled=%t vip=%s domain=%q hosts=%d rules=%d underlay=%v hubCIDRs=%d extCIDRs=%d",
-		cfg.enabled, formatIPv4(cfg.virtualIP), cfg.domain, len(cfg.hosts), len(cfg.rules), cfg.underlay, len(cfg.hubCIDRs), len(cfg.externalCIDRs))
+	diagLogf("I", "dns", "configured enabled=%t vip=%s domain=%q hosts=%d rules=%d underlay=%v hubCIDRs=%d extCIDRs=%d exitMode=%t exitAvail=%t exitServers=%v",
+		cfg.enabled, formatIPv4(cfg.virtualIP), cfg.domain, len(cfg.hosts), len(cfg.rules), cfg.underlay,
+		len(cfg.hubCIDRs), len(cfg.externalCIDRs), cfg.exitMode, cfg.exitAvailable, cfg.exitServers)
 	return nil
 }
 
@@ -457,9 +472,40 @@ func parseDNSConfig(spec string, defaultVirtualIP uint32) (*dnsConfig, error) {
 				return nil, err
 			}
 			cfg.externalCIDRs = append(cfg.externalCIDRs, p)
+		case "exit_mode":
+			switch val {
+			case "1", "true":
+				cfg.exitMode = true
+			case "0", "false":
+				cfg.exitMode = false
+			default:
+				return nil, errors.New("invalid DNS exit_mode flag")
+			}
+		case "exit_available":
+			switch val {
+			case "1", "true":
+				cfg.exitAvailable = true
+			case "0", "false":
+				cfg.exitAvailable = false
+			default:
+				return nil, errors.New("invalid DNS exit_available flag")
+			}
+		case "exit_servers":
+			for part := range strings.SplitSeq(val, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					ap, err := parseNameserverAddrPort(trimmed, true)
+					if err != nil {
+						return nil, err
+					}
+					cfg.exitServers = append(cfg.exitServers, ap)
+				}
+			}
 		default:
 			return nil, errors.New("unknown DNS config key")
 		}
+	}
+	if cfg.exitMode && len(cfg.exitServers) == 0 {
+		cfg.exitServers = slices.Clone(defaultExitDNSServers)
 	}
 	// Longest suffix first so the first matching rule wins.
 	slices.SortFunc(cfg.rules, func(a, b dnsRule) int {
@@ -516,7 +562,7 @@ func (r *dnsResolver) spawn(fn func(), sems ...chan struct{}) {
 // blocking engine.dispatch().
 func (r *dnsResolver) intercept(packet []byte) bool {
 	cfg := r.cfg.Load()
-	if cfg == nil || !cfg.enabled || cfg.virtualIP == 0 {
+	if cfg == nil || (!cfg.enabled && !cfg.exitMode) || cfg.virtualIP == 0 {
 		return false
 	}
 	_, dstIP, srcPort, dstPort, payload, ok := parseIPv4UDP(packet)
@@ -647,7 +693,7 @@ func (r *dnsResolver) forwardSplit(cfg *dnsConfig, rule *dnsRule, clientPort uin
 	r.forwardCandidates("split", cfg, healthy, clientPort, hdr, q, func(ns netip.AddrPort) ([]byte, error) {
 		raw := ns.Addr().As4()
 		nsIP := binary.BigEndian.Uint32(raw[:])
-		if r.engine.isTunnelDest(cfg.hubCIDRs, cfg.externalCIDRs, nsIP) {
+		if r.engine.isTunnelDest(cfg.hubCIDRs, cfg.externalCIDRs, nsIP, cfg.exitMode) {
 			r.engine.metrics.dnsTunnel.Add(1)
 			return r.queryTunnel(cfg.externalCIDRs, nsIP, ns.Port(), query, r.splitTimeout)
 		}
@@ -657,6 +703,38 @@ func (r *dnsResolver) forwardSplit(cfg *dnsConfig, rule *dnsRule, clientPort uin
 }
 
 func (r *dnsResolver) forwardPublic(cfg *dnsConfig, clientPort uint16, query []byte, hdr dnsmessage.Header, q dnsmessage.Question) {
+	if cfg.exitMode {
+		if !cfg.exitAvailable {
+			r.engine.metrics.dnsServfail.Add(1)
+			qname := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
+			diagLogf("W", "dns", "exit-public q=%s type=%s SERVFAIL (exit unavailable)", strconv.QuoteToASCII(qname), q.Type)
+			r.writeReply(cfg.virtualIP, clientPort, buildDNSReply(hdr.ID, hdr.RecursionDesired, false, false, dnsmessage.RCodeServerFailure, &q, nil))
+			return
+		}
+		now := r.now()
+		var healthy, degraded []netip.AddrPort
+		for _, ns := range cfg.exitServers {
+			if !ns.Addr().Is4() {
+				continue
+			}
+			raw := ns.Addr().As4()
+			if binary.BigEndian.Uint32(raw[:]) == cfg.virtualIP {
+				continue
+			}
+			if r.breaker.isDegraded(ns, now) {
+				degraded = append(degraded, ns)
+			} else {
+				healthy = append(healthy, ns)
+			}
+		}
+		r.forwardCandidates("exit-public", cfg, append(healthy, degraded...), clientPort, hdr, q, func(ns netip.AddrPort) ([]byte, error) {
+			raw := ns.Addr().As4()
+			nsIP := binary.BigEndian.Uint32(raw[:])
+			r.engine.metrics.dnsTunnel.Add(1)
+			return r.queryTunnel(cfg.externalCIDRs, nsIP, ns.Port(), query, r.publicTimeout)
+		})
+		return
+	}
 	now := r.now()
 	var healthy, degraded []netip.AddrPort
 	for _, ns := range cfg.underlay {

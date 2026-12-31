@@ -44,7 +44,7 @@ class LiveRoutesTest {
                     server.accept().use { socket ->
                         val path = socket.readRequestPath(assertLoopback = true)
                         assertTrue(path.contains("&wait=${poll.waitSeconds}&") && path.contains("&subnets=1&") &&
-                            path.contains("&dns=1&") && path.contains("&session=$TEST_RELAY_SESSION&"))
+                            path.contains("&dns=1&") && path.contains("&exit_nodes=1&") && path.contains("&session=$TEST_RELAY_SESSION&"))
                         socket.writeHttp("304 Not Modified")
                     }
                 }

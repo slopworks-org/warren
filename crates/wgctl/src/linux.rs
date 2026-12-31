@@ -1,7 +1,10 @@
 //! Linux implementation over raw netlink sockets.
 
 pub(super) use crate::if_index as link_index;
-use crate::{AllowedIp, DeviceInfo, DeviceSet, NetworkState, PeerInfo, PeerSet};
+use crate::{
+    AllowedIp, DeviceInfo, DeviceSet, EXIT_RULE_PREF_FWMARK, EXIT_RULE_PREF_SUPPRESS, ExitRouteTarget, NetworkState,
+    PeerInfo, PeerSet, WARREN_EXIT_TABLE,
+};
 use libc::{
     IFA_ADDRESS, IFA_LOCAL, IFLA_IFNAME, IFLA_INFO_KIND, IFLA_LINKINFO, IFLA_MTU, RTM_DELADDR, RTM_DELLINK,
     RTM_GETADDR, RTM_NEWADDR, RTM_NEWLINK,
@@ -63,7 +66,23 @@ const IPS_PER_MSG: usize = 512;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const AF_INET_U8: u8 = 2;
+const AF_INET6_U8: u8 = 10;
 const RT_SCOPE_UNIVERSE: u8 = 0;
+const RT_TABLE_UNSPEC: u8 = 0;
+const RTN_UNREACHABLE: u8 = 7;
+const RTA_PRIORITY: u16 = 6;
+const RTA_TABLE: u16 = 15;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
+const FR_ACT_TO_TBL: u8 = 1;
+const FIB_RULE_INVERT: u32 = 0x0000_0002;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+const FRA_TABLE: u16 = 15;
+const EXIT_V6_PRIORITY: u32 = 1024;
 const RTM_SETLINK: u16 = 19;
 const IFLA_AF_SPEC: u16 = 26;
 const IFLA_INET_CONF: u16 = 1;
@@ -721,6 +740,382 @@ pub fn set_forwarding(name: &str, on: bool) -> io::Result<()> {
     route_req(forwarding_message(index(name)?, on), RTM_SETLINK, 0).map(drop)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FibRule {
+    family: u8,
+    priority: u32,
+    table: u32,
+    fwmark: Option<u32>,
+    invert: bool,
+    suppress_prefixlen: Option<u32>,
+}
+
+impl FibRule {
+    const fn suppress_main(family: u8) -> Self {
+        Self {
+            family,
+            priority: EXIT_RULE_PREF_SUPPRESS,
+            table: libc::RT_TABLE_MAIN as u32,
+            fwmark: None,
+            invert: false,
+            suppress_prefixlen: Some(0),
+        }
+    }
+
+    const fn not_fwmark_exit(family: u8, fwmark: u32) -> Self {
+        Self {
+            family,
+            priority: EXIT_RULE_PREF_FWMARK,
+            table: WARREN_EXIT_TABLE,
+            fwmark: Some(fwmark),
+            invert: true,
+            suppress_prefixlen: None,
+        }
+    }
+
+    const fn is_warren_owned(self) -> bool {
+        (self.priority == EXIT_RULE_PREF_SUPPRESS
+            && self.table == libc::RT_TABLE_MAIN as u32
+            && matches!(self.suppress_prefixlen, Some(0)))
+            || (self.priority == EXIT_RULE_PREF_FWMARK && self.table == WARREN_EXIT_TABLE)
+    }
+}
+
+fn fib_rule_message(rule: FibRule) -> Msg {
+    let table_u8 = u8::try_from(rule.table).unwrap_or(RT_TABLE_UNSPEC);
+    let flags = if rule.invert { FIB_RULE_INVERT } else { 0 };
+    let mut header = [0u8; 12];
+    header[0] = rule.family;
+    header[4] = table_u8;
+    header[7] = FR_ACT_TO_TBL;
+    header[8..12].copy_from_slice(&flags.to_ne_bytes());
+    let mut msg = Msg::new(&header);
+    msg.attr(FRA_PRIORITY, &rule.priority.to_ne_bytes());
+    msg.attr(FRA_TABLE, &rule.table.to_ne_bytes());
+    if let Some(mark) = rule.fwmark {
+        msg.attr(FRA_FWMARK, &mark.to_ne_bytes());
+    }
+    if let Some(plen) = rule.suppress_prefixlen {
+        msg.attr(FRA_SUPPRESS_PREFIXLEN, &plen.to_ne_bytes());
+    }
+    msg
+}
+
+fn parse_fib_rule(reply: &[u8]) -> Option<FibRule> {
+    let attrs = reply.get(12..)?;
+    if reply[7] != FR_ACT_TO_TBL {
+        return None;
+    }
+    let family = reply[0];
+    let flags = ne_u32(&reply[8..])?;
+    let mut table = u32::from(reply[4]);
+    let mut priority = None;
+    let mut fwmark = None;
+    let mut suppress_prefixlen = None;
+    for (t, v) in Attrs(attrs) {
+        match t {
+            FRA_PRIORITY => priority = ne_u32(v),
+            FRA_TABLE => {
+                if let Some(tbl) = ne_u32(v) {
+                    table = tbl;
+                }
+            }
+            FRA_FWMARK => fwmark = ne_u32(v),
+            FRA_SUPPRESS_PREFIXLEN => suppress_prefixlen = ne_u32(v).filter(|&p| p != u32::MAX),
+            _ => {}
+        }
+    }
+    Some(FibRule {
+        family,
+        priority: priority?,
+        table,
+        fwmark,
+        invert: flags & FIB_RULE_INVERT != 0,
+        suppress_prefixlen,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExitTableRoute {
+    family: u8,
+    rtm_type: u8,
+    protocol: u8,
+    scope: u8,
+    oif: Option<u32>,
+    prefsrc: Option<Ipv4Addr>,
+    priority: Option<u32>,
+}
+
+fn exit_route_v4_message(target: ExitRouteTarget<'_>, oif: Option<u32>) -> Msg {
+    let (scope, rtm_type) = match target {
+        ExitRouteTarget::Interface { .. } => (libc::RT_SCOPE_LINK, libc::RTN_UNICAST),
+        ExitRouteTarget::FailClosed => (RT_SCOPE_UNIVERSE, RTN_UNREACHABLE),
+    };
+    let mut header = [0u8; 12];
+    header[0] = AF_INET_U8;
+    header[4] = RT_TABLE_UNSPEC;
+    header[5] = libc::RTPROT_STATIC;
+    header[6] = scope;
+    header[7] = rtm_type;
+    let mut msg = Msg::new(&header);
+    msg.attr(RTA_TABLE, &WARREN_EXIT_TABLE.to_ne_bytes());
+    if let ExitRouteTarget::Interface { source, .. } = target {
+        if let Some(idx) = oif {
+            msg.attr(libc::RTA_OIF, &idx.to_ne_bytes());
+        }
+        msg.attr(libc::RTA_PREFSRC, &source.octets());
+    }
+    msg
+}
+
+fn exit_route_v6_unreachable_message() -> Msg {
+    let mut header = [0u8; 12];
+    header[0] = AF_INET6_U8;
+    header[4] = RT_TABLE_UNSPEC;
+    header[5] = libc::RTPROT_STATIC;
+    header[6] = RT_SCOPE_UNIVERSE;
+    header[7] = RTN_UNREACHABLE;
+    let mut msg = Msg::new(&header);
+    msg.attr(RTA_TABLE, &WARREN_EXIT_TABLE.to_ne_bytes());
+    msg.attr(RTA_PRIORITY, &EXIT_V6_PRIORITY.to_ne_bytes());
+    msg
+}
+
+fn del_exit_route_message(route: ExitTableRoute) -> Msg {
+    let mut header = [0u8; 12];
+    header[0] = route.family;
+    header[4] = RT_TABLE_UNSPEC;
+    header[5] = route.protocol;
+    header[6] = route.scope;
+    header[7] = route.rtm_type;
+    let mut msg = Msg::new(&header);
+    msg.attr(RTA_TABLE, &WARREN_EXIT_TABLE.to_ne_bytes());
+    if let Some(oif) = route.oif {
+        msg.attr(libc::RTA_OIF, &oif.to_ne_bytes());
+    }
+    if let Some(prio) = route.priority {
+        msg.attr(RTA_PRIORITY, &prio.to_ne_bytes());
+    }
+    msg
+}
+
+fn parse_exit_route_reply(reply: &[u8]) -> Option<ExitTableRoute> {
+    let attrs = reply.get(12..)?;
+    let family = reply[0];
+    if !matches!(family, AF_INET_U8 | AF_INET6_U8) || reply[1] != 0 {
+        return None;
+    }
+    let mut table = u32::from(reply[4]);
+    let mut oif = None;
+    let mut prefsrc = None;
+    let mut priority = None;
+    for (t, v) in Attrs(attrs) {
+        match t {
+            RTA_TABLE => {
+                if let Some(tbl) = ne_u32(v) {
+                    table = tbl;
+                }
+            }
+            libc::RTA_OIF => oif = ne_u32(v),
+            libc::RTA_PREFSRC => {
+                if let Some(IpAddr::V4(v4)) = ip_from(v) {
+                    prefsrc = Some(v4);
+                }
+            }
+            RTA_PRIORITY => priority = ne_u32(v),
+            _ => {}
+        }
+    }
+    if table != WARREN_EXIT_TABLE {
+        return None;
+    }
+    Some(ExitTableRoute { family, rtm_type: reply[7], protocol: reply[5], scope: reply[6], oif, prefsrc, priority })
+}
+
+fn is_ipv6_unsupported(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::EPROTONOSUPPORT | libc::ENOENT))
+}
+
+fn list_fib_rules(family: u8) -> io::Result<Vec<FibRule>> {
+    let mut hdr = [0u8; 12];
+    hdr[0] = family;
+    Ok(route_req(Msg::new(&hdr), RTM_GETRULE, NLM_F_DUMP)?.iter().filter_map(|r| parse_fib_rule(r)).collect())
+}
+
+fn list_exit_routes(family: u8) -> io::Result<Vec<ExitTableRoute>> {
+    let mut hdr = [0u8; 12];
+    hdr[0] = family;
+    Ok(route_req(Msg::new(&hdr), libc::RTM_GETROUTE, NLM_F_DUMP)?
+        .iter()
+        .filter_map(|r| parse_exit_route_reply(r))
+        .filter(|r| r.family == family)
+        .collect())
+}
+
+fn reconcile_fib_rules(family: u8, fwmark: u32) -> io::Result<()> {
+    let desired = [FibRule::suppress_main(family), FibRule::not_fwmark_exit(family, fwmark)];
+    let existing = list_fib_rules(family)?;
+    // Add missing rules first so changing fwmark never leaves a leak window.
+    for rule in desired {
+        if !existing.contains(&rule) {
+            match route_req(fib_rule_message(rule), RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL) {
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                other => {
+                    other?;
+                }
+            }
+        }
+    }
+    for rule in existing {
+        if rule.is_warren_owned() && !desired.contains(&rule) {
+            match route_req(fib_rule_message(rule), RTM_DELRULE, 0) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+                other => {
+                    other?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear_fib_rules(family: u8) -> io::Result<()> {
+    let existing = list_fib_rules(family)?;
+    for rule in existing {
+        if rule.is_warren_owned() {
+            match route_req(fib_rule_message(rule), RTM_DELRULE, 0) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+                other => {
+                    other?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear_exit_routes(family: u8) -> io::Result<()> {
+    let existing = list_exit_routes(family)?;
+    for route in existing {
+        match route_req(del_exit_route_message(route), libc::RTM_DELROUTE, 0) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {}
+            other => {
+                other?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matches_v4_target(route: ExitTableRoute, target: ExitRouteTarget<'_>, oif: Option<u32>) -> bool {
+    match target {
+        ExitRouteTarget::Interface { source, .. } => {
+            route.rtm_type == libc::RTN_UNICAST
+                && route.scope == libc::RT_SCOPE_LINK
+                && route.oif == oif
+                && route.prefsrc == Some(source)
+        }
+        ExitRouteTarget::FailClosed => route.rtm_type == RTN_UNREACHABLE,
+    }
+}
+
+pub fn apply_exit_routing(target: ExitRouteTarget<'_>, fwmark: u32) -> io::Result<()> {
+    if fwmark == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "exit routing requires a non-zero fwmark"));
+    }
+    let oif = match target {
+        ExitRouteTarget::Interface { iface, .. } => Some(index(iface)?),
+        ExitRouteTarget::FailClosed => None,
+    };
+    route_req(exit_route_v4_message(target, oif), libc::RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE)?;
+    // Clean up any leftover default route in table 51820 with a mismatched type/metric.
+    for existing in list_exit_routes(AF_INET_U8)? {
+        if !matches_v4_target(existing, target, oif) {
+            let _ = route_req(del_exit_route_message(existing), libc::RTM_DELROUTE, 0);
+        }
+    }
+    reconcile_fib_rules(AF_INET_U8, fwmark)?;
+
+    // Best-effort IPv6 leak blocking: ignore kernels without IPv6 / IPv6 policy routing.
+    match route_req(exit_route_v6_unreachable_message(), libc::RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE) {
+        Ok(_) => {
+            if let Ok(existing_v6) = list_exit_routes(AF_INET6_U8) {
+                for existing in existing_v6 {
+                    if existing.rtm_type != RTN_UNREACHABLE {
+                        let _ = route_req(del_exit_route_message(existing), libc::RTM_DELROUTE, 0);
+                    }
+                }
+            }
+            if let Err(e) = reconcile_fib_rules(AF_INET6_U8, fwmark)
+                && !is_ipv6_unsupported(&e)
+            {
+                return Err(e);
+            }
+        }
+        Err(e) if is_ipv6_unsupported(&e) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+fn fib_rules_match(rules: &[FibRule], family: u8, fwmark: u32) -> bool {
+    let desired = [FibRule::suppress_main(family), FibRule::not_fwmark_exit(family, fwmark)];
+    let owned: Vec<FibRule> = rules.iter().copied().filter(|r| r.is_warren_owned()).collect();
+    owned.len() == desired.len() && desired.iter().all(|d| owned.contains(d))
+}
+
+fn exit_routing_v6_intact(fwmark: u32) -> bool {
+    match list_exit_routes(AF_INET6_U8) {
+        Err(e) if is_ipv6_unsupported(&e) => return true,
+        Err(_) => return false,
+        Ok(routes) => {
+            if routes.len() != 1 || routes[0].rtm_type != RTN_UNREACHABLE {
+                return false;
+            }
+        }
+    }
+    match list_fib_rules(AF_INET6_U8) {
+        Err(e) if is_ipv6_unsupported(&e) => true,
+        Err(_) => false,
+        Ok(rules) => fib_rules_match(&rules, AF_INET6_U8, fwmark),
+    }
+}
+
+pub fn exit_routing_intact(target: ExitRouteTarget<'_>, fwmark: u32) -> bool {
+    if fwmark == 0 {
+        return false;
+    }
+    let oif = match target {
+        ExitRouteTarget::Interface { iface, .. } => match link_index(iface) {
+            Some(idx) => Some(idx),
+            None => return false,
+        },
+        ExitRouteTarget::FailClosed => None,
+    };
+    let Ok(routes) = list_exit_routes(AF_INET_U8) else { return false };
+    if routes.len() != 1 || !matches_v4_target(routes[0], target, oif) {
+        return false;
+    }
+    let Ok(rules) = list_fib_rules(AF_INET_U8) else { return false };
+    fib_rules_match(&rules, AF_INET_U8, fwmark) && exit_routing_v6_intact(fwmark)
+}
+
+pub fn clear_exit_routing() -> io::Result<()> {
+    clear_fib_rules(AF_INET_U8)?;
+    if let Err(e) = clear_fib_rules(AF_INET6_U8)
+        && !is_ipv6_unsupported(&e)
+    {
+        return Err(e);
+    }
+    clear_exit_routes(AF_INET_U8)?;
+    if let Err(e) = clear_exit_routes(AF_INET6_U8)
+        && !is_ipv6_unsupported(&e)
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,5 +1211,53 @@ mod tests {
         let mut wrong_v6 = v6_payload.to_vec();
         wrong_v6[6] = libc::RT_SCOPE_LINK;
         assert_eq!(parse_route_reply(&wrong_v6, 9), None);
+    }
+
+    #[test]
+    fn exit_policy_rules_and_table_51820_route_serialization() {
+        for fam in [AF_INET_U8, AF_INET6_U8] {
+            let suppress = FibRule::suppress_main(fam);
+            let raw_sup = fib_rule_message(suppress).finish(RTM_NEWRULE, 0, 1).unwrap();
+            assert_eq!(parse_fib_rule(&raw_sup[NLMSG_HDR_LEN..]), Some(suppress));
+            assert!(suppress.is_warren_owned());
+
+            let fw = FibRule::not_fwmark_exit(fam, 0xca6c);
+            let raw_fw = fib_rule_message(fw).finish(RTM_NEWRULE, 0, 2).unwrap();
+            assert_eq!(parse_fib_rule(&raw_fw[NLMSG_HDR_LEN..]), Some(fw));
+            assert!(fw.is_warren_owned());
+        }
+
+        let foreign = FibRule {
+            family: AF_INET_U8,
+            priority: 100,
+            table: 254,
+            fwmark: Some(0xca6c),
+            invert: false,
+            suppress_prefixlen: None,
+        };
+        assert!(!foreign.is_warren_owned());
+
+        let src = Ipv4Addr::new(10, 77, 0, 5);
+        let target = ExitRouteTarget::Interface { iface: "warren0", source: src };
+        let v4_if = exit_route_v4_message(target, Some(12)).finish(libc::RTM_NEWROUTE, 0, 3).unwrap();
+        let v4_if_payload = &v4_if[NLMSG_HDR_LEN..];
+        let parsed_if = parse_exit_route_reply(v4_if_payload).unwrap();
+        assert!(matches_v4_target(parsed_if, target, Some(12)));
+        assert!(!matches_v4_target(parsed_if, target, Some(13)));
+        assert!(!matches_v4_target(parsed_if, ExitRouteTarget::FailClosed, None));
+        assert_eq!(parse_route_reply(v4_if_payload, 12), None);
+
+        let v4_fc = exit_route_v4_message(ExitRouteTarget::FailClosed, None).finish(libc::RTM_NEWROUTE, 0, 4).unwrap();
+        let parsed_fc = parse_exit_route_reply(&v4_fc[NLMSG_HDR_LEN..]).unwrap();
+        assert!(matches_v4_target(parsed_fc, ExitRouteTarget::FailClosed, None));
+        assert!(!matches_v4_target(parsed_fc, target, Some(12)));
+
+        let v6_fc = exit_route_v6_unreachable_message().finish(libc::RTM_NEWROUTE, 0, 5).unwrap();
+        let parsed_v6 = parse_exit_route_reply(&v6_fc[NLMSG_HDR_LEN..]).unwrap();
+        assert_eq!(
+            (parsed_v6.family, parsed_v6.rtm_type, parsed_v6.priority),
+            (AF_INET6_U8, RTN_UNREACHABLE, Some(EXIT_V6_PRIORITY))
+        );
+        assert_eq!(parse_route_reply(&v6_fc[NLMSG_HDR_LEN..], 12), None);
     }
 }

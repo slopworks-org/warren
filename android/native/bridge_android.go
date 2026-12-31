@@ -7,8 +7,10 @@ import "C"
 import (
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,6 +187,28 @@ func warrenSetLAN(config, ips, relay *C.char, deadline C.int64_t) C.int {
 		diagLogf("E", "bridge", "warrenSetLAN failed: %v", err)
 		return 0
 	}
+	return 1
+}
+
+//export warrenSetExit
+func warrenSetExit(gw *C.char, selected C.int) C.int {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
+	if tunnel == nil {
+		return 0
+	}
+	gwText := strings.TrimSpace(C.GoString(gw))
+	var gwIP uint32
+	if gwText != "" {
+		ip, err := netip.ParseAddr(gwText)
+		if err != nil || !ip.Is4() {
+			diagLogf("E", "bridge", "warrenSetExit invalid gw=%q", gwText)
+			return 0
+		}
+		raw := ip.As4()
+		gwIP = binary.BigEndian.Uint32(raw[:])
+	}
+	tunnel.setExit(gwIP, selected != 0)
 	return 1
 }
 

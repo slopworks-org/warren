@@ -378,6 +378,15 @@ async function devicesPage(el) {
         else if (eligible && !d.gateway_enabled && routes.some((r) => r.enabled)) {
           badges.push(badge('warn', 'Gateway pending', 'Local opt-in required: run "warren routes --gateway on" on this device.'));
         }
+        if (eligible && d.exit_node_enabled && d.exit_node_approved) {
+          badges.push(badge('ok', 'Exit node', 'Active exit node: locally enabled and approved.'));
+        } else if (eligible && d.exit_node_approved && !d.exit_node_enabled) {
+          badges.push(badge('warn', 'Exit node pending', 'Local opt-in required: run "warren exit advertise on" on this device.'));
+        } else if (eligible && d.exit_node_enabled && !d.exit_node_approved) {
+          badges.push(badge('warn', 'Exit node pending', 'Approval required: open Edit on this device to allow it as an exit node.'));
+        } else if (!eligible && d.exit_node_approved) {
+          badges.push(badge('warn', 'Exit node pending', 'Only Linux and OpenWrt devices can act as exit nodes.'));
+        }
         return h('tr', {},
           h('td', {}, h('div', { text: d.name }),
             d.dns_fqdn ? h('div', { class: 'sub mono', text: d.dns_fqdn, title: 'Internal DNS name' }) : null,
@@ -400,7 +409,7 @@ async function devicesPage(el) {
           actionsCell(
             (eligible || routes.length > 0) ? btn('Subnets', () => subnetsDialog(d, load)) : null,
             btn('Groups', () => editDeviceGroups(d, groups, load)),
-            btn('Rename', () => renameDevice(d, load)),
+            btn('Edit', () => editDevice(d, load)),
             isAgent ? btn(d.enabled ? 'Disable' : 'Enable', async () => {
               await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: !d.enabled })); load();
             }) : null,
@@ -550,7 +559,8 @@ async function groupDialog(g, allDevices, reload) {
   }, g ? 'Save' : 'Create');
 }
 
-function renameDevice(d, reload) {
+function editDevice(d, reload) {
+  const eligible = isGatewayEligible(d);
   modal('Edit device', (body) => {
     const name = h('input', { value: d.name, required: true, maxlength: 64 });
     const dnsName = h('input', { class: 'mono', value: d.dns_name || '', required: true, maxlength: 63, placeholder: 'my-device' });
@@ -561,11 +571,23 @@ function renameDevice(d, reload) {
       : (preview.textContent = 'Internal DNS naming is currently disabled in Settings.');
     dnsName.addEventListener('input', updatePreview);
     updatePreview();
+    let exitApproved = null, exitSection = null;
+    if (eligible || d.exit_node_approved) {
+      exitApproved = h('input', { type: 'checkbox', checked: !!d.exit_node_approved, disabled: !eligible && !d.exit_node_approved });
+      const exitHint = !eligible
+        ? h('div', { class: 'hint', text: 'Only Linux and OpenWrt devices can act as exit nodes. Uncheck to clear approval.' })
+        : d.exit_node_enabled
+          ? h('div', { class: 'hint', text: 'Local opt-in is active on this device. Authorized peers can route internet traffic through it when approved.' })
+          : h('div', { class: 'hint' }, 'Requires local opt-in on this device: run ', h('code', { text: 'warren exit advertise on' }), '.');
+      exitSection = h('div', {}, check(exitApproved, 'Allow as exit node'), exitHint);
+    }
     body.append(field('Name', name),
       field('DNS name', dnsName, '1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.'), preview);
+    if (exitSection) body.append(exitSection);
     return async () => {
       const payload = { name: name.value }, trimmedDns = dnsName.value.trim();
       if (trimmedDns !== (d.dns_name || '')) payload.dns_name = trimmedDns;
+      if (exitApproved && exitApproved.checked !== !!d.exit_node_approved) payload.exit_node_approved = exitApproved.checked;
       await api('PATCH', '/devices/' + d.id, payload); reload(); return true;
     };
   });
@@ -719,6 +741,7 @@ async function settingsPage(el) {
   const sessionTtl = h('input', { type: 'number', min: 1, max: 2160, value: s.session_ttl_hours });
   const tokenTtl = h('input', { type: 'number', min: 5, max: 1440, value: s.token_ttl_minutes });
   const dnsDomain = h('input', { class: 'mono', value: s.dns_domain || '', maxlength: 253, placeholder: 'warren.internal' });
+  const exitDns = h('input', { class: 'mono', value: (s.exit_dns || []).join(', '), placeholder: '1.1.1.1, 9.9.9.9' });
   const settingsError = h('div', { class: 'error' });
   const form = h('form', { class: 'panel pad' },
     field('Registration', registration),
@@ -726,17 +749,21 @@ async function settingsPage(el) {
     h('div', { class: 'row' }, field('Session lifetime (hours)', sessionTtl), field('Device token lifetime (minutes)', tokenTtl)),
     field('Internal DNS domain', dnsDomain,
       'Devices are reachable at <hostname>.<domain> (for example, laptop.warren.internal). Leave blank to disable internal naming.'),
+    field('Exit node DNS', exitDns,
+      'Optional IPv4 resolvers (up to 4, comma-separated) pushed to clients using an exit node. Leave blank for the default (1.1.1.1, 9.9.9.9).'),
     settingsError,
     h('div', { class: 'buttons' }, h('button', { class: 'primary', type: 'submit', text: 'Save settings' })));
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     settingsError.textContent = '';
+    const exitDnsList = exitDns.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
     const saved = await attempt(() => api('PUT', '/settings', {
       registration: registration.value, require_2fa: require2fa.checked,
       session_ttl_hours: Number(sessionTtl.value), token_ttl_minutes: Number(tokenTtl.value),
       dns_domain: dnsDomain.value.trim(),
+      exit_dns: exitDnsList,
     }), settingsError);
-    if (saved) { dnsDomain.value = saved.dns_domain || ''; toast('Settings saved'); await loadMe(); renderServerInfo(); }
+    if (saved) { dnsDomain.value = saved.dns_domain || ''; exitDns.value = (saved.exit_dns || []).join(', '); toast('Settings saved'); await loadMe(); renderServerInfo(); }
   });
 
   const dnsPanel = h('div', { class: 'panel' }), acl = h('div', { class: 'panel' });

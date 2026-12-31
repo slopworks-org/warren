@@ -282,6 +282,8 @@ internal class WarrenVpnService : VpnService() {
                         ConnectionPrefs.acceptExternalRoutes.flow(this@WarrenVpnService),
                         ConnectionPrefs.acceptDns.flow(this@WarrenVpnService),
                         underlayDns,
+                        ConnectionPrefs.selectedExitNode.flow(this@WarrenVpnService),
+                        ConnectionPrefs.exitAllowLan.flow(this@WarrenVpnService),
                     ) { value ->
                         healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
                         control.publishIfCurrent(current, value)

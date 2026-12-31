@@ -77,7 +77,16 @@ private fun PairedScreens(
     BackHandler(enabled = showRoutes) { routesOpen = false }
 
     if (showRoutes) {
-        RoutesScreen(state.routes, state.acceptExternalRoutes, state.acceptDns, onAction, onBack = { routesOpen = false })
+        RoutesScreen(
+            routes = state.routes,
+            acceptExternalRoutes = state.acceptExternalRoutes,
+            acceptDns = state.acceptDns,
+            exitNodeState = state.exitNodeState,
+            availableExitNodes = state.availableExitNodes,
+            exitAllowLan = state.exitAllowLan,
+            onAction = onAction,
+            onBack = { routesOpen = false },
+        )
     } else {
         HomeScreen(
             state,

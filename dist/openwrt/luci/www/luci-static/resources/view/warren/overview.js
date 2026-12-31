@@ -287,6 +287,10 @@ return view.extend({
 		if (policy.fwmark != null && policyFw !== fwmarkDisplay)
 			fwmarkDisplay += ' (' + _('configured') + ': ' + policyFw + ')';
 
+		var exitBadge = !data.exit_node_advertise
+			? makeBadge(_('Off'), '#6c757d')
+			: (data.exit_node_approved ? makeBadge(_('Advertising (Approved)'), '#2e7d32') : makeBadge(_('Advertising (Pending Approval)'), '#ed6c02'));
+
 		var rows = [
 			statusRow(_('Status'), E('span', {}, [
 				renderStateBadge(data), ' ',
@@ -298,6 +302,7 @@ return view.extend({
 			statusRow(_('Overlay IP'), data.address || '—'),
 			statusRow(_('Listen Port'), data.listen_port ? String(data.listen_port) : '—'),
 			statusRow(_('Active fwmark'), fwmarkDisplay),
+			statusRow(_('Exit Node'), exitBadge),
 			statusRow(_('Hub Handshake'), formatAge(data.handshake_age_secs)),
 			statusRow(_('Transfer (RX / TX)'), formatBytes(data.rx_bytes) + ' / ' + formatBytes(data.tx_bytes)),
 			statusRow(_('Last Contact'), formatLastContact(data.last_contact)),

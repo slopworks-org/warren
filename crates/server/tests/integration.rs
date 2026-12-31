@@ -12,6 +12,8 @@ mod common;
 mod device_groups;
 #[path = "integration/enrollment_recovery.rs"]
 mod enrollment_recovery;
+#[path = "integration/exit_nodes.rs"]
+mod exit_nodes;
 #[path = "integration/server_update.rs"]
 mod server_update;
 #[path = "integration/split_dns.rs"]

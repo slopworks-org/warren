@@ -11,6 +11,8 @@
 
 #[path = "e2e/dns.rs"]
 mod dns;
+#[path = "e2e/exit.rs"]
+mod exit;
 #[path = "e2e/impairment.rs"]
 mod impairment;
 #[path = "e2e/relay.rs"]
@@ -327,15 +329,26 @@ struct NetnsEtcGuard(PathBuf);
 
 impl NetnsEtcGuard {
     fn create(ns_name: &str) -> Self {
+        Self::create_with_resolv(ns_name, None)
+    }
+
+    fn create_with_resolv(ns_name: &str, resolv: Option<&str>) -> Self {
         let dir = PathBuf::from(format!("/etc/netns/{ns_name}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        if let Some(content) = resolv {
+            fs::write(dir.join("resolv.conf"), content).unwrap();
+        }
         Self(dir)
     }
 
     fn hosts_path(&self) -> PathBuf {
         self.0.join("hosts")
+    }
+
+    fn resolv_path(&self) -> PathBuf {
+        self.0.join("resolv.conf")
     }
 }
 
@@ -370,6 +383,31 @@ impl Node {
         with_etc: bool,
     ) -> Self {
         let etc_guard = with_etc.then(|| NetnsEtcGuard::create(&ns.name));
+        Self::enroll_with_etc(s, dir, ns, admin, base_bin, name, etc_guard)
+    }
+
+    fn enroll_with_resolv(
+        s: &Scenario,
+        dir: &Path,
+        ns: Netns,
+        admin: &Client,
+        base_bin: &Path,
+        name: &'static str,
+        resolv: &str,
+    ) -> Self {
+        let etc_guard = Some(NetnsEtcGuard::create_with_resolv(&ns.name, Some(resolv)));
+        Self::enroll_with_etc(s, dir, ns, admin, base_bin, name, etc_guard)
+    }
+
+    fn enroll_with_etc(
+        s: &Scenario,
+        dir: &Path,
+        ns: Netns,
+        admin: &Client,
+        base_bin: &Path,
+        name: &'static str,
+        etc_guard: Option<NetnsEtcGuard>,
+    ) -> Self {
         let bin = dir.join(format!("warren-{name}"));
         fs::copy(base_bin, &bin).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -437,6 +475,15 @@ impl Node {
 
     fn hosts_contents(&self) -> String {
         self.etc_guard.as_ref().and_then(|g| fs::read_to_string(g.hosts_path()).ok()).unwrap_or_default()
+    }
+
+    fn resolv_contents(&self) -> String {
+        self.etc_guard.as_ref().and_then(|g| fs::read_to_string(g.resolv_path()).ok()).unwrap_or_default()
+    }
+
+    fn status_json(&self) -> Value {
+        let out = self.run_cli(&["status", "--json"]);
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("bad status JSON for {} ({e}): {out}", self.name))
     }
 }
 
@@ -1607,5 +1654,22 @@ fn split_dns() {
         http_port: 58080,
         https_port: 58443,
         wg_port: 51834,
+    });
+}
+
+#[test]
+#[ignore = "needs Linux and root; run scripts/e2e.sh"]
+fn exit_node() {
+    exit::run_suite(&Scenario {
+        tag: "e",
+        backend: "kernel",
+        subnet: "192.168.89",
+        gw_subnet: "192.168.90",
+        acl_subnet: "192.168.91",
+        lan_subnet: "192.168.92",
+        network: "10.79.0.0/16",
+        http_port: 58081,
+        https_port: 58444,
+        wg_port: 51835,
     });
 }

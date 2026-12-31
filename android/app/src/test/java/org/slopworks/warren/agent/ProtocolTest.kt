@@ -206,4 +206,68 @@ class ProtocolTest {
         assertThrows(IllegalArgumentException::class.java) { DnsRule.parse("corp.local 10.50.0.53 Office\t") }
         assertEquals("notwarren.internal", parseTestConfig("dns_domain=warren.internal\ndns_rule=notwarren.internal 10.50.0.53\n").dns.rules.single().domain)
     }
+
+    @Test
+    fun parsesExitNodesAndExitDnsAndStripsFromBootstrap() {
+        val wire = BASE_CONFIG_WIRE +
+            "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\n" +
+            "e2ee_peer=${base64Key(8)} - 10.77.0.10/32 15\n" +
+            "e2ee_peer=${base64Key(9)} - 10.77.0.9/32 15\n" +
+            "e2ee_exit=10.77.0.10 Home Exit\n" +
+            "e2ee_exit=10.77.0.9\n" +
+            "exit_dns=8.8.8.8,1.1.1.1\n"
+        val parsed = AgentConfig.parse(Pairs.parse(wire))
+        // Sorted deterministically by overlay IP.
+        assertEquals(
+            listOf(ExitNode("10.77.0.9", ""), ExitNode("10.77.0.10", "Home Exit")),
+            parsed.exitNodes,
+        )
+        assertEquals(parsed.exitNodes, requireNotNull(parsed.relay).exitNodes)
+        assertEquals(listOf("8.8.8.8", "1.1.1.1"), parsed.exitDns)
+
+        val bootstrap = AgentConfig.bootstrapWire(wire)
+        assertFalse(bootstrap.contains("e2ee_exit") || bootstrap.contains("exit_dns"))
+        val parsedBootstrap = AgentConfig.parse(Pairs.parse(bootstrap))
+        assertTrue(parsedBootstrap.exitNodes.isEmpty() && parsedBootstrap.exitDns.isEmpty())
+    }
+
+    @Test
+    fun rejectsInvalidExitNodesAndExitDnsFields() {
+        val base = BASE_CONFIG_WIRE +
+            "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\n" +
+            "e2ee_peer=${base64Key(8)} - 10.77.0.10/32 15\n"
+
+        // Dangling e2ee_exit without relay credentials.
+        assertThrows(NoSuchElementException::class.java) { parseTestConfig("e2ee_exit=10.77.0.10 Home\n") }
+
+        for (badExit in listOf(
+            "e2ee_exit=10.77.0.11 Unknown Peer\n",
+            "e2ee_exit=not-an-ip Home\n",
+            "e2ee_exit=10.77.0.10 ${"a".repeat(65)}\n",
+            "e2ee_exit=10.77.0.10 bad\tlabel\n",
+            "e2ee_exit=10.77.0.10 First\ne2ee_exit=10.77.0.10 Second\n",
+        )) {
+            assertThrows("Expected rejection for $badExit", IllegalArgumentException::class.java) {
+                AgentConfig.parse(Pairs.parse(base + badExit))
+            }
+        }
+
+        for (badDns in listOf(
+            "exit_dns=\n",
+            "exit_dns=1.1.1.1:53\n",
+            "exit_dns=10.77.0.1\n",
+            "exit_dns=127.0.0.1\n",
+            "exit_dns=0.0.0.1\n",
+            "exit_dns=169.254.1.1\n",
+            "exit_dns=224.0.0.1\n",
+            "exit_dns=240.0.0.1\n",
+            "exit_dns=1.1.1.1,1.1.1.1\n",
+            "exit_dns=1.1.1.1,8.8.8.8,9.9.9.9,4.2.2.1,4.2.2.2\n",
+            "exit_dns=1.1.1.1\nexit_dns=9.9.9.9\n",
+        )) {
+            assertThrows("Expected rejection for $badDns", IllegalArgumentException::class.java) {
+                AgentConfig.parse(Pairs.parse(base + badDns))
+            }
+        }
+    }
 }

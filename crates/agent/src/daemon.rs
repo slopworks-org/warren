@@ -4,11 +4,12 @@
 //! so an idle agent wakes up roughly once per [`LONG_POLL_SECS`].
 
 use crate::cli::Args;
-use crate::dns::{DnsManager, DnsPolicy};
+use crate::dns::{DnsManager, DnsPolicy, ExitDnsMode};
 use crate::error::{Error, Result};
 use crate::relay::{CONTROL_LEASE, Lease, Proxy};
 use crate::routing::{self, EffectiveRoutes, ExternalRouteState, RoutingPolicy};
 use crate::state::{self, Paths, Saved, StatusFile};
+use crate::tunnel::ExitRouteMode;
 use crate::up::{hostname, os_tag};
 use crate::update_service::{self, Installation};
 use crate::{http, lan, log, reloading, selfupdate, stopping, take_reload, tunnel};
@@ -64,11 +65,13 @@ fn poll(
     channel: UpdateChannel,
     generation: Option<&str>,
     gateway: bool,
+    exit_node: bool,
     proxy: &Proxy,
 ) -> Result<(Lease, Option<AgentConfig>)> {
     let consent = generation.map_or_else(String::new, |g| format!("&update_generation={}", percent_encode(g)));
+    let advertise_exit = u8::from(cfg!(target_os = "linux") && exit_node);
     let path = format!(
-        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&subnets=1&gateway={}&dns=1{}",
+        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&subnets=1&gateway={}&dns=1&exit_nodes=1&exit_node={advertise_exit}{}",
         saved.tunnel.version,
         warren_proto::VERSION,
         percent_encode(&os_tag()),
@@ -115,8 +118,9 @@ struct TunnelPolicy {
     lease: Lease,
     routing: RoutingPolicy,
     effective: EffectiveRoutes,
-    server_ip: Option<Ipv4Addr>,
+    server_ip: Option<IpAddr>,
     applied: bool,
+    restricted: bool,
     pending_store: bool,
 }
 
@@ -133,7 +137,37 @@ impl TunnelPolicy {
             effective: EffectiveRoutes::default(),
             server_ip: None,
             applied: false,
+            restricted: false,
         })
+    }
+
+    fn exit_route_mode_for(&self, effective: &EffectiveRoutes) -> ExitRouteMode {
+        if self.restricted || self.desired.tunnel.relay.is_none() || self.routing.use_exit.is_none() {
+            ExitRouteMode::Off
+        } else if effective.active_exit.is_some() {
+            ExitRouteMode::Active
+        } else {
+            ExitRouteMode::FailClosed
+        }
+    }
+
+    fn exit_route_mode(&self) -> ExitRouteMode {
+        self.exit_route_mode_for(&self.effective)
+    }
+
+    fn exit_dns_mode(&self) -> ExitDnsMode {
+        match self.exit_route_mode() {
+            ExitRouteMode::Off => ExitDnsMode::Off,
+            ExitRouteMode::Active => {
+                let upstreams = if self.desired.tunnel.exit_dns.is_empty() {
+                    warren_proto::DEFAULT_EXIT_DNS.to_vec()
+                } else {
+                    self.desired.tunnel.exit_dns.clone()
+                };
+                ExitDnsMode::Active(upstreams)
+            }
+            ExitRouteMode::FailClosed => ExitDnsMode::FailClosed,
+        }
     }
 
     fn write_status(&self, status: Option<&mut StatusFile>, st: &Status, dns: &DnsManager, proxy: &Proxy) {
@@ -151,10 +185,33 @@ impl TunnelPolicy {
             ("gateway", self.routing.gateway),
             ("accept_routes", self.routing.accept_routes),
             ("manage_firewall", self.routing.manage_firewall),
+            ("exit_node_advertise", self.routing.exit_node),
+            ("exit_node_approved", self.desired.tunnel.exit_self),
         ] {
             kv.push(k, if on { "on" } else { "off" });
         }
         kv.push("fwmark", if self.routing.fwmark == 0 { "0".into() } else { format!("0x{:x}", self.routing.fwmark) });
+        if let Some(selected) = &self.routing.use_exit {
+            kv.push("exit_node_selected", selected);
+        }
+        if self.applied
+            && let Some(active) = &self.effective.active_exit
+        {
+            kv.push("exit_node_active", active.overlay_ip.to_string());
+            if !active.name.is_empty() {
+                kv.push("exit_node_active_name", &active.name);
+            }
+        }
+        for node in &self.desired.tunnel.exit_nodes {
+            kv.push(
+                "exit_node_available",
+                if node.name.is_empty() {
+                    node.overlay_ip.to_string()
+                } else {
+                    format!("{} {}", node.overlay_ip, node.name)
+                },
+            );
+        }
         kv.push("last_error", &st.last_error);
         for r in &self.effective.gateway_routes {
             kv.push(
@@ -177,11 +234,13 @@ impl TunnelPolicy {
     }
 
     fn reconcile_dns(&self, dns: &mut DnsManager) {
+        let tunnel_active = self.desired.tunnel.relay.is_some() && !self.restricted;
         dns.reconcile(
             &self.desired.interface,
             &self.desired.tunnel.dns,
             &self.effective,
-            self.desired.tunnel.relay.is_some(),
+            tunnel_active,
+            &self.exit_dns_mode(),
         );
     }
 
@@ -193,26 +252,40 @@ impl TunnelPolicy {
 
     fn compute_effective(&self, server_ip: Option<Ipv4Addr>) -> Result<EffectiveRoutes> {
         let local_subnets = lan::local_ipv4_subnets(&self.desired.interface);
-        routing::effective_routes(&self.desired.tunnel, self.routing, &local_subnets, server_ip)
+        routing::effective_routes(&self.desired.tunnel, &self.routing, &local_subnets, server_ip)
     }
 
     fn intact(&self, proxy: &Proxy) -> bool {
         if !self.applied {
             return false;
         }
-        let Ok(current) = self.compute_effective(self.server_ip) else { return false };
-        current == self.effective && self.interfaces.intact(&self.desired, &self.effective, self.routing, proxy)
+        let server_v4 = self.server_ip.and_then(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        });
+        let Ok(current) = self.compute_effective(server_v4) else { return false };
+        let exit_mode = self.exit_route_mode_for(&current);
+        current == self.effective
+            && self.interfaces.intact(&self.desired, &self.effective, &self.routing, exit_mode, self.server_ip, proxy)
     }
 
     fn apply(&mut self, key: &[u8; 32], proxy: &Proxy) -> Result<()> {
         self.applied = false;
-        proxy.set_fwmark(self.routing.fwmark)?;
-        let initial_server_ip = self.interfaces.hub_ipv4(&self.desired).or(self.server_ip);
+        let fwmark = self.routing.effective_fwmark();
+        if self.restricted || self.desired.tunnel.relay.is_none() || self.routing.use_exit.is_none() {
+            self.interfaces.clear_exit_routing();
+        }
+        proxy.set_fwmark(fwmark)?;
+        let initial_server_ip = self.interfaces.hub_ip(&self.desired).or(self.server_ip);
+        let initial_server_v4 = initial_server_ip.and_then(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        });
         let desired = &self.desired;
-        let routing = self.routing;
+        let routing = &self.routing;
         let interfaces = &mut self.interfaces;
-        let (effective, mesh, server_ip) = apply_with_server_ip_recheck(
-            initial_server_ip,
+        let (effective, mesh, server_v4) = apply_with_server_ip_recheck(
+            initial_server_v4,
             |ip| {
                 let local_subnets = lan::local_ipv4_subnets(&desired.interface);
                 routing::effective_routes(&desired.tunnel, routing, &local_subnets, ip)
@@ -224,7 +297,7 @@ impl TunnelPolicy {
                     proxy.clear()?;
                     std::collections::BTreeSet::new()
                 };
-                let mesh = interfaces.apply(desired, effective, key, &retained, routing.fwmark)?;
+                let mesh = interfaces.apply(desired, effective, key, &retained, fwmark)?;
                 Ok(mesh.map(|m| {
                     let ip = match m.server.ip() {
                         IpAddr::V4(v4) => Some(v4),
@@ -245,13 +318,14 @@ impl TunnelPolicy {
             }
         }
         if let Some(mesh) = mesh {
-            self.server_ip = server_ip;
+            self.server_ip = Some(mesh.server.ip());
             if let Err(error) = proxy.commit(mesh, self.lease) {
+                self.interfaces.clear_exit_routing();
                 self.interfaces.clear_gateway(Some(&self.desired.interface));
                 return Err(error);
             }
         } else {
-            self.server_ip = self.interfaces.hub_ipv4(&self.desired).or(self.server_ip);
+            self.server_ip = self.interfaces.hub_ip(&self.desired).or(server_v4.map(IpAddr::V4)).or(self.server_ip);
         }
         let gateway_cidrs = effective.gateway_cidrs();
         let overlay = Ipv4Cidr::parse_overlay_network(&self.desired.tunnel.address)
@@ -260,18 +334,38 @@ impl TunnelPolicy {
             &self.desired.interface,
             overlay,
             &gateway_cidrs,
+            effective.exit_self,
             self.routing.manage_firewall,
         )?;
+        let exit_mode = self.exit_route_mode_for(&effective);
+        if exit_mode == ExitRouteMode::FailClosed
+            && let Some(selected) = self.routing.use_exit.as_deref()
+        {
+            log!(Warn, "selected exit node is unavailable; blocking unmarked default traffic", target = selected);
+        }
+        if let Err(error) = self.interfaces.apply_exit_routing(&self.desired, exit_mode, fwmark, self.server_ip) {
+            self.interfaces.clear_exit_routing();
+            return Err(error);
+        }
         self.effective = effective;
         self.applied = true;
         Ok(())
     }
 
+    fn poll(
+        &self,
+        wait: u64,
+        channel: UpdateChannel,
+        generation: Option<&str>,
+        proxy: &Proxy,
+    ) -> Result<(Lease, Option<AgentConfig>)> {
+        poll(&self.desired, wait, channel, generation, self.routing.gateway, self.routing.exit_node, proxy)
+    }
+
     fn verify_trial(&mut self, paths: &Paths, key: &[u8; 32], proxy: &Proxy, generation: Option<&str>) -> Result<()> {
         self.set_routing(RoutingPolicy::load(paths));
         self.apply(key, proxy)?;
-        let (lease, config) =
-            poll(&self.desired, 0, selfupdate::update_channel(paths), generation, self.routing.gateway, proxy)?;
+        let (lease, config) = self.poll(0, selfupdate::update_channel(paths), generation, proxy)?;
         let config = config.ok_or(Error::BadReply("trial did not receive a live peer policy"))?;
         self.accept(Some(config), lease, key, proxy)
     }
@@ -285,6 +379,7 @@ impl TunnelPolicy {
             return if self.desired.tunnel.relay.is_some() { proxy.renew(lease) } else { Ok(()) };
         };
         log!(Info, "config changed", version = cfg.version);
+        self.restricted = false;
         let desired = Saved { tunnel: cfg, ..self.bootstrap.clone() };
         let bootstrap = desired.bootstrap()?;
         self.desired = desired;
@@ -314,6 +409,8 @@ impl TunnelPolicy {
         self.effective = EffectiveRoutes::default();
         self.lease = Lease::default();
         self.applied = false;
+        self.restricted = true;
+        self.interfaces.clear_exit_routing();
         self.interfaces.clear_gateway(Some(&self.desired.interface));
         let result = proxy.clear().and_then(|()| {
             self.interfaces.check_ownership(&self.desired.interface)?;
@@ -429,11 +526,17 @@ fn refresh_hub(policy: &mut TunnelPolicy, last_refresh: &mut Option<Instant>, pr
                         .peers
                         .first()
                         .and_then(|p| tunnel::resolve(&p.endpoint))
-                        .and_then(|addr| match addr.ip() {
-                            IpAddr::V4(v4) => Some(v4),
-                            IpAddr::V6(_) => None,
-                        })
+                        .map(|addr| addr.ip())
                         .or(policy.server_ip);
+                    let exit_mode = policy.exit_route_mode();
+                    if exit_mode != ExitRouteMode::Off {
+                        let fwmark = policy.routing.effective_fwmark();
+                        if let Err(e) =
+                            policy.interfaces.apply_exit_routing(&policy.desired, exit_mode, fwmark, policy.server_ip)
+                        {
+                            log!(Warn, "cannot refresh exit-node bypass route", error = e);
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => log!(Warn, "cannot refresh endpoints", error = e),
@@ -445,7 +548,10 @@ fn refresh_hub(policy: &mut TunnelPolicy, last_refresh: &mut Option<Instant>, pr
 pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: Option<String>) -> Result<()> {
     let mut policy = TunnelPolicy::new(&Saved::load(&args.paths.config())?)?;
     policy.set_routing(RoutingPolicy::load(&args.paths));
-    let proxy = Proxy::start_with_fwmark(policy.routing.fwmark)?;
+    if let Err(e) = warren_wgctl::clear_exit_routing() {
+        log!(Debug, "cannot clear residual exit-node routing on startup", error = e);
+    }
+    let proxy = Proxy::start_with_fwmark(policy.routing.effective_fwmark())?;
     let key = state::load_key(&args.paths.key())?;
     let saved = &policy.desired;
     log!(Info, "starting", version = warren_proto::VERSION, iface = saved.interface, device = saved.tunnel.name);
@@ -461,6 +567,7 @@ pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: O
         Ok(())
     };
     log!(Info, "stopping; removing interface", iface = policy.desired.interface);
+    policy.interfaces.clear_exit_routing();
     policy.interfaces.clear_gateway(Some(&policy.desired.interface));
     let cleared = proxy.clear();
     policy.interfaces.remove().and(cleared).and(result)
@@ -478,6 +585,8 @@ fn reload_local_policies(paths: &Paths, policy: &mut TunnelPolicy, dns: &mut Dns
             accept_routes = policy.routing.accept_routes,
             manage_firewall = policy.routing.manage_firewall,
             fwmark = policy.routing.fwmark,
+            exit_node = policy.routing.exit_node,
+            use_exit = policy.routing.use_exit.as_deref().unwrap_or("off"),
             accept_dns = dns.policy().accept_dns,
             dns_manage_os = dns.policy().manage_os,
         );
@@ -493,8 +602,8 @@ fn run_loop(
     key: &[u8; 32],
     proxy: &Proxy,
 ) {
-    crate::dns::os::cleanup_residual(Some(&policy.desired.interface));
-    let mut dns = DnsManager::new(DnsPolicy::load(&args.paths));
+    crate::dns::os::cleanup_residual(Some(&policy.desired.interface), &args.paths.config_dir);
+    let mut dns = DnsManager::new(DnsPolicy::load(&args.paths), args.paths.config_dir.clone());
     let mut status = StatusFile::open(&args.paths.run_dir)
         .inspect_err(|e| log!(Debug, "cannot open the status directory", error = e))
         .ok();
@@ -538,7 +647,7 @@ fn run_loop(
         let started = Instant::now();
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
         let channel = selfupdate::update_channel(&args.paths);
-        match poll(&policy.desired, wait, channel, generation.as_deref(), policy.routing.gateway, proxy) {
+        match policy.poll(wait, channel, generation.as_deref(), proxy) {
             Ok((lease, result)) => {
                 let unchanged = result.is_none();
                 backoff = 0;
@@ -611,14 +720,17 @@ mod tests {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&socket).lines().map(std::result::Result::unwrap);
                 let first = lines.next().unwrap();
-                assert!(first.contains("&e2ee=1&session=") && first.contains("&subnets=1&gateway=0&dns=1"));
+                assert!(
+                    first.contains("&e2ee=1&session=")
+                        && first.contains("&subnets=1&gateway=0&dns=1&exit_nodes=1&exit_node=0")
+                );
                 while !lines.next().unwrap().is_empty() {}
                 write!(socket, "HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             }
         });
         let proxy = Proxy::start().unwrap();
         for _ in 0..2 {
-            assert!(matches!(poll(&saved, 0, Release, None, false, &proxy), Err(Error::BadReply(_))));
+            assert!(matches!(poll(&saved, 0, Release, None, false, false, &proxy), Err(Error::BadReply(_))));
         }
         server.join().unwrap();
     }
@@ -676,8 +788,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let policy = RoutingPolicy { gateway: false, accept_routes: true, manage_firewall: false, fwmark: 0 };
-        let compute = |ip| routing::effective_routes(&cfg, policy, &[], ip);
+        let policy = RoutingPolicy {
+            gateway: false,
+            accept_routes: true,
+            manage_firewall: false,
+            fwmark: 0,
+            exit_node: false,
+            use_exit: None,
+        };
+        let compute = |ip| routing::effective_routes(&cfg, &policy, &[], ip);
 
         let mut applied = Vec::new();
         let (eff, mesh, ip) = apply_with_server_ip_recheck(None, compute, |e| {

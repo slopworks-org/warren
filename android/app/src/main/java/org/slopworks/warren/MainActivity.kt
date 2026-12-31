@@ -71,6 +71,7 @@ import org.slopworks.warren.updates.setUpdateChannel
 import org.slopworks.warren.updates.updateChannel
 import org.slopworks.warren.updates.updateNotificationsEnabled
 import org.slopworks.warren.vpn.ConnectionPrefs
+import org.slopworks.warren.vpn.ExitNodeState
 import org.slopworks.warren.vpn.ExternalRouteStatus
 import org.slopworks.warren.vpn.Phase
 import org.slopworks.warren.vpn.VpnStatus
@@ -105,6 +106,7 @@ class MainActivity : ComponentActivity() {
             val vpn = WarrenVpnService.status.collectAsStateWithLifecycle().value
             val acceptExternalRoutes = ConnectionPrefs.acceptExternalRoutes.flow(this).collectAsStateWithLifecycle().value
             val acceptDns = ConnectionPrefs.acceptDns.flow(this).collectAsStateWithLifecycle().value
+            val exitAllowLan = ConnectionPrefs.exitAllowLan.flow(this).collectAsStateWithLifecycle().value
             val updates = model.updates.state.collectAsStateWithLifecycle().value
             val diagState = DiagnosticsLog.state.collectAsStateWithLifecycle().value
             SideEffect {
@@ -113,7 +115,7 @@ class MainActivity : ComponentActivity() {
                 else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
             WarrenApp(
-                state = screen.ui(vpn, acceptExternalRoutes, acceptDns),
+                state = screen.ui(vpn, acceptExternalRoutes, acceptDns, exitAllowLan),
                 onAction = ::onAction,
                 updates = updates,
                 onUpdateAction = ::onUpdateAction,
@@ -184,6 +186,8 @@ class MainActivity : ComponentActivity() {
             WarrenAction.DISABLE_EXTERNAL_ROUTES -> ConnectionPrefs.acceptExternalRoutes.set(this, false)
             WarrenAction.ENABLE_DNS -> ConnectionPrefs.acceptDns.set(this, true)
             WarrenAction.DISABLE_DNS -> ConnectionPrefs.acceptDns.set(this, false)
+            is WarrenAction.SelectExitNode -> ConnectionPrefs.selectedExitNode.set(this, action.ip.orEmpty())
+            is WarrenAction.SetExitAllowLan -> ConnectionPrefs.exitAllowLan.set(this, action.allow)
         }
     }
 
@@ -298,12 +302,18 @@ internal data class Screen(
     val canReadCode get() = !busy && !pending && (profile == null || replacing)
     val canConnect get() = !busy && !replacing && profile != null
 
-    fun ui(vpn: VpnStatus, acceptExternalRoutes: Boolean = true, acceptDns: Boolean = true): WarrenUiState {
+    fun ui(
+        vpn: VpnStatus,
+        acceptExternalRoutes: Boolean = true,
+        acceptDns: Boolean = true,
+        exitAllowLan: Boolean = false,
+    ): WarrenUiState {
         if (profile == null || replacing) {
             return if (scanner) WarrenUiState.Scanner(torch, busy, error)
             else WarrenUiState.Enrollment(busy, error, replacing, pending)
         }
         val dns = vpn.dns?.takeIf { it.hasContent }
+        val connected = vpn.phase == Phase.CONNECTED
         return WarrenUiState.Home(
             status = vpn.phase,
             server = profile.server,
@@ -317,6 +327,9 @@ internal data class Screen(
             hasActiveExternalRoutes = vpn.externalRoutes.any { it.status == ExternalRouteStatus.ACTIVE },
             dnsDomain = dns?.domain,
             hasActiveDns = dns?.active == true,
+            exitNodeState = if (connected) vpn.exitNodeState else ExitNodeState.Off,
+            availableExitNodes = if (connected) vpn.exitNodes else emptyList(),
+            exitAllowLan = exitAllowLan,
             canAddTile = !tileAdded && Build.VERSION.SDK_INT >= 33,
             error = error ?: if (vpn.failed) WarrenError.VPN_FAILED else null,
         )
@@ -441,6 +454,7 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
             pending = transaction
             val profile = AgentClient.enroll(transaction)
             WarrenVpnService.replaceProfile(store, transaction, profile)
+            ConnectionPrefs.selectedExitNode.set(application, "")
             SystemTelemetry.updateProfile(profile)
             update { copy(profile = profile, busy = false, pending = false, replacing = false, error = null) }
         } catch (e: CancellationException) {

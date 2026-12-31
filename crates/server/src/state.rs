@@ -26,8 +26,8 @@ use thiserror::Error;
 use tokio::sync::{Notify, watch};
 use warren_proto::dns::{domain_matches_or_is_subdomain, normalize_dns_label, normalize_internal_domain};
 use warren_proto::{
-    AgentConfig, DEFAULT_KEEPALIVE, DnsConfig, DnsHost, DnsRule, Ipv4Cidr, PeerConfig, PeerRoute, SubnetRoute,
-    UpdateChannel, codec,
+    AgentConfig, DEFAULT_KEEPALIVE, DnsConfig, DnsHost, DnsRule, ExitNode, Ipv4Cidr, PeerConfig, PeerRoute,
+    SubnetRoute, UpdateChannel, codec,
 };
 
 /// A device counts as online if it completed a handshake this recently.
@@ -151,6 +151,15 @@ pub struct AppState {
 
 fn is_active_gateway(device: &Device) -> bool {
     device.enabled && device.gateway_enabled && is_gateway_eligible_device(device)
+}
+
+fn is_active_exit_node(device: &Device) -> bool {
+    device.enabled && device.exit_node_enabled && device.exit_node_approved && is_gateway_eligible_device(device)
+}
+
+fn sanitize_exit_name(raw: &str) -> String {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+    cleaned.trim().to_string()
 }
 
 fn active_gateway_routes<'a>(
@@ -440,6 +449,7 @@ impl AppState {
         secret: [u8; 32],
         subnets_capable: bool,
         dns_capable: bool,
+        exit_nodes_capable: bool,
     ) -> AgentConfig {
         let mut cfg = self.enrollment_config(d);
         if subnets_capable {
@@ -448,7 +458,7 @@ impl AppState {
                 .collect();
         }
         let direct = self.direct_lan_endpoints(snap, d);
-        let (mut peers, mut peer_routes) = (Vec::new(), Vec::new());
+        let (mut peers, mut peer_routes, mut exit_nodes) = (Vec::new(), Vec::new(), Vec::new());
         for other in snap.device_by_ip.values().filter(|&&id| id != d.id).filter_map(|id| snap.devices.get(id)) {
             let ip = other.address;
             if snap.acl.e2ee.contains(&(d.address, ip)) {
@@ -465,12 +475,32 @@ impl AppState {
                     allowed_ips,
                     keepalive: 0,
                 });
+                if exit_nodes_capable && is_active_exit_node(other) {
+                    exit_nodes.push(ExitNode { overlay_ip: ip, name: sanitize_exit_name(&other.name) });
+                }
             }
         }
         peers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
         peer_routes.sort();
+        exit_nodes.sort_by_key(|e| e.overlay_ip);
         cfg.relay =
             Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, routes: peer_routes });
+        if exit_nodes_capable {
+            cfg.exit_self = is_active_exit_node(d);
+            cfg.exit_nodes = exit_nodes;
+            if !cfg.exit_nodes.is_empty() && !snap.settings.exit_dns.is_empty() {
+                let hub_ip = server_ip(self.network);
+                let mut seen = BTreeSet::new();
+                cfg.exit_dns = snap
+                    .settings
+                    .exit_dns
+                    .iter()
+                    .filter_map(|raw| raw.trim().parse::<Ipv4Addr>().ok())
+                    .filter(|&ip| ip != hub_ip && warren_proto::dns::is_valid_nameserver_ip(ip) && seen.insert(ip))
+                    .take(warren_proto::dns::MAX_DNS_NAMESERVERS)
+                    .collect();
+            }
+        }
         if dns_capable {
             cfg.dns = self.build_dns_config(snap, d, subnets_capable);
             trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
@@ -624,7 +654,7 @@ impl AppState {
         }
     }
 
-    /// Records changed metadata. Version, consent, and gateway opt-in changes take effect immediately.
+    /// Records changed metadata. Version, consent, gateway, and exit-node opt-in changes take effect immediately.
     #[expect(clippy::too_many_arguments, reason = "records all agent poll metadata in one report")]
     pub fn record_agent_report(
         &self,
@@ -635,9 +665,10 @@ impl AppState {
         remote_updates: Option<(bool, Option<&str>)>,
         update_channel: Option<UpdateChannel>,
         gateway_enabled: bool,
+        exit_node_enabled: bool,
     ) {
         let update_fields = format!(
-            "\n{version}\n{remote_updates:?}\n{update_channel:?}\n{gateway_enabled}\n{}",
+            "\n{version}\n{remote_updates:?}\n{update_channel:?}\n{gateway_enabled}\n{exit_node_enabled}\n{}",
             is_gateway_eligible_os(os)
         );
         let fingerprint = format!("{hostname}\n{os}{update_fields}");
@@ -650,8 +681,16 @@ impl AppState {
             {
                 return;
             }
-            match self.db.device_report(device, hostname, os, version, remote_updates, update_channel, gateway_enabled)
-            {
+            match self.db.device_report(
+                device,
+                hostname,
+                os,
+                version,
+                remote_updates,
+                update_channel,
+                gateway_enabled,
+                exit_node_enabled,
+            ) {
                 Ok(changed) => {
                     reports.insert(device, (t, fingerprint));
                     changed
@@ -677,6 +716,25 @@ impl AppState {
                 Ok(false) => false,
                 Err(e) => {
                     tracing::warn!(error = %e, "recording gateway opt-in state");
+                    false
+                }
+            }
+        };
+        self.apply_gateway_change(changed);
+    }
+
+    /// Records a local exit-node opt-in update when an agent polls without full metadata.
+    pub fn record_exit_node_enabled(&self, device: i64, exit_node_enabled: bool) {
+        let changed = {
+            let mut reports = lock(&self.agent_reports);
+            match self.db.set_device_exit_node_enabled(device, exit_node_enabled) {
+                Ok(true) => {
+                    reports.remove(&device);
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    tracing::warn!(error = %e, "recording exit-node opt-in state");
                     false
                 }
             }
@@ -1004,8 +1062,8 @@ mod tests {
         let (mac_copy, peer) = (mac.clone(), snap.devices[&peer_id].clone());
 
         assert!(!DeviceRouteView::from_parts(&mac_copy, route).active);
-        assert_eq!(state.encrypted_config(&snap, &mac_copy, [9; 32], true, false).gateway_routes, []);
-        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], true, false);
+        assert_eq!(state.encrypted_config(&snap, &mac_copy, [9; 32], true, false, false).gateway_routes, []);
+        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], true, false, false);
         let relay = peer_cfg.relay.as_ref().unwrap();
         assert_eq!(relay.routes, []);
         assert_eq!(relay.peers.len(), 1);

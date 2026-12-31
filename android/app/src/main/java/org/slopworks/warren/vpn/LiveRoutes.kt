@@ -65,6 +65,7 @@ internal class LiveRoutes(
         val peers: List<Peer>,
         val externalRoutes: List<ResolvedExternalRoute>,
         val dns: DnsSnapshot?,
+        val exitNodeState: ExitNodeState,
     )
 
     private var routesJob: Job? = null
@@ -100,6 +101,7 @@ internal class LiveRoutes(
         peers: List<Peer>,
         externalRoutes: List<ResolvedExternalRoute> = emptyList(),
         dns: DnsSnapshot? = null,
+        exitNodeState: ExitNodeState = ExitNodeState.Off,
     ) {
         val page = config.routePage
         val source = page?.let { it.revision to config.control }
@@ -109,8 +111,8 @@ internal class LiveRoutes(
             routeSource = source
             if (page?.next == null) routePeers = page?.peers
         }
-        latest = Snapshot(config, peers, externalRoutes, dns)
-        publication.update(config, peers, routePeers, externalRoutes, dns)
+        latest = Snapshot(config, peers, externalRoutes, dns, exitNodeState)
+        publication.update(config, peers, routePeers, externalRoutes, dns, exitNodeState)
         if (!changed || page?.next == null) return
 
         routesJob = scope.launch {
@@ -131,7 +133,7 @@ internal class LiveRoutes(
                 if (result != null) {
                     routePeers = result
                     val current = checkNotNull(latest)
-                    publication.update(current.config, current.peers, result, current.externalRoutes, current.dns)
+                    publication.update(current.config, current.peers, result, current.externalRoutes, current.dns, current.exitNodeState)
                     return@launch
                 }
                 delay(1000)

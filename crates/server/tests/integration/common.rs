@@ -56,17 +56,17 @@ pub fn add_device(state: &AppState, owner: i64, name: &str, host: u16, os: &str)
     let encoded = codec::encode_key(&x25519_dalek::x25519(secret, x25519_dalek::X25519_BASEPOINT_BYTES));
     let id = state.db.create_device(owner, name, &encoded, ip(host)).unwrap();
     if !os.is_empty() {
-        state.db.device_report(id, name, os, "0.4.0", None, None, false).unwrap();
+        state.db.device_report(id, name, os, "0.4.0", None, None, false, false).unwrap();
     }
     id
 }
 
 pub fn edit_dev(state: &AppState, id: i64, name: Option<&str>, enabled: Option<bool>) {
-    state.db.edit_device(id, name, None, enabled, None, None).unwrap();
+    state.db.edit_device(id, name, None, enabled, None, None, None).unwrap();
 }
 
 pub fn set_groups(state: &AppState, id: i64, user: i64, groups: &[i64]) {
-    state.db.edit_device(id, None, None, None, Some((user, groups)), None).unwrap();
+    state.db.edit_device(id, None, None, None, None, Some((user, groups)), None).unwrap();
 }
 
 #[derive(Clone)]

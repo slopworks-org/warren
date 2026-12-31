@@ -53,6 +53,9 @@ type engine struct {
 	peers            map[uint32]*lanPeer
 	lease            time.Duration
 	lanConfig        string
+	hubCIDRs         []netip.Prefix
+	exitGW           uint32
+	exitSelected     bool
 	shutdown         chan struct{}
 	work             sync.WaitGroup
 	metrics          engineMetrics
@@ -161,6 +164,32 @@ func (e *engine) setForwarding(enabled bool) {
 	}
 }
 
+func (e *engine) setExit(gw uint32, selected bool) {
+	e.mu.Lock()
+	prevSelected, prevGW := e.exitSelected, e.exitGW
+	if !selected {
+		e.exitSelected, e.exitGW = false, 0
+	} else {
+		e.exitSelected, e.exitGW = true, gw
+	}
+	nextSelected, nextGW := e.exitSelected, e.exitGW
+	e.mu.Unlock()
+	if prevSelected != nextSelected || prevGW != nextGW {
+		diagLogf("I", "engine", "exit changed selected=%t->%t gw=%s->%s",
+			prevSelected, nextSelected, formatIPv4(prevGW), formatIPv4(nextGW))
+	}
+}
+
+func (e *engine) setHubCIDRs(cidrs []netip.Prefix) {
+	e.mu.Lock()
+	e.hubCIDRs = slices.Clone(cidrs)
+	e.mu.Unlock()
+}
+
+func (e *engine) isHubOverlay(ip uint32) bool {
+	return ip == e.control || containsIPv4Prefix(e.hubCIDRs, ip)
+}
+
 func (e *engine) lookupSubnet(ip uint32) (uint32, bool) {
 	for _, r := range e.subnets {
 		if ip&r.mask == r.net {
@@ -199,10 +228,15 @@ func mergeSubnets(old, next []subnetRoute) []subnetRoute {
 }
 
 func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error) {
+	return parseSubnetRoutesWithExit(uapi, pins, 0)
+}
+
+func parseSubnetRoutesWithExit(uapi string, pins map[uint32]bool, exitGW uint32) ([]subnetRoute, error) {
 	var routes []subnetRoute
 	var hasGW bool
 	var gwIP uint32
 	var pending []netip.Prefix
+	var exitDefaultSeen bool
 
 	flush := func() error {
 		if !hasGW || !pins[gwIP] {
@@ -216,6 +250,13 @@ func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error)
 			addr := binary.BigEndian.Uint32(raw[:])
 			if bits == 32 && addr == gwIP {
 				continue
+			}
+			if bits == 0 && addr == 0 {
+				if exitGW != 0 && gwIP == exitGW && !exitDefaultSeen {
+					exitDefaultSeen = true
+					continue
+				}
+				return errors.New("unexpected default route on non-exit peer")
 			}
 			if bits < 8 || bits > 32 {
 				return errors.New("invalid subnet prefix length")
@@ -259,8 +300,10 @@ func parseSubnetRoutes(uapi string, pins map[uint32]bool) ([]subnetRoute, error)
 
 func (e *engine) receiveHub(packet []byte) bool {
 	e.mu.Lock()
-	_, isPinned := e.pinnedGateway(ipv4(packet, 12))
-	allowed := !isPinned && ipv4(packet, 16) == e.local &&
+	src := ipv4(packet, 12)
+	_, isPinned := e.pinnedGateway(src)
+	overlayOK := !e.exitSelected || e.isHubOverlay(src)
+	allowed := !isPinned && overlayOK && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
 	e.mu.Unlock()
 	if !allowed {
@@ -274,8 +317,10 @@ func (e *engine) receiveHub(packet []byte) bool {
 
 func (e *engine) transmitHub(packet []byte) bool {
 	e.mu.Lock()
-	_, isPinned := e.pinnedGateway(ipv4(packet, 16))
-	allowed := !isPinned && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
+	dst := ipv4(packet, 16)
+	_, isPinned := e.pinnedGateway(dst)
+	overlayOK := !e.exitSelected || e.isHubOverlay(dst)
+	allowed := !isPinned && overlayOK && (e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort))
 	e.mu.Unlock()
 	if allowed {
 		e.metrics.hubTxPkts.Add(1)
@@ -327,7 +372,10 @@ func (e *engine) close() {
 	diagLogf("I", "engine", "closed")
 }
 
-func (e *engine) isTunnelDest(hubCIDRs, externalCIDRs []netip.Prefix, dstIP uint32) bool {
+func (e *engine) isTunnelDest(hubCIDRs, externalCIDRs []netip.Prefix, dstIP uint32, exitMode bool) bool {
+	if exitMode {
+		return true
+	}
 	e.mu.Lock()
 	_, isPinned := e.pinnedGateway(dstIP)
 	tunnel := isPinned || e.peers[dstIP] != nil
@@ -354,11 +402,67 @@ func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packe
 		e.lanPort.enqueue(packet)
 		return true
 	}
+	if e.isHubOverlay(dstIP) {
+		if !e.forwarding {
+			return false
+		}
+		e.hubPort.enqueue(packet)
+		return true
+	}
+	if e.exitSelected {
+		if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
+			e.lanPort.enqueue(packet)
+			return true
+		}
+		e.metrics.exitDrop.Add(1)
+		return false
+	}
 	if !e.forwarding {
 		return false
 	}
 	e.hubPort.enqueue(packet)
 	return true
+}
+
+// Synthetic router address outside probePrefix (fd77:6172:7265:6e00::/96) used
+// as source when rejecting IPv6 packets in IPv4-only exit-node mode.
+var exitIPv6RouterAddr = [16]byte{0xfd, 0x77, 0x61, 0x72, 0x72, 0x65, 0x6e, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 1}
+
+func isZero16(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// buildICMPv6AdminProhibited constructs an RFC 4443 ICMPv6 Destination
+// Unreachable (Type 1, Code 1) reply so dual-stack apps immediately fall back
+// to IPv4 when exit mode blackholes IPv6.
+func buildICMPv6AdminProhibited(orig []byte) []byte {
+	if len(orig) < 40 || orig[0]>>4 != 6 {
+		return nil
+	}
+	if orig[24] == 0xff || orig[8] == 0xff || isZero16(orig[8:24]) {
+		return nil
+	}
+	if orig[6] == 58 && len(orig) >= 41 && orig[40] < 128 {
+		return nil
+	}
+	const maxQuoted = 1280 - 40 - 8
+	quotedLen := min(len(orig), maxQuoted)
+	icmpLen := 8 + quotedLen
+	pkt := make([]byte, 40+icmpLen)
+	pkt[0], pkt[6], pkt[7] = 0x60, 58, 64
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(icmpLen))
+	copy(pkt[8:24], exitIPv6RouterAddr[:])
+	copy(pkt[24:40], orig[8:24])
+	pkt[40] = 1 // Destination Unreachable
+	pkt[41] = 1 // Administratively Prohibited
+	copy(pkt[48:], orig[:quotedLen])
+	binary.BigEndian.PutUint16(pkt[42:44], rfc1071(uint32(icmpLen)+58, pkt[8:]))
+	return pkt
 }
 
 func (e *engine) dispatch(slot *tunSlot) {
@@ -378,20 +482,54 @@ func (e *engine) dispatch(slot *tunSlot) {
 			}
 			return
 		}
-		if n != 1 || ipv4(buf[:sizes[0]], 12) != e.local {
+		if n != 1 || sizes[0] < 20 {
+			e.metrics.tunDropSrc.Add(1)
+			continue
+		}
+		raw := buf[:sizes[0]]
+		if raw[0]>>4 == 6 {
+			e.mu.Lock()
+			exitSelected := e.exitSelected
+			e.mu.Unlock()
+			if exitSelected {
+				e.metrics.tunRxPkts.Add(1)
+				e.metrics.tunRxBytes.Add(uint64(len(raw)))
+				e.metrics.exitDrop.Add(1)
+				if reply := buildICMPv6AdminProhibited(raw); reply != nil {
+					out := make([]byte, dnsTunWriteOffset+len(reply))
+					copy(out[dnsTunWriteOffset:], reply)
+					_, _ = e.writeTun([][]byte{out}, dnsTunWriteOffset)
+				}
+				continue
+			}
+			e.metrics.tunDropSrc.Add(1)
+			continue
+		}
+		if ipv4(raw, 12) != e.local {
 			e.metrics.tunDropSrc.Add(1)
 			continue
 		}
 		e.metrics.tunRxPkts.Add(1)
-		e.metrics.tunRxBytes.Add(uint64(sizes[0]))
-		packet := append([]byte(nil), buf[:sizes[0]]...)
+		e.metrics.tunRxBytes.Add(uint64(len(raw)))
+		packet := append([]byte(nil), raw...)
 		if e.dns.intercept(packet) {
 			continue
 		}
 		e.mu.Lock()
 		dst := ipv4(packet, 16)
-		if _, isPinned := e.pinnedGateway(dst); isPinned || e.direct(dst, e.elapsed()) {
+		now := e.elapsed()
+		if _, isPinned := e.pinnedGateway(dst); isPinned || e.direct(dst, now) {
 			e.lanPort.enqueue(packet)
+		} else if e.isHubOverlay(dst) {
+			if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
+				e.hubPort.enqueue(packet)
+			}
+		} else if e.exitSelected {
+			if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
+				e.lanPort.enqueue(packet)
+			} else {
+				e.metrics.exitDrop.Add(1)
+			}
 		} else if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
 			e.hubPort.enqueue(packet)
 		}
@@ -432,6 +570,21 @@ func (e *engine) transmitLAN(packet []byte) bool {
 			e.metrics.lanTxBytes.Add(uint64(len(packet)))
 			return true
 		}
+		if e.exitSelected && !e.isHubOverlay(dst) {
+			if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
+				e.metrics.lanTxPkts.Add(1)
+				e.metrics.lanTxBytes.Add(uint64(len(packet)))
+				e.metrics.exitTxPkts.Add(1)
+				return true
+			}
+			e.metrics.lanTxDrop.Add(1)
+			e.metrics.exitDrop.Add(1)
+			return false
+		}
+		if len(e.hubCIDRs) > 0 && !e.isHubOverlay(dst) {
+			e.metrics.lanTxDrop.Add(1)
+			return false
+		}
 		// The packet may have waited in the queue across suspend or revocation.
 		if e.forwarding {
 			e.metrics.lanTxFallback.Add(1)
@@ -462,6 +615,15 @@ func (e *engine) receiveLAN(packet []byte) bool {
 			e.mu.Unlock()
 			e.metrics.lanRxPkts.Add(1)
 			e.metrics.lanRxBytes.Add(uint64(len(packet)))
+			return !e.dns.consumeTunnelReply(packet)
+		}
+		_, inSubnet := e.lookupSubnet(src)
+		if e.exitSelected && e.exitGW != 0 && e.peers[e.exitGW] != nil &&
+			!e.isHubOverlay(src) && src != e.local && src != e.control && !inSubnet && !e.pinned[src] {
+			e.mu.Unlock()
+			e.metrics.lanRxPkts.Add(1)
+			e.metrics.lanRxBytes.Add(uint64(len(packet)))
+			e.metrics.exitRxPkts.Add(1)
 			return !e.dns.consumeTunnelReply(packet)
 		}
 	}
@@ -539,7 +701,11 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	pins, err := e.relay.configure(relay, config)
 	var subnets []subnetRoute
 	if err == nil {
-		subnets, err = parseSubnetRoutes(config, pins)
+		exitGW := uint32(0)
+		if e.exitSelected {
+			exitGW = e.exitGW
+		}
+		subnets, err = parseSubnetRoutesWithExit(config, pins, exitGW)
 	}
 	if err != nil {
 		e.forwarding, e.lease = false, 0

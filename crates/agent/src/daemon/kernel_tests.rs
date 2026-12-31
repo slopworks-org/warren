@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::sync::Mutex;
 use std::{fs, thread};
-use warren_proto::{PeerConfig, RelayConfig, SubnetRoute, UpdateChannel::Release, codec};
+use warren_proto::{ExitNode, PeerConfig, RelayConfig, SubnetRoute, UpdateChannel::Release, codec};
 use warren_wgctl as wg;
 
 pub(crate) static NETWORK: Mutex<()> = Mutex::new(());
@@ -206,7 +206,7 @@ impl Fixture {
         let (listener, policy, proxy) = (&self.control, &self.policy, &self.proxy);
         let (lease, config) = thread::scope(|s| {
             s.spawn(|| reply(listener, status, body, || f(policy, proxy)));
-            poll(&policy.desired, 0, Release, None, policy.routing.gateway, proxy).unwrap()
+            poll(&policy.desired, 0, Release, None, policy.routing.gateway, policy.routing.exit_node, proxy).unwrap()
         });
         self.accept(config, lease);
         lease
@@ -695,7 +695,9 @@ fn multi_gateway_subnet_routes_opt_out_and_local_conflict_reconcile_in_kernel() 
         gateway: false,
         accept_routes: false,
         manage_firewall: false,
-        fwmark: 0
+        fwmark: 0,
+        exit_node: false,
+        use_exit: None,
     }));
     f.apply();
     let routes = wg::routes(&f.mesh).unwrap();
@@ -724,7 +726,9 @@ fn gateway_forwarding_nftables_and_fwmark_lifecycle() {
         gateway: true,
         accept_routes: true,
         manage_firewall: true,
-        fwmark: 0
+        fwmark: 0,
+        exit_node: false,
+        use_exit: None,
     }));
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
     assert!(f.intact() && has_gw_table());
@@ -751,7 +755,9 @@ fn gateway_forwarding_nftables_and_fwmark_lifecycle() {
         gateway: false,
         accept_routes: true,
         manage_firewall: true,
-        fwmark: 0
+        fwmark: 0,
+        exit_node: false,
+        use_exit: None,
     }));
     f.apply();
     assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "0");
@@ -762,7 +768,9 @@ fn gateway_forwarding_nftables_and_fwmark_lifecycle() {
         gateway: true,
         accept_routes: false,
         manage_firewall: false,
-        fwmark: 0x0020_0000
+        fwmark: 0x0020_0000,
+        exit_node: false,
+        use_exit: None,
     }));
     f.accept(Some(f.live.clone()), Lease::from_poll_start());
     assert!(f.intact() && wg::get_device(&f.mesh).unwrap().fwmark == 0x0020_0000 && !has_gw_table());
@@ -777,10 +785,112 @@ fn gateway_forwarding_nftables_and_fwmark_lifecycle() {
         gateway: true,
         accept_routes: false,
         manage_firewall: false,
-        fwmark: 0
+        fwmark: 0,
+        exit_node: false,
+        use_exit: None,
     }));
     f.apply();
     assert!(wg::get_device(&f.mesh).unwrap().fwmark == 0 && f.intact() && !has_gw_table());
+
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", orig_ip_forward);
+}
+
+#[test]
+#[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
+fn exit_node_policy_routing_fail_closed_and_gateway_exit_nftables() {
+    let _guard = NETWORK.lock().unwrap();
+    let orig_ip_forward = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap();
+    let mut f = Fixture::new();
+
+    // 1. Client exit-node mode: active -> fail-closed -> off.
+    f.live.exit_nodes = vec![ExitNode { overlay_ip: REMOTE, name: "home-exit".into() }];
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: false,
+        accept_routes: true,
+        manage_firewall: true,
+        fwmark: 0,
+        exit_node: false,
+        use_exit: Some("home-exit".into()),
+    }));
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert!(f.intact());
+    assert_eq!(wg::get_device(&f.mesh).unwrap().fwmark, wg::DEFAULT_EXIT_FWMARK);
+    let exit_peer = e2ee_peers(&f.mesh).into_iter().find(|p| p.public_key == public_key(&[3; 32])).unwrap();
+    assert!(exit_peer.allowed_ips.contains(&"0.0.0.0/0".parse().unwrap()));
+    assert!(wg::exit_routing_intact(
+        wg::ExitRouteTarget::Interface { iface: &f.mesh, source: LOCAL },
+        wg::DEFAULT_EXIT_FWMARK
+    ));
+
+    // Tampering with IPv6 leak-block route or IPv6 FIB rule fails exit_routing_intact and heals on reconcile.
+    if Command::new("ip")
+        .args(["-6", "route", "show", "table", "51820"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("unreachable"))
+    {
+        ip(&["-6", "route", "del", "unreachable", "default", "table", "51820"]);
+        assert!(!wg::exit_routing_intact(
+            wg::ExitRouteTarget::Interface { iface: &f.mesh, source: LOCAL },
+            wg::DEFAULT_EXIT_FWMARK
+        ));
+        assert!(!f.intact());
+        f.accept(None, Lease::from_poll_start());
+        assert!(f.intact());
+
+        ip(&["-6", "rule", "del", "pref", "5210"]);
+        assert!(!wg::exit_routing_intact(
+            wg::ExitRouteTarget::Interface { iface: &f.mesh, source: LOCAL },
+            wg::DEFAULT_EXIT_FWMARK
+        ));
+        assert!(!f.intact());
+        f.accept(None, Lease::from_poll_start());
+        assert!(f.intact());
+    }
+
+    // Removing the exit node from server config transitions to fail-closed (RTN_UNREACHABLE in table 51820).
+    f.live.version += 1;
+    f.live.exit_nodes.clear();
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert!(f.intact());
+    assert!(wg::exit_routing_intact(wg::ExitRouteTarget::FailClosed, wg::DEFAULT_EXIT_FWMARK));
+    let peer_after = e2ee_peers(&f.mesh).into_iter().find(|p| p.public_key == public_key(&[3; 32])).unwrap();
+    assert!(!peer_after.allowed_ips.contains(&"0.0.0.0/0".parse().unwrap()));
+
+    // Clearing use_exit removes policy rules and table 51820 routes and restores fwmark=0.
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: false,
+        accept_routes: true,
+        manage_firewall: true,
+        fwmark: 0,
+        exit_node: false,
+        use_exit: None,
+    }));
+    f.apply();
+    assert!(f.intact() && wg::get_device(&f.mesh).unwrap().fwmark == 0);
+    assert!(!wg::exit_routing_intact(wg::ExitRouteTarget::FailClosed, wg::DEFAULT_EXIT_FWMARK));
+
+    // 2. Gateway exit-node mode (exit_node=true + exit_self=true) installs MSS clamping + internet NAT.
+    f.live.version += 1;
+    f.live.exit_self = true;
+    assert!(f.policy.set_routing(RoutingPolicy {
+        gateway: false,
+        accept_routes: true,
+        manage_firewall: true,
+        fwmark: 0,
+        exit_node: true,
+        use_exit: None,
+    }));
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert!(f.intact() && has_gw_table());
+    let tbl = Command::new("nft").args(["list", "table", "inet", "warren_gw"]).output().unwrap();
+    let tbl_text = String::from_utf8_lossy(&tbl.stdout);
+    assert!(tbl.status.success() && tbl_text.contains("maxseg") && tbl_text.contains("masquerade"));
+
+    // Disabling exit_self tears down the exit nftables rules cleanly.
+    f.live.version += 1;
+    f.live.exit_self = false;
+    f.accept(Some(f.live.clone()), Lease::from_poll_start());
+    assert!(f.intact() && !has_gw_table());
 
     let _ = fs::write("/proc/sys/net/ipv4/ip_forward", orig_ip_forward);
 }

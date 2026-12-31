@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS devices (
     name TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE, address TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, hostname TEXT NOT NULL DEFAULT '',
     os TEXT NOT NULL DEFAULT '', agent_version TEXT NOT NULL DEFAULT '', last_seen_at INTEGER,
-    gateway_enabled INTEGER NOT NULL DEFAULT 0, dns_name TEXT NOT NULL DEFAULT '');
+    gateway_enabled INTEGER NOT NULL DEFAULT 0, dns_name TEXT NOT NULL DEFAULT '',
+    exit_node_enabled INTEGER NOT NULL DEFAULT 0, exit_node_approved INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS dns_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL UNIQUE, nameservers TEXT NOT NULL,
     label TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
@@ -239,6 +240,7 @@ pub enum DeviceKind {
 
 /// A device (node) of the network.
 #[derive(Clone, Debug, Serialize)]
+#[expect(clippy::struct_excessive_bools, reason = "device row mirrors independent database boolean flags")]
 pub struct Device {
     /// Row id.
     pub id: i64,
@@ -277,6 +279,10 @@ pub struct Device {
     pub gateway_enabled: bool,
     /// Unique RFC-1123 DNS hostname label for internal device naming.
     pub dns_name: String,
+    /// Whether this device has opted in locally to advertise itself as an exit node.
+    pub exit_node_enabled: bool,
+    /// Whether an administrator or owner has approved this device to act as an exit node.
+    pub exit_node_approved: bool,
 }
 
 /// Whether a device reporting `os` is eligible to act as a subnet gateway.
@@ -458,6 +464,9 @@ pub struct Settings {
     pub token_ttl_minutes: u32,
     /// Internal DNS domain for device hostnames; empty disables internal naming.
     pub dns_domain: String,
+    /// Optional upstream IPv4 DNS resolvers pushed to clients when using an exit node.
+    /// Empty means clients fall back to [`warren_proto::DEFAULT_EXIT_DNS`].
+    pub exit_dns: Vec<String>,
 }
 
 impl Default for Settings {
@@ -468,6 +477,7 @@ impl Default for Settings {
             session_ttl_hours: 168,
             token_ttl_minutes: 60,
             dns_domain: DEFAULT_DNS_DOMAIN.to_string(),
+            exit_dns: Vec::new(),
         }
     }
 }
@@ -492,6 +502,7 @@ const SESSION_COLS: &str = "id, user_id, csrf, mfa_passed, created_at, expires_a
 
 const DEVICE_SELECT: &str = "SELECT d.id, d.user_id, d.name, d.public_key, d.address, d.kind, d.enabled, d.created_at, \
      d.hostname, d.os, d.agent_version, d.last_seen_at, d.gateway_enabled, d.dns_name, \
+     d.exit_node_enabled, d.exit_node_approved, \
      u.allowed, u.target, u.generation, u.channel \
      FROM devices d LEFT JOIN device_updates u ON u.device_id = d.id";
 
@@ -517,10 +528,12 @@ fn device_row(r: &Row<'_>) -> DbResult<Device> {
         last_seen_at: r.get(11)?,
         gateway_enabled: r.get(12)?,
         dns_name: r.get(13)?,
-        remote_updates: r.get(14)?,
-        update_target: r.get(15)?,
-        update_generation: r.get(16)?,
-        update_channel: r.get::<_, Option<String>>(17)?.as_deref().and_then(UpdateChannel::parse).unwrap_or_default(),
+        exit_node_enabled: r.get(14)?,
+        exit_node_approved: r.get(15)?,
+        remote_updates: r.get(16)?,
+        update_target: r.get(17)?,
+        update_generation: r.get(18)?,
+        update_channel: r.get::<_, Option<String>>(19)?.as_deref().and_then(UpdateChannel::parse).unwrap_or_default(),
     })
 }
 
@@ -861,6 +874,8 @@ impl Db {
             ("reg_tokens", "group_ids", "TEXT"),
             ("devices", "gateway_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("devices", "dns_name", "TEXT NOT NULL DEFAULT ''"),
+            ("devices", "exit_node_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("devices", "exit_node_approved", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -1220,18 +1235,21 @@ impl Db {
     }
 
     /// Atomically updates any combination of a device's name, DNS label, enabled state,
-    /// and group memberships.
+    /// exit-node approval, and group memberships.
     ///
     /// # Errors
-    /// [`DbError::Invalid`] on invalid DNS label, unknown group, or enabling a legacy manual device;
+    /// [`DbError::Invalid`] on invalid DNS label, unknown group, enabling a legacy manual device,
+    /// or approving an ineligible device as an exit node;
     /// [`DbError::DnsNameConflict`] if another device already uses `dns_name`;
     /// [`DbError::RouteOverlap`] or [`DbError::OverlayConflict`] if enabling conflicts with active routes or `overlay`.
+    #[expect(clippy::too_many_arguments, reason = "atomic device update across independent optional fields")]
     pub fn edit_device(
         &self,
         id: i64,
         name: Option<&str>,
         dns_name: Option<&str>,
         enabled: Option<bool>,
+        exit_node_approved: Option<bool>,
         groups: Option<(i64, &[i64])>,
         overlay: Option<Ipv4Cidr>,
     ) -> DbResult<()> {
@@ -1267,6 +1285,19 @@ impl Db {
                         other => other,
                     }
                 })?;
+            }
+            if let Some(approved) = exit_node_approved {
+                if approved {
+                    let row: Option<(String, String)> = tx
+                        .query_row("SELECT kind, os FROM devices WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    if let Some((kind, os)) = row
+                        && (kind != "agent" || !is_gateway_eligible_os(&os))
+                    {
+                        return Err(DbError::Invalid("Only Linux and OpenWrt devices can act as exit nodes."));
+                    }
+                }
+                tx.execute("UPDATE devices SET exit_node_approved = ?1 WHERE id = ?2", params![approved, id])?;
             }
             if let Some(e) = enabled {
                 if e {
@@ -1315,8 +1346,8 @@ impl Db {
 
     /// Records what the agent reports about itself.
     ///
-    /// Returns `true` when the device's `gateway_enabled` state or gateway OS
-    /// eligibility changed.
+    /// Returns `true` when the device's `gateway_enabled`, `exit_node_enabled`,
+    /// or gateway OS eligibility changed.
     ///
     /// # Errors
     /// On database failure.
@@ -1330,18 +1361,24 @@ impl Db {
         remote_updates: Option<(bool, Option<&str>)>,
         update_channel: Option<UpdateChannel>,
         gateway_enabled: bool,
+        exit_node_enabled: bool,
     ) -> DbResult<bool> {
         self.transaction(|tx| {
-            let previous: Option<(String, bool)> = tx
-                .query_row("SELECT os, gateway_enabled FROM devices WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            let previous: Option<(String, bool, bool)> = tx
+                .query_row("SELECT os, gateway_enabled, exit_node_enabled FROM devices WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .optional()?;
-            let Some((previous_os, previous_gateway)) = previous else {
+            let Some((previous_os, previous_gateway, previous_exit_node)) = previous else {
                 return Ok(false);
             };
-            let gateway_enabled = gateway_enabled && is_gateway_eligible_os(os);
+            let eligible = is_gateway_eligible_os(os);
+            let gateway_enabled = gateway_enabled && eligible;
+            let exit_node_enabled = exit_node_enabled && eligible;
             tx.execute(
-                "UPDATE devices SET hostname = ?1, os = ?2, agent_version = ?3, last_seen_at = ?4, gateway_enabled = ?5 WHERE id = ?6",
-                params![hostname, os, version, now(), gateway_enabled, id],
+                "UPDATE devices SET hostname = ?1, os = ?2, agent_version = ?3, last_seen_at = ?4, \
+                 gateway_enabled = ?5, exit_node_enabled = ?6 WHERE id = ?7",
+                params![hostname, os, version, now(), gateway_enabled, exit_node_enabled, id],
             )?;
             if let Some((allowed, generation)) = remote_updates {
                 let channel = update_channel.unwrap_or_default();
@@ -1362,7 +1399,8 @@ impl Db {
                 tx.execute("DELETE FROM device_updates WHERE device_id = ?1", [id])?;
             }
             Ok(previous_gateway != gateway_enabled
-                || is_gateway_eligible_os(&previous_os) != is_gateway_eligible_os(os))
+                || previous_exit_node != exit_node_enabled
+                || is_gateway_eligible_os(&previous_os) != eligible)
         })
     }
 
@@ -1387,6 +1425,31 @@ impl Db {
                 return Ok(false);
             }
             tx.execute("UPDATE devices SET gateway_enabled = ?1 WHERE id = ?2", params![gateway_enabled, id])?;
+            Ok(true)
+        })
+    }
+
+    /// Updates only the device's local exit-node opt-in state.
+    ///
+    /// Returns `true` when the stored value changed.
+    ///
+    /// # Errors
+    /// On database failure.
+    pub fn set_device_exit_node_enabled(&self, id: i64, exit_node_enabled: bool) -> DbResult<bool> {
+        self.transaction(|tx| {
+            let previous: Option<(String, bool)> = tx
+                .query_row("SELECT os, exit_node_enabled FROM devices WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let Some((os, previous)) = previous else {
+                return Ok(false);
+            };
+            let exit_node_enabled = exit_node_enabled && is_gateway_eligible_os(&os);
+            if previous == exit_node_enabled {
+                return Ok(false);
+            }
+            tx.execute("UPDATE devices SET exit_node_enabled = ?1 WHERE id = ?2", params![exit_node_enabled, id])?;
             Ok(true)
         })
     }
@@ -2120,7 +2183,7 @@ impl Db {
     /// Replaces the settings and returns the normalized stored value.
     ///
     /// # Errors
-    /// [`DbError::Invalid`] if `dns_domain` is non-empty and invalid,
+    /// [`DbError::Invalid`] if `dns_domain` is non-empty and invalid or `exit_dns` contains invalid/too many IPs,
     /// [`DbError::DnsDomainConflict`] if `dns_domain` conflicts with a split DNS rule,
     /// or on database failure.
     pub fn set_settings(&self, s: &Settings) -> DbResult<Settings> {
@@ -2133,6 +2196,24 @@ impl Db {
                 "internal DNS domain must have at least two valid DNS labels (e.g. warren.internal)",
             ))?
         };
+        let mut seen_exit_dns = BTreeSet::new();
+        let mut clean_exit_dns = Vec::new();
+        for raw in &normalized.exit_dns {
+            let ip: Ipv4Addr = raw
+                .trim()
+                .parse()
+                .map_err(|_| DbError::Invalid("exit DNS servers must be valid non-reserved IPv4 addresses"))?;
+            if !is_valid_nameserver_ip(ip) {
+                return Err(DbError::Invalid("exit DNS servers must be valid non-reserved IPv4 addresses"));
+            }
+            if seen_exit_dns.insert(ip) {
+                if clean_exit_dns.len() >= MAX_DNS_NAMESERVERS {
+                    return Err(DbError::Invalid("specify at most 4 IPv4 exit DNS servers"));
+                }
+                clean_exit_dns.push(ip.to_string());
+            }
+        }
+        normalized.exit_dns = clean_exit_dns;
         let json = serde_json::to_string(&normalized).map_err(|_| DbError::Corrupt("settings"))?;
         self.immediate_transaction(|tx| {
             if !normalized.dns_domain.is_empty() {
@@ -2254,7 +2335,7 @@ mod tests {
     fn migrating_existing_update_requests_preserves_release_consent() {
         let (db, user) = db_with_user();
         let id = db.create_device(user.id, "router", "key", ip(2)).unwrap();
-        db.device_report(id, "router", "linux", "0.3.0", Some((true, Some("epoch:1"))), None, false).unwrap();
+        db.device_report(id, "router", "linux", "0.3.0", Some((true, Some("epoch:1"))), None, false, false).unwrap();
         db.request_agent_update(&db.device(id).unwrap().unwrap(), "0.4.0").unwrap();
         db.c().execute("ALTER TABLE device_updates DROP COLUMN channel", []).unwrap();
         let db = reopen(reopen(db));
@@ -2410,7 +2491,10 @@ mod tests {
         assert_eq!((agent.enabled, agent.kind), (true, DeviceKind::Agent));
         let manual = db.device(manual_id).unwrap().unwrap();
         assert_eq!((manual.enabled, manual.kind), (false, DeviceKind::Manual));
-        assert!(matches!(db.edit_device(manual_id, None, None, Some(true), None, None), Err(DbError::Invalid(_))));
+        assert!(matches!(
+            db.edit_device(manual_id, None, None, Some(true), None, None, None),
+            Err(DbError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -2450,10 +2534,13 @@ mod tests {
 
         let a = db.create_device(u.id, "A", "k1", ip(2)).unwrap();
         let b = db.create_device(u.id, "B", "k2", ip(3)).unwrap();
-        db.edit_device(b, None, None, None, Some((u.id, &[])), None).unwrap();
+        db.edit_device(b, None, None, None, None, Some((u.id, &[])), None).unwrap();
         let m = db.device_group_members().unwrap();
         assert!(m.contains(&(def.id, a)) && !m.contains(&(def.id, b)));
-        assert!(matches!(db.edit_device(b, None, None, None, Some((u.id, &[999])), None), Err(DbError::Invalid(_))));
+        assert!(matches!(
+            db.edit_device(b, None, None, None, None, Some((u.id, &[999])), None),
+            Err(DbError::Invalid(_))
+        ));
 
         db.c().execute("DELETE FROM device_groups WHERE id = ?1", [def.id]).unwrap();
         let db = reopen(db);
@@ -2473,10 +2560,10 @@ mod tests {
         db.c().execute("ALTER TABLE devices DROP COLUMN gateway_enabled", []).unwrap();
         let db = reopen(reopen(db));
         assert!(!db.device(dev).unwrap().unwrap().gateway_enabled);
-        assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true).unwrap());
-        assert!(!db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true).unwrap());
+        assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true, false).unwrap());
+        assert!(!db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, true, false).unwrap());
         assert!(db.device(dev).unwrap().unwrap().gateway_enabled);
-        assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, false).unwrap());
+        assert!(db.device_report(dev, "gw", "linux-x86_64", "0.4.0", None, None, false, false).unwrap());
         assert!(!db.device(dev).unwrap().unwrap().gateway_enabled);
     }
 
@@ -2519,17 +2606,17 @@ mod tests {
         db.update_device_route(gw1, r_lo.id, Some("Old Office"), Some(false), overlay).unwrap();
         assert!(db.update_device_route(gw2, staged.id, None, Some(true), overlay).unwrap().unwrap().enabled);
 
-        db.edit_device(gw2, None, None, Some(false), None, Some(overlay)).unwrap();
+        db.edit_device(gw2, None, None, Some(false), None, None, Some(overlay)).unwrap();
         db.update_device_route(gw1, r_lo.id, None, Some(true), overlay).unwrap();
         assert!(matches!(
-            db.edit_device(gw2, None, None, Some(true), None, Some(overlay)),
+            db.edit_device(gw2, None, None, Some(true), None, None, Some(overlay)),
             Err(DbError::RouteOverlap { device_id, .. }) if device_id == gw1
         ));
 
         let new_overlay = Ipv4Cidr::parse_cidr("192.168.10.0/24").unwrap();
-        db.edit_device(gw1, None, None, Some(false), None, Some(overlay)).unwrap();
+        db.edit_device(gw1, None, None, Some(false), None, None, Some(overlay)).unwrap();
         assert!(matches!(
-            db.edit_device(gw1, None, None, Some(true), None, Some(new_overlay)),
+            db.edit_device(gw1, None, None, Some(true), None, None, Some(new_overlay)),
             Err(DbError::OverlayConflict)
         ));
 
@@ -2584,9 +2671,12 @@ mod tests {
         let db = reopen(reopen(db));
         assert_eq!(names(&db), ["laptop", "laptop-2", "device"]);
 
-        assert!(matches!(db.edit_device(d2, None, Some("laptop"), None, None, None), Err(DbError::DnsNameConflict)));
-        assert!(matches!(db.edit_device(d2, None, Some("-bad"), None, None, None), Err(DbError::Invalid(_))));
-        db.edit_device(d2, None, Some("Work-Laptop"), None, None, None).unwrap();
+        assert!(matches!(
+            db.edit_device(d2, None, Some("laptop"), None, None, None, None),
+            Err(DbError::DnsNameConflict)
+        ));
+        assert!(matches!(db.edit_device(d2, None, Some("-bad"), None, None, None, None), Err(DbError::Invalid(_))));
+        db.edit_device(d2, None, Some("Work-Laptop"), None, None, None, None).unwrap();
         assert_eq!(db.device(d2).unwrap().unwrap().dns_name, "work-laptop");
     }
 
@@ -2642,5 +2732,65 @@ mod tests {
             ("beta.local", "Beta", true, &vec![ns2])
         );
         assert!(db.delete_dns_rule(r1.id).unwrap() && !db.delete_dns_rule(r1.id).unwrap());
+    }
+
+    #[test]
+    fn migrating_exit_node_columns_and_settings_exit_dns() {
+        let (db, u) = db_with_user();
+        let dev = db.create_device(u.id, "exit-gw", "k-exit", ip(2)).unwrap();
+        db.c()
+            .execute_batch("ALTER TABLE devices DROP COLUMN exit_node_enabled; ALTER TABLE devices DROP COLUMN exit_node_approved;")
+            .unwrap();
+        let db = reopen(reopen(db));
+        let d = db.device(dev).unwrap().unwrap();
+        assert_eq!((d.exit_node_enabled, d.exit_node_approved), (false, false));
+
+        // Local opt-in & admin approval work independently of gateway_enabled.
+        assert!(db.device_report(dev, "exit-gw", "linux-x86_64", "0.5.0", None, None, false, true).unwrap());
+        assert!(!db.device_report(dev, "exit-gw", "linux-x86_64", "0.5.0", None, None, false, true).unwrap());
+        db.edit_device(dev, None, None, None, Some(true), None, None).unwrap();
+        let d = db.device(dev).unwrap().unwrap();
+        assert_eq!((d.gateway_enabled, d.exit_node_enabled, d.exit_node_approved), (false, true, true));
+
+        assert!(db.set_device_exit_node_enabled(dev, false).unwrap());
+        assert!(!db.set_device_exit_node_enabled(dev, false).unwrap());
+        assert!(!db.device(dev).unwrap().unwrap().exit_node_enabled);
+
+        // Ineligible OS cannot approve exit node or opt in locally.
+        let mac = db.create_device(u.id, "macbook", "k-mac", ip(3)).unwrap();
+        db.device_report(mac, "macbook", "macos-aarch64", "0.5.0", None, None, false, true).unwrap();
+        assert!(!db.device(mac).unwrap().unwrap().exit_node_enabled);
+        assert!(matches!(db.edit_device(mac, None, None, None, Some(true), None, None), Err(DbError::Invalid(_))));
+        assert!(!db.set_device_exit_node_enabled(mac, true).unwrap());
+
+        // Settings exit_dns validation, deduplication, and max 4 enforcement.
+        assert_eq!(db.settings().unwrap().exit_dns, Vec::<String>::new());
+        let saved = db
+            .set_settings(&Settings {
+                exit_dns: vec![" 1.1.1.1 ".into(), "9.9.9.9".into(), "1.1.1.1".into()],
+                ..Settings::default()
+            })
+            .unwrap();
+        assert_eq!(saved.exit_dns, vec!["1.1.1.1", "9.9.9.9"]);
+        assert_eq!(db.settings().unwrap().exit_dns, vec!["1.1.1.1", "9.9.9.9"]);
+
+        for bad in [
+            vec!["127.0.0.1".into()],
+            vec!["0.0.0.0".into()],
+            vec!["169.254.1.1".into()],
+            vec!["224.0.0.1".into()],
+            vec!["240.0.0.1".into()],
+            vec!["1.1.1.1:53".into()],
+            vec!["not-an-ip".into()],
+            vec!["1.1.1.1".into(), "1.0.0.1".into(), "8.8.8.8".into(), "8.8.4.4".into(), "9.9.9.9".into()],
+        ] {
+            assert!(
+                matches!(
+                    db.set_settings(&Settings { exit_dns: bad.clone(), ..Settings::default() }),
+                    Err(DbError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 }

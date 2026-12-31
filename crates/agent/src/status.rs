@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
-use warren_proto::{Ipv4Cidr, Kv, UpdateChannel, codec};
+use warren_proto::{ExitNode, Ipv4Cidr, Kv, UpdateChannel, codec};
 use warren_wgctl as wg;
 
 /// "12s", "5m", "3h", "2d".
@@ -81,7 +81,7 @@ pub fn status(args: &Args, json: bool) -> Result<()> {
         Some(saved) => tunnel_status(&saved),
         None => println!("Device:     not registered"),
     }
-    control_status(&args.paths.status(), routing, dns_policy);
+    control_status(&args.paths.status(), &routing, dns_policy);
     Ok(())
 }
 
@@ -319,11 +319,26 @@ fn render_json(snap: &StatusSnapshot<'_>) -> String {
             j.kv("accept_routes", snap.routing.accept_routes);
             j.kv("manage_firewall", snap.routing.manage_firewall);
             j.kv("fwmark", snap.routing.fwmark);
+            j.kv("exit_node", snap.routing.exit_node);
+            j.kv("use_exit", snap.routing.use_exit.as_deref());
             j.kv("accept_dns", snap.dns_policy.accept_dns);
             j.kv("dns_manage_os", snap.dns_policy.manage_os);
             j.kv("dns_listen", snap.dns_policy.listen.map(|a| a.to_string()));
             j.kv("update_channel", snap.update_channel.to_string());
             j.kv("remote_updates", snap.remote_updates);
+        });
+        j.kv("exit_node_advertise", snap.routing.exit_node);
+        j.kv("exit_node_approved", live_kv.is_some_and(|kv| kv.get("exit_node_approved") == Some("on")));
+        j.kv("exit_node_selected", snap.routing.use_exit.as_deref());
+        j.kv("exit_node_active", live_kv.and_then(|kv| kv.get("exit_node_active")));
+        j.kv("exit_node_active_name", live_kv.and_then(|kv| kv.get("exit_node_active_name")));
+        j.arr_field("available_exit_nodes", |j| {
+            for node in live_kv.into_iter().flat_map(|k| k.get_all("exit_node_available")).filter_map(parse_exit_node) {
+                j.elem_obj(|j| {
+                    j.kv("ip", node.overlay_ip.to_string());
+                    j.kv("name", node.name);
+                });
+            }
         });
         j.arr_field("gateway_routes", |j| {
             for (cidr, label) in
@@ -414,7 +429,94 @@ fn format_external_route_lines(kv: &Kv) -> Vec<String> {
         .collect()
 }
 
-fn format_routing_lines(kv: Option<&Kv>, policy: RoutingPolicy, gateway_supported: bool) -> Vec<String> {
+fn parse_exit_node(line: &str) -> Option<ExitNode> {
+    let (ip_str, name) = line.split_once(' ').map_or((line, ""), |(ip, n)| (ip, n.trim()));
+    Some(ExitNode { overlay_ip: ip_str.parse().ok()?, name: name.to_string() })
+}
+
+/// Returns the list of currently available exit nodes reported by the running daemon.
+pub fn live_exit_nodes(path: &Path) -> Vec<ExitNode> {
+    load_running_status(path)
+        .into_iter()
+        .flat_map(|kv| kv.get_all("exit_node_available").filter_map(parse_exit_node).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Prints exit-node advertise state, selected target, active state, and available exit nodes for `warren exit`.
+pub fn print_exit_status(path: &Path, policy: &RoutingPolicy) {
+    let live = load_running_status(path);
+    if cfg!(target_os = "linux") {
+        let approved = live.as_ref().map(|kv| kv.get("exit_node_approved") == Some("on"));
+        let adv = match (policy.exit_node, approved) {
+            (false, _) => "off",
+            (true, Some(true)) => "on (approved by server)",
+            (true, Some(false)) => "on (awaiting admin approval)",
+            (true, None) => "on (agent not running)",
+        };
+        println!("Advertise exit node:    {adv}");
+    } else {
+        println!("Advertise exit node:    off (Linux and OpenWrt only)");
+    }
+    match &policy.use_exit {
+        None => println!("Selected exit node:     none (direct internet)"),
+        Some(target) => {
+            let active_ip = live.as_ref().and_then(|kv| kv.get("exit_node_active"));
+            let active_name = live.as_ref().and_then(|kv| kv.get("exit_node_active_name"));
+            println!("Selected exit node:     {target}");
+            match (live.is_some(), active_ip, active_name) {
+                (true, Some(ip), Some(name)) => println!("Active exit node:       {name} ({ip})"),
+                (true, Some(ip), None) => println!("Active exit node:       {ip}"),
+                (true, None, _) => println!("Active exit node:       none (unavailable — internet traffic blocked)"),
+                (false, _, _) => println!("Active exit node:       none (agent not running)"),
+            }
+        }
+    }
+    if let Some(kv) = &live {
+        let nodes: Vec<ExitNode> = kv.get_all("exit_node_available").filter_map(parse_exit_node).collect();
+        let active_ip = kv.get("exit_node_active");
+        if nodes.is_empty() {
+            println!("Available exit nodes:   none");
+        } else {
+            println!("Available exit nodes:");
+            for node in nodes {
+                let ip = node.overlay_ip.to_string();
+                let mark = if active_ip == Some(ip.as_str()) { " [active]" } else { "" };
+                if node.name.is_empty() {
+                    println!("  {ip}{mark}");
+                } else {
+                    println!("  {} ({ip}){mark}", node.name);
+                }
+            }
+        }
+    } else {
+        println!("Available exit nodes:   unknown (agent not running)");
+    }
+}
+
+/// Prints available exit nodes from the running daemon for `warren exit list`.
+pub fn print_exit_list(path: &Path, _policy: &RoutingPolicy) {
+    let Some(kv) = load_running_status(path) else {
+        println!("Agent is not running.");
+        return;
+    };
+    let nodes: Vec<ExitNode> = kv.get_all("exit_node_available").filter_map(parse_exit_node).collect();
+    let active_ip = kv.get("exit_node_active");
+    if nodes.is_empty() {
+        println!("No exit nodes available.");
+        return;
+    }
+    for node in nodes {
+        let ip = node.overlay_ip.to_string();
+        let marker = if active_ip == Some(ip.as_str()) { "* " } else { "  " };
+        if node.name.is_empty() {
+            println!("{marker}{ip}");
+        } else {
+            println!("{marker}{:<24} {ip}", node.name);
+        }
+    }
+}
+
+fn format_routing_lines(kv: Option<&Kv>, policy: &RoutingPolicy, gateway_supported: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if gateway_supported {
         let active_gw: Vec<String> = kv
@@ -430,6 +532,29 @@ fn format_routing_lines(kv: Option<&Kv>, policy: RoutingPolicy, gateway_supporte
         } else {
             format!("Gateway:    enabled — serving {}", active_gw.join(", "))
         });
+        if policy.exit_node {
+            let approved = kv.is_some_and(|k| k.get("exit_node_approved") == Some("on"));
+            lines.push(if approved {
+                "Exit node:  advertising (approved)".into()
+            } else {
+                "Exit node:  advertising (pending approval)".into()
+            });
+        }
+    }
+    if let Some(selected) = &policy.use_exit {
+        let active_ip = kv.and_then(|k| k.get("exit_node_active"));
+        let active_name = kv.and_then(|k| k.get("exit_node_active_name"));
+        lines.push(match (active_ip, active_name) {
+            (Some(ip), Some(name)) => format!("Exit route: {name} ({ip}) [active]"),
+            (Some(ip), None) => format!("Exit route: {ip} [active]"),
+            (None, _) => format!("Exit route: {selected} [unavailable — traffic blocked]"),
+        });
+    } else if let Some(kv) = kv {
+        let avail = kv.get_all("exit_node_available").count();
+        if avail > 0 {
+            let noun = if avail == 1 { "node" } else { "nodes" };
+            lines.push(format!("Exit route: direct ({avail} exit {noun} available)"));
+        }
     }
     lines.push(format!("External routes: {}", if policy.accept_routes { "accepting" } else { "opted out locally" }));
     if let Some(kv) = kv {
@@ -460,7 +585,7 @@ fn with_live_status(path: &Path, show: impl FnOnce(&Kv)) {
 }
 
 /// Prints active gateway and external routes from the runtime status file for `warren routes`.
-pub fn print_live_routes(path: &Path, policy: RoutingPolicy) {
+pub fn print_live_routes(path: &Path, policy: &RoutingPolicy) {
     with_live_status(path, |kv| {
         if cfg!(target_os = "linux") && policy.gateway {
             let serving: Vec<_> = kv
@@ -529,7 +654,7 @@ pub fn print_live_dns(path: &Path, policy: DnsPolicy) {
     });
 }
 
-fn control_status(path: &Path, policy: RoutingPolicy, dns_policy: DnsPolicy) {
+fn control_status(path: &Path, policy: &RoutingPolicy, dns_policy: DnsPolicy) {
     let kv = match load_live_status(path) {
         Ok(Some(kv)) => kv,
         other => {
@@ -594,8 +719,9 @@ pub fn down(args: &Args) -> Result<()> {
             crate::state::load_key(&args.paths.key()).map(|key| crate::state::public_key(&key))
         }
     })?;
+    let _ = wg::clear_exit_routing();
     crate::gateway::cleanup_residual();
-    crate::dns::os::cleanup_residual(Some(&iface));
+    crate::dns::os::cleanup_residual(Some(&iface), &args.paths.config_dir);
     if let Some(registration) = registration {
         registration.revoke()?;
     }
@@ -646,6 +772,8 @@ mod tests {
                 accept_routes: false,
                 manage_firewall: false,
                 fwmark: 0x0020_0000,
+                exit_node: false,
+                use_exit: None,
             },
             dns_policy: DnsPolicy {
                 accept_dns: false,
@@ -725,7 +853,8 @@ mod tests {
                 "\"address\":null,\"mtu\":null,\"listen_port\":null,\"live_fwmark\":null",
                 "\"handshake_age_secs\":null,\"rx_bytes\":0,\"tx_bytes\":0,\"last_contact\":null,\"last_error\":\"\"",
                 "\"peers\":[]",
-                "\"policy\":{\"gateway\":false,\"accept_routes\":false,\"manage_firewall\":false,\"fwmark\":2097152,\"accept_dns\":false,\"dns_manage_os\":false,\"dns_listen\":\"127.0.0.1:5355\",\"update_channel\":\"release\",\"remote_updates\":false}",
+                "\"policy\":{\"gateway\":false,\"accept_routes\":false,\"manage_firewall\":false,\"fwmark\":2097152,\"exit_node\":false,\"use_exit\":null,\"accept_dns\":false,\"dns_manage_os\":false,\"dns_listen\":\"127.0.0.1:5355\",\"update_channel\":\"release\",\"remote_updates\":false}",
+                "\"exit_node_advertise\":false,\"exit_node_approved\":false,\"exit_node_selected\":null,\"exit_node_active\":null,\"exit_node_active_name\":null,\"available_exit_nodes\":[]",
                 "\"gateway_routes\":[],\"external_routes\":[]",
                 "\"dns\":{\"backend\":\"opted_out\",\"listen\":null,\"domain\":null,\"hosts\":[],\"rules\":[]}",
             ],
@@ -756,6 +885,11 @@ mod tests {
             ("dns_domain", "warren.internal"),
             ("dns_host", "nas 10.77.0.2"),
             ("dns_rule", "active corp.local 10.50.0.1 Corp"),
+            ("exit_node_approved", "on"),
+            ("exit_node_active", "10.77.0.10"),
+            ("exit_node_active_name", "Home Router"),
+            ("exit_node_available", "10.77.0.10 Home Router"),
+            ("exit_node_available", "10.77.0.11"),
         ] {
             kv.push(k, v);
         }
@@ -778,8 +912,10 @@ mod tests {
                 peer_info(peer_key, "192.168.2.50:41234", 8, 1_000, 2_000, 0, "10.77.0.2/32"),
             ],
         };
-        let connected =
-            render_json(&openwrt_snapshot(Some(&saved), Some(&kv), Some(&dev), UpdateChannel::Release, false));
+        let mut snap = openwrt_snapshot(Some(&saved), Some(&kv), Some(&dev), UpdateChannel::Release, false);
+        snap.routing.exit_node = true;
+        snap.routing.use_exit = Some("10.77.0.10".into());
+        let connected = render_json(&snap);
         let peer_json = format!(
             "{{\"public_key\":\"{}\",\"overlay_ip\":\"10.77.0.2\",\"endpoint\":\"192.168.2.50:41234\",\"path\":\"direct\",\"handshake_age_secs\":8,\"rx_bytes\":1000,\"tx_bytes\":2000,\"allowed_ips\":[\"10.77.0.2/32\"],\"is_hub\":false}}",
             codec::encode_key(&peer_key)
@@ -791,6 +927,8 @@ mod tests {
                 "\"listen_port\":51820,\"live_fwmark\":2097152,\"handshake_age_secs\":12",
                 "\"rx_bytes\":123456,\"tx_bytes\":654321,\"last_contact\":1735140000,\"last_error\":\"\"",
                 &peer_json,
+                "\"exit_node_advertise\":true,\"exit_node_approved\":true,\"exit_node_selected\":\"10.77.0.10\",\"exit_node_active\":\"10.77.0.10\",\"exit_node_active_name\":\"Home Router\"",
+                "\"available_exit_nodes\":[{\"ip\":\"10.77.0.10\",\"name\":\"Home Router\"},{\"ip\":\"10.77.0.11\",\"name\":\"\"}]",
                 "\"gateway_routes\":[{\"cidr\":\"192.168.2.0/24\",\"label\":\"Home LAN\"}]",
                 "\"external_routes\":[{\"state\":\"opted_out\",\"gateway\":\"10.77.0.10\",\"cidr\":\"192.168.10.0/24\",\"label\":\"Office\"}]",
                 "\"dns\":{\"backend\":\"stub-only\",\"listen\":\"127.0.0.1:5355\",\"domain\":\"warren.internal\",\"hosts\":[{\"name\":\"nas\",\"address\":\"10.77.0.2\"}],\"rules\":[{\"state\":\"active\",\"domain\":\"corp.local\",\"nameservers\":[\"10.50.0.1:53\"],\"label\":\"Corp\"}]}",
@@ -823,9 +961,16 @@ mod tests {
         ] {
             kv.push(k, v);
         }
-        let p = |gateway, accept_routes| RoutingPolicy { gateway, accept_routes, manage_firewall: gateway, fwmark: 0 };
+        let p = |gateway, accept_routes| RoutingPolicy {
+            gateway,
+            accept_routes,
+            manage_firewall: gateway,
+            fwmark: 0,
+            exit_node: false,
+            use_exit: None,
+        };
         assert_eq!(
-            format_routing_lines(Some(&kv), p(true, true), true),
+            format_routing_lines(Some(&kv), &p(true, true), true),
             [
                 "Gateway:    enabled — serving 192.168.50.0/24 (Home LAN), 10.99.0.0/16",
                 "External routes: accepting",
@@ -836,10 +981,20 @@ mod tests {
             ]
         );
         assert_eq!(
-            format_routing_lines(None, p(true, false), true),
+            format_routing_lines(None, &p(true, false), true),
             ["Gateway:    enabled (no active subnets)", "External routes: opted out locally"]
         );
-        assert_eq!(format_routing_lines(None, p(false, true), false), ["External routes: accepting"]);
+        assert_eq!(format_routing_lines(None, &p(false, true), false), ["External routes: accepting"]);
+
+        let mut exit_kv = Kv::new();
+        exit_kv.push("exit_node_approved", "on");
+        exit_kv.push("exit_node_active", "10.77.0.10");
+        exit_kv.push("exit_node_active_name", "Home");
+        exit_kv.push("exit_node_available", "10.77.0.10 Home");
+        let exit_policy = RoutingPolicy { exit_node: true, use_exit: Some("10.77.0.10".into()), ..p(false, true) };
+        let exit_lines = format_routing_lines(Some(&exit_kv), &exit_policy, true);
+        assert!(exit_lines.contains(&"Exit node:  advertising (approved)".into()));
+        assert!(exit_lines.contains(&"Exit route: Home (10.77.0.10) [active]".into()));
 
         let dp = DnsPolicy { accept_dns: true, manage_os: true, listen: None };
         assert_eq!(

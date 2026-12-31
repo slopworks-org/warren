@@ -23,6 +23,30 @@ const MAX_IN_FLIGHT_PER_ZONE: usize = 8;
 const MAX_UDP_PACKET: usize = 4096;
 const LISTENER_POLL: Duration = Duration::from_millis(200);
 
+/// Full-tunnel DNS behavior controlled by exit-node state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExitDnsMode {
+    /// Exit node is not selected; non-matching queries return `REFUSED`.
+    #[default]
+    Off,
+    /// Exit node is active; non-local, non-split queries forward to these IPv4 resolvers on port 53.
+    Active(Vec<Ipv4Addr>),
+    /// Exit node is selected but unavailable; non-local, non-split queries return `SERVFAIL`.
+    FailClosed,
+}
+
+/// Internal catch-all fallback table derived from [`ExitDnsMode`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExitFallback {
+    /// Standard split-DNS mode (`REFUSED` for unmatched queries).
+    #[default]
+    Off,
+    /// Forward unmatched queries to these upstream UDP sockets.
+    Forward(Vec<SocketAddrV4>),
+    /// Return `SERVFAIL` for unmatched queries.
+    FailClosed,
+}
+
 /// Live DNS routing table served by [`DnsServer`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DnsTable {
@@ -32,18 +56,27 @@ pub struct DnsTable {
     pub hosts: HashMap<String, Ipv4Addr>,
     /// Split DNS forwarding rules sorted longest-domain-first for suffix matching.
     pub rules: Vec<DnsRule>,
+    /// Full-tunnel exit-node fallback mode for queries outside internal/split zones.
+    pub exit: ExitFallback,
 }
 
 impl DnsTable {
-    /// Builds a routing table from a validated server [`DnsConfig`].
+    /// Builds a routing table from a validated server [`DnsConfig`] and [`ExitDnsMode`].
     #[must_use]
-    pub fn from_config(cfg: &DnsConfig) -> Self {
+    pub fn from_config(cfg: &DnsConfig, exit_mode: &ExitDnsMode) -> Self {
         let hosts = cfg.hosts.iter().map(|h| (h.name.clone(), h.address)).collect();
         let mut rules = cfg.rules.clone();
         rules.sort_by(|a, b| {
             Reverse(a.domain.len()).cmp(&Reverse(b.domain.len())).then_with(|| a.domain.cmp(&b.domain))
         });
-        Self { domain: cfg.domain.clone(), hosts, rules }
+        let exit = match exit_mode {
+            ExitDnsMode::Off => ExitFallback::Off,
+            ExitDnsMode::Active(ips) => {
+                ExitFallback::Forward(ips.iter().map(|&ip| SocketAddrV4::new(ip, 53)).collect())
+            }
+            ExitDnsMode::FailClosed => ExitFallback::FailClosed,
+        };
+        Self { domain: cfg.domain.clone(), hosts, rules, exit }
     }
 
     fn resolve(&self, query: &DnsQuery) -> Resolution {
@@ -71,7 +104,15 @@ impl DnsTable {
                 return Resolution::Forward { zone: rule.domain.clone(), nameservers: rule.nameservers.clone() };
             }
         }
-        Resolution::Local(wire::encode_empty_response(query, ResponseCode::Refused, false))
+        match &self.exit {
+            ExitFallback::Off => Resolution::Local(wire::encode_empty_response(query, ResponseCode::Refused, false)),
+            ExitFallback::FailClosed => {
+                Resolution::Local(wire::encode_empty_response(query, ResponseCode::ServFail, false))
+            }
+            ExitFallback::Forward(nameservers) => {
+                Resolution::Forward { zone: "__exit__".to_string(), nameservers: nameservers.clone() }
+            }
+        }
     }
 }
 
@@ -128,8 +169,12 @@ impl HealthTracker {
         }
     }
 
-    fn prune(&self, rules: &[DnsRule]) {
-        let active: HashSet<SocketAddrV4> = rules.iter().flat_map(|r| r.nameservers.iter().copied()).collect();
+    fn prune(&self, table: &DnsTable) {
+        let mut active: HashSet<SocketAddrV4> =
+            table.rules.iter().flat_map(|r| r.nameservers.iter().copied()).collect();
+        if let ExitFallback::Forward(upstreams) = &table.exit {
+            active.extend(upstreams.iter().copied());
+        }
         self.states.lock().unwrap_or_else(PoisonError::into_inner).retain(|addr, _| active.contains(addr));
     }
 }
@@ -139,7 +184,8 @@ struct InFlightLimiter(Mutex<(usize, HashMap<String, usize>)>);
 impl InFlightLimiter {
     fn try_acquire(self: &Arc<Self>, zone: String) -> Option<InFlightGuard> {
         let mut st = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.0 >= MAX_IN_FLIGHT || st.1.get(&zone).copied().unwrap_or(0) >= MAX_IN_FLIGHT_PER_ZONE {
+        let zone_limit = if zone == "__exit__" { MAX_IN_FLIGHT } else { MAX_IN_FLIGHT_PER_ZONE };
+        if st.0 >= MAX_IN_FLIGHT || st.1.get(&zone).copied().unwrap_or(0) >= zone_limit {
             return None;
         }
         st.0 += 1;
@@ -235,7 +281,7 @@ impl DnsServer {
 
     /// Updates the live DNS table in-place without rebinding the UDP socket.
     pub fn update_table(&self, table: DnsTable) {
-        self.health.prune(&table.rules);
+        self.health.prune(&table);
         *self.table.write().unwrap_or_else(PoisonError::into_inner) = table;
     }
 }
@@ -444,7 +490,11 @@ mod tests {
             rules: Vec::new(),
             hosts: vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }],
         };
-        let srv = DnsServer::start(&[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)], DnsTable::from_config(&cfg)).unwrap();
+        let srv = DnsServer::start(
+            &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
+            DnsTable::from_config(&cfg, &ExitDnsMode::Off),
+        )
+        .unwrap();
         let addr = srv.local_addr();
 
         let r = send_dns(addr, 1, "nas.warren.internal", TYPE_A);
@@ -463,11 +513,14 @@ mod tests {
             assert_eq!((rcode(&r), ancount(&r)), (rc, ans));
         }
 
-        srv.update_table(DnsTable::from_config(&DnsConfig {
-            domain: Some("warren.internal".into()),
-            rules: Vec::new(),
-            hosts: vec![DnsHost { name: "laptop".into(), address: Ipv4Addr::new(10, 77, 0, 9) }],
-        }));
+        srv.update_table(DnsTable::from_config(
+            &DnsConfig {
+                domain: Some("warren.internal".into()),
+                rules: Vec::new(),
+                hosts: vec![DnsHost { name: "laptop".into(), address: Ipv4Addr::new(10, 77, 0, 9) }],
+            },
+            &ExitDnsMode::Off,
+        ));
         assert_eq!(srv.local_addr(), addr);
         assert_eq!(
             last_a_record(&send_dns(addr, 7, "laptop.warren.internal", TYPE_A)),
@@ -493,7 +546,11 @@ mod tests {
             ],
             hosts: vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }],
         };
-        let srv = DnsServer::start(&[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)], DnsTable::from_config(&cfg)).unwrap();
+        let srv = DnsServer::start(
+            &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
+            DnsTable::from_config(&cfg, &ExitDnsMode::Off),
+        )
+        .unwrap();
         let addr = srv.local_addr();
         assert_eq!(last_a_record(&send_dns(addr, 10, "app.corp1.local", TYPE_A)), Some(Ipv4Addr::new(10, 50, 0, 10)));
         assert_eq!(last_a_record(&send_dns(addr, 11, "db.corp2.local", TYPE_A)), Some(Ipv4Addr::new(10, 60, 0, 20)));
@@ -515,7 +572,7 @@ mod tests {
         };
         let srv = DnsServer::start_with_options(
             &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
-            DnsTable::from_config(&cfg),
+            DnsTable::from_config(&cfg, &ExitDnsMode::Off),
             Duration::from_millis(250),
             Duration::from_secs(5),
         )
@@ -542,11 +599,14 @@ mod tests {
         // Burst of 40 queries on a dead zone cannot starve a healthy zone.
         let srv2 = DnsServer::start_with_options(
             &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
-            DnsTable::from_config(&DnsConfig {
-                domain: None,
-                rules: vec![rule("dead.local", dead_addr), rule("corp2.local", healthy.addr)],
-                hosts: Vec::new(),
-            }),
+            DnsTable::from_config(
+                &DnsConfig {
+                    domain: None,
+                    rules: vec![rule("dead.local", dead_addr), rule("corp2.local", healthy.addr)],
+                    hosts: Vec::new(),
+                },
+                &ExitDnsMode::Off,
+            ),
             Duration::from_millis(400),
             Duration::from_secs(5),
         )
@@ -565,5 +625,35 @@ mod tests {
         for h in burst {
             assert_eq!(rcode(&h.join().unwrap()), ResponseCode::ServFail as u8);
         }
+    }
+
+    #[test]
+    fn exit_dns_forwards_catch_all_and_fail_closed_returns_servfail() {
+        let split = MockDns::start(&[("app.corp.local", Ipv4Addr::new(10, 50, 0, 5))]);
+        let exit_up = MockDns::start(&[("example.com", Ipv4Addr::new(93, 184, 216, 34))]);
+        let cfg = DnsConfig {
+            domain: Some("warren.internal".into()),
+            rules: vec![rule("corp.local", split.addr)],
+            hosts: vec![DnsHost { name: "nas".into(), address: Ipv4Addr::new(10, 77, 0, 2) }],
+        };
+        let mut table = DnsTable::from_config(&cfg, &ExitDnsMode::Off);
+        table.exit = ExitFallback::Forward(vec![exit_up.addr]);
+        let srv = DnsServer::start(&[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)], table).unwrap();
+        let addr = srv.local_addr();
+
+        assert_eq!(last_a_record(&send_dns(addr, 1, "nas.warren.internal", TYPE_A)), Some(Ipv4Addr::new(10, 77, 0, 2)));
+        assert_eq!(last_a_record(&send_dns(addr, 2, "app.corp.local", TYPE_A)), Some(Ipv4Addr::new(10, 50, 0, 5)));
+        assert_eq!(last_a_record(&send_dns(addr, 3, "example.com", TYPE_A)), Some(Ipv4Addr::new(93, 184, 216, 34)));
+
+        // FailClosed keeps local/split working while returning SERVFAIL for internet queries.
+        srv.update_table(DnsTable::from_config(&cfg, &ExitDnsMode::FailClosed));
+        assert_eq!(last_a_record(&send_dns(addr, 4, "nas.warren.internal", TYPE_A)), Some(Ipv4Addr::new(10, 77, 0, 2)));
+        assert_eq!(last_a_record(&send_dns(addr, 5, "app.corp.local", TYPE_A)), Some(Ipv4Addr::new(10, 50, 0, 5)));
+        assert_eq!(rcode(&send_dns(addr, 6, "example.com", TYPE_A)), ResponseCode::ServFail as u8);
+
+        // Active with empty split config still resolves public queries on port 53 upstreams.
+        let active_table =
+            DnsTable::from_config(&DnsConfig::default(), &ExitDnsMode::Active(vec![Ipv4Addr::new(1, 1, 1, 1)]));
+        assert_eq!(active_table.exit, ExitFallback::Forward(vec![SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53)]));
     }
 }

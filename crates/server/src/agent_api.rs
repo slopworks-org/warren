@@ -155,6 +155,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
         None,
         None,
         false,
+        false,
     ) {
         tracing::warn!(error = %e, "recording agent details");
     }
@@ -201,6 +202,8 @@ struct PollQuery {
     gateway: Option<u8>,
     subnets: Option<u8>,
     dns: Option<u8>,
+    exit_nodes: Option<u8>,
+    exit_node: Option<u8>,
 }
 
 impl PollQuery {
@@ -254,7 +257,8 @@ fn config_body(
     q: &PollQuery,
     secret: [u8; 32],
 ) -> (u64, String, Option<HeaderValue>) {
-    let mut cfg = state.encrypted_config(snap, device, secret, q.subnets == Some(1), q.dns == Some(1));
+    let mut cfg =
+        state.encrypted_config(snap, device, secret, q.subnets == Some(1), q.dns == Some(1), q.exit_nodes == Some(1));
     if let Some((true, generation)) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
@@ -316,8 +320,17 @@ async fn config(
         return error(StatusCode::BAD_REQUEST, "invalid relay session");
     };
     let effective_os = if q.os.trim().is_empty() { stored_os.as_str() } else { q.os.as_str() };
-    let gateway_enabled = q.gateway == Some(1) && is_gateway_eligible_os(effective_os);
-    if !q.agent.is_empty() {
+    let eligible_os = is_gateway_eligible_os(effective_os);
+    let gateway_enabled = q.gateway == Some(1) && eligible_os;
+    let exit_node_enabled = q.exit_node == Some(1) && eligible_os;
+    if q.agent.is_empty() {
+        if q.gateway.is_some() {
+            state.record_gateway_enabled(id, gateway_enabled);
+        }
+        if q.exit_node.is_some() {
+            state.record_exit_node_enabled(id, exit_node_enabled);
+        }
+    } else {
         state.record_agent_report(
             id,
             &clip(&q.hostname, 64),
@@ -326,10 +339,9 @@ async fn config(
             q.update_consent(),
             q.channel(),
             gateway_enabled,
+            exit_node_enabled,
         );
         state.record_lan(id, LanReport::parse(&q.lan, q.direct_port));
-    } else if q.gateway.is_some() {
-        state.record_gateway_enabled(id, gateway_enabled);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(LONG_POLL_SECS + 5));
     let mut rx = state.subscribe();
