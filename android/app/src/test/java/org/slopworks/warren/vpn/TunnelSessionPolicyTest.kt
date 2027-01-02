@@ -101,6 +101,69 @@ class TunnelSessionPolicyTest {
     }
 
     @Test
+    fun screenOffRelaxesHubKeepaliveAcrossTransportsWithoutDisablingOrLowering() {
+        for ((configured, wifiInteractive, wifiOff, otherInteractive, otherOff) in listOf(
+            listOf(25, 25, SCREEN_OFF_HUB_KEEPALIVE_SECS, CELLULAR_MAX_HUB_KEEPALIVE_SECS, SCREEN_OFF_HUB_KEEPALIVE_SECS),
+            listOf(0, 0, 0, 0, 0),
+            listOf(60, 60, 60, CELLULAR_MAX_HUB_KEEPALIVE_SECS, 60),
+            listOf(10, 10, SCREEN_OFF_HUB_KEEPALIVE_SECS, 10, SCREEN_OFF_HUB_KEEPALIVE_SECS),
+        )) {
+            val profile = liveProfile(keepalive = configured)
+            assertEquals("wifi interactive ka=$configured", wifiInteractive, hubPeerSpec(profile, resolved, Transport.WIFI, interactive = true).keepalive)
+            assertEquals("wifi screen-off ka=$configured", wifiOff, hubPeerSpec(profile, resolved, Transport.WIFI, interactive = false).keepalive)
+            assertEquals("other interactive ka=$configured", otherInteractive, hubPeerSpec(profile, resolved, Transport.OTHER, interactive = true).keepalive)
+            assertEquals("other screen-off ka=$configured", otherOff, hubPeerSpec(profile, resolved, Transport.OTHER, interactive = false).keepalive)
+        }
+    }
+
+    @Test
+    fun hubKeepaliveChangeUpdatesInPlaceWithoutReplacingPeer() {
+        val profile = liveProfile(keepalive = 25)
+        val interactive = hubPeerSpec(profile, resolved, Transport.OTHER, interactive = true)
+        val screenOff = hubPeerSpec(profile, resolved, Transport.OTHER, interactive = false)
+
+        assertFalse(screenOff.needsPeerReplacement(interactive))
+        val uapi = screenOff.toUapi(replacePeers = false)
+        assertFalse(uapi.contains("replace_peers=true"))
+        assertTrue(uapi.contains("persistent_keepalive_interval=$SCREEN_OFF_HUB_KEEPALIVE_SECS\n"))
+        assertTrue(uapi.contains("replace_allowed_ips=true\n"))
+    }
+
+    @Test
+    fun inPlaceHubKeepaliveUpdateHandlesTransitionsNoOpsAndPeerReplacements() {
+        val lteProfile = liveProfile(keepalive = 25)
+        val lteInteractive = hubPeerSpec(lteProfile, resolved, Transport.OTHER, interactive = true)
+        assertEquals(CELLULAR_MAX_HUB_KEEPALIVE_SECS, lteInteractive.keepalive)
+
+        val lteToOff = inPlaceHubKeepaliveUpdate(lteInteractive, lteProfile, resolved, Transport.OTHER, interactive = false)
+        assertEquals(SCREEN_OFF_HUB_KEEPALIVE_SECS, lteToOff?.keepalive)
+        val lteToOn = inPlaceHubKeepaliveUpdate(checkNotNull(lteToOff), lteProfile, resolved, Transport.OTHER, interactive = true)
+        assertEquals(CELLULAR_MAX_HUB_KEEPALIVE_SECS, lteToOn?.keepalive)
+
+        val wifiInteractive = hubPeerSpec(lteProfile, resolved, Transport.WIFI, interactive = true)
+        assertEquals(25, wifiInteractive.keepalive)
+        val wifiToOff = inPlaceHubKeepaliveUpdate(wifiInteractive, lteProfile, resolved, Transport.WIFI, interactive = false)
+        assertEquals(SCREEN_OFF_HUB_KEEPALIVE_SECS, wifiToOff?.keepalive)
+        val wifiToOn = inPlaceHubKeepaliveUpdate(checkNotNull(wifiToOff), lteProfile, resolved, Transport.WIFI, interactive = true)
+        assertEquals(25, wifiToOn?.keepalive)
+
+        // Unchanged keepalive (including disabled keepalive=0 and wifi keepalive>=45) is a no-op.
+        assertNull(inPlaceHubKeepaliveUpdate(lteInteractive, lteProfile, resolved, Transport.OTHER, interactive = true))
+        val disabledProfile = liveProfile(keepalive = 0)
+        val disabledSpec = hubPeerSpec(disabledProfile, resolved, Transport.OTHER, interactive = true)
+        assertNull(inPlaceHubKeepaliveUpdate(disabledSpec, disabledProfile, resolved, Transport.OTHER, interactive = false))
+        val longWifiProfile = liveProfile(keepalive = 60)
+        val longWifiSpec = hubPeerSpec(longWifiProfile, resolved, Transport.WIFI, interactive = true)
+        assertNull(inPlaceHubKeepaliveUpdate(longWifiSpec, longWifiProfile, resolved, Transport.WIFI, interactive = false))
+
+        // Endpoint or key changes require peer replacement, so keepalive-only update returns null.
+        val movedEndpoint = Endpoint("203.0.113.5", 51820)
+        assertNull(inPlaceHubKeepaliveUpdate(lteInteractive, lteProfile, movedEndpoint, Transport.OTHER, interactive = false))
+        val rotatedKeyProfile = liveProfile(hubKey = "c".repeat(64), keepalive = 25)
+        assertNull(inPlaceHubKeepaliveUpdate(lteInteractive, rotatedKeyProfile, resolved, Transport.OTHER, interactive = false))
+    }
+
+    @Test
     fun decidePollFailureFailsOverImmediatelyWhenAlternativeEndpointExists() {
         assertEquals(PollFailureAction.FAIL_OVER_NOW, decideFailure(first = true, failures = 1, alt = true))
     }
