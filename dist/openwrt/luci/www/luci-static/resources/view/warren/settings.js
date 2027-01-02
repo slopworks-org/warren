@@ -8,7 +8,11 @@ var callStatus = rpc.declare({ object: 'luci.warren', method: 'status' });
 var callSetSettings = rpc.declare({
 	object: 'luci.warren',
 	method: 'set_settings',
-	params: ['gateway', 'accept_routes', 'manage_firewall', 'fwmark', 'accept_dns', 'dns_manage_os', 'dns_listen', 'exit_node']
+	params: [
+		'gateway', 'accept_routes', 'manage_firewall', 'fwmark',
+		'accept_dns', 'dns_manage_os', 'dns_listen', 'exit_node',
+		'update_channel', 'remote_updates'
+	]
 });
 
 var BOOL_FIELDS = ['accept_routes', 'gateway', 'exit_node', 'manage_firewall', 'accept_dns', 'dns_manage_os'];
@@ -51,6 +55,25 @@ function makeCodeBlock(text) {
 	}, text);
 }
 
+function renderPrereqAlert(prereqs, pkgMgr) {
+	if (!prereqs || prereqs.ready !== false) return null;
+	var missing = [];
+	if (!prereqs.curl) missing.push('curl');
+	if (!prereqs.ca_bundle) missing.push('ca-bundle');
+	if (!missing.length) missing = ['curl', 'ca-bundle'];
+	var cmd = pkgMgr === 'apk'
+		? 'apk add ' + missing.join(' ')
+		: (pkgMgr === 'opkg' ? 'opkg update && opkg install ' + missing.join(' ') : null);
+	var parts = [
+		E('strong', {}, _('Update prerequisites missing: ')),
+		cmd
+			? _('Install %s to check for and apply Warren updates: ').format(missing.join(', '))
+			: _('Install OpenWrt packages %s to check for and apply Warren updates.').format(missing.join(', '))
+	];
+	if (cmd) parts.push(E('code', {}, cmd));
+	return alertBox('warning', parts);
+}
+
 return view.extend({
 	handleSave: null,
 	handleSaveApply: null,
@@ -62,12 +85,24 @@ return view.extend({
 
 	populateForm: function(data) {
 		var policy = (data && data.policy) || {}, listenVal = policy.dns_listen ? String(policy.dns_listen) : '';
+		var updateChannel = policy.update_channel === 'main' ? 'main' : 'release';
+		var remoteUpdates = Boolean(policy.remote_updates);
 		this._currentData = data || {};
+		this._savedUpdateChannel = updateChannel;
+		this._savedRemoteUpdates = remoteUpdates;
 		this._inputs.fwmark.value = formatFwmarkInput(policy.fwmark);
 		BOOL_FIELDS.forEach(function(k) { this._inputs[k].checked = Boolean(policy[k]); }, this);
 		this._inputs.dns_listen.value = (listenVal === 'auto') ? '' : listenVal;
+		this._inputs.update_channel.value = updateChannel;
+		this._inputs.remote_updates.checked = remoteUpdates;
 		this.updateBanner(data);
+		this.updatePrereqBanner(data);
 		this.updateReference();
+	},
+
+	updatePrereqBanner: function(data) {
+		var alert = (data && !data.error) ? renderPrereqAlert(data.update_prerequisites, data.package_manager) : null;
+		dom.content(this._updatePrereqContainer, alert ? [alert] : []);
 	},
 
 	updateBanner: function(data) {
@@ -151,12 +186,19 @@ return view.extend({
 		dom.content(this._feedbackContainer, []);
 		btn.disabled = true;
 
+		var selectedChannel = inp.update_channel.value === 'main' ? 'main' : 'release';
+		var selectedRemote = Boolean(inp.remote_updates.checked);
+		var sendChannel = selectedChannel !== this._savedUpdateChannel ? selectedChannel : undefined;
+		var sendRemote = selectedRemote !== this._savedRemoteUpdates ? selectedRemote : undefined;
+
 		callSetSettings(
 			Boolean(inp.gateway.checked), Boolean(inp.accept_routes.checked), Boolean(inp.manage_firewall.checked),
 			fwmark === '' ? 'off' : fwmark,
 			Boolean(inp.accept_dns.checked), Boolean(inp.dns_manage_os.checked),
 			dnsListen === '' ? 'auto' : dnsListen,
-			Boolean(inp.exit_node.checked)
+			Boolean(inp.exit_node.checked),
+			sendChannel,
+			sendRemote
 		).then(function(res) {
 			if (res && res.ok) {
 				ui.addNotification(null, E('p', _('Warren settings saved and applied.')), 'info');
@@ -170,12 +212,18 @@ return view.extend({
 	render: function(initialData) {
 		var self = this, onRefChange = function() { self.updateReference(); };
 		this._bannerContainer = E('div', {});
+		this._updatePrereqContainer = E('div', {});
 		this._feedbackContainer = E('div', { 'style': 'margin-top:10px' });
 		this._referenceContainer = E('div', {});
 
 		this._inputs = {
 			fwmark: E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '0x200000', 'input': onRefChange }),
-			dns_listen: E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '127.0.0.1:5355 (empty = auto)', 'input': onRefChange })
+			dns_listen: E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '127.0.0.1:5355 (empty = auto)', 'input': onRefChange }),
+			update_channel: E('select', { 'class': 'cbi-input-select' }, [
+				E('option', { 'value': 'release' }, _('Stable releases (release)')),
+				E('option', { 'value': 'main' }, _('Development builds (main)'))
+			]),
+			remote_updates: E('input', { 'type': 'checkbox' })
 		};
 		BOOL_FIELDS.forEach(function(k) { this._inputs[k] = E('input', { 'type': 'checkbox' }); }, this);
 
@@ -194,16 +242,16 @@ return view.extend({
 
 		this.populateForm(initialData || {});
 
-		var section = function(title, rows) {
-			return E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, title),
-				E('div', { 'class': 'cbi-section-node' }, rows.map(function(r) { return buildFieldRow(r[0], self._inputs[r[1]], r[2]); }))
-			]);
+		var section = function(title, rows, topNodes) {
+			var children = [E('h3', {}, title)];
+			if (topNodes) children = children.concat(topNodes);
+			children.push(E('div', { 'class': 'cbi-section-node' }, rows.map(function(r) { return buildFieldRow(r[0], self._inputs[r[1]], r[2]); })));
+			return E('div', { 'class': 'cbi-section' }, children);
 		};
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('Warren Settings')),
-			E('div', { 'class': 'cbi-map-descr' }, _('Configure Warren routing, firewall mark, and DNS behavior. Changes are saved to /etc/warren/ and signaled to the running agent without touching UCI.')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Configure Warren routing, firewall mark, DNS, and update behavior. Changes are saved to /etc/warren/ and signaled to the running agent without touching UCI.')),
 			this._bannerContainer,
 			section(_('Underlay & Routing Integration'), [
 				[_('Firewall mark (fwmark)'), 'fwmark', _('Optional SO_MARK applied to Warren underlay UDP sockets (e.g. 0x200000). Allows PBR, NetShift, sing-box, or mwan3 to bypass Warren traffic without maintaining static hub or peer IP lists. Leave empty or enter 0 to disable.')]
@@ -219,6 +267,10 @@ return view.extend({
 				[_('Manage dnsmasq automatically'), 'dns_manage_os', _('Off by default on OpenWrt. Warning: enabling this writes a dnsmasq drop-in configuration and restarts dnsmasq.')],
 				[_('Local DNS stub address'), 'dns_listen', _('Loopback bind address for Warren DNS (127.x.x.x:port, e.g. 127.0.0.1:5355). Leave empty or enter "auto" for automatic selection.')]
 			]),
+			section(_('Updates'), [
+				[_('Update channel'), 'update_channel', _('Select whether updates track stable releases or development builds from the main branch.')],
+				[_('Automatic and dashboard updates'), 'remote_updates', _('Allow automatic background updates and dashboard-triggered updates. Requires curl, ca-bundle, and HTTPS access to github.com.')]
+			], [this._updatePrereqContainer]),
 			this._feedbackContainer,
 			E('div', { 'class': 'cbi-page-actions', 'style': 'margin-top:12px;margin-bottom:20px' }, [reloadBtn, ' ', saveBtn]),
 			E('div', { 'class': 'cbi-section' }, [E('h3', {}, _('Manual OpenWrt Integration Reference')), this._referenceContainer])

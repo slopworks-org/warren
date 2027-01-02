@@ -14,7 +14,10 @@ function rpcCall(method, params) {
 var callStatus = rpcCall('status'),
 	callService = rpcCall('service', ['action']),
 	callEnroll = rpcCall('enroll', ['server', 'token', 'name', 'fwmark', 'force']),
-	callDisconnect = rpcCall('disconnect', ['forget']);
+	callDisconnect = rpcCall('disconnect', ['forget']),
+	callUpdateCheck = rpcCall('update_check', ['channel']),
+	callUpdateApply = rpcCall('update_apply'),
+	callUpdateStatus = rpcCall('update_status');
 
 function errMsg(e) { return String(e && e.message ? e.message : e); }
 function alertBox(kind, content) { return E('div', { 'class': 'alert-message ' + kind }, content); }
@@ -119,18 +122,50 @@ function validateEnrollFields(server, token, fwmark) {
 	return null;
 }
 
+function renderPrereqAlert(prereqs, pkgMgr) {
+	if (!prereqs || prereqs.ready !== false) return null;
+	var missing = [];
+	if (!prereqs.curl) missing.push('curl');
+	if (!prereqs.ca_bundle) missing.push('ca-bundle');
+	if (!missing.length) missing = ['curl', 'ca-bundle'];
+	var cmd = pkgMgr === 'apk'
+		? 'apk add ' + missing.join(' ')
+		: (pkgMgr === 'opkg' ? 'opkg update && opkg install ' + missing.join(' ') : null);
+	var parts = [
+		E('strong', {}, _('Update prerequisites missing: ')),
+		cmd
+			? _('Install %s to check for and apply Warren updates: ').format(missing.join(', '))
+			: _('Install OpenWrt packages %s to check for and apply Warren updates.').format(missing.join(', '))
+	];
+	if (cmd) parts.push(E('code', {}, cmd));
+	return alertBox('warning', parts);
+}
+
+function makeOutputBox(text) {
+	return E('pre', {
+		'style': 'margin-top:10px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;padding:10px;border-radius:4px;font-family:monospace;font-size:90%;border:1px solid rgba(128,128,128,0.3);background:rgba(128,128,128,0.08)'
+	}, text);
+}
+
 return view.extend({
 	handleSave: null,
 	handleSaveApply: null,
 	handleReset: null,
 
 	load: function() {
-		return callStatus().catch(function(err) { return { error: errMsg(err) }; });
+		return Promise.all([
+			callStatus().catch(function(err) { return { error: errMsg(err) }; }),
+			callUpdateStatus().catch(function() { return { ok: true, state: 'idle' }; })
+		]);
 	},
 
 	closeModal: function() {
 		ui.hideModal();
 		this._modalOpen = false;
+	},
+
+	isUpdating: function() {
+		return Boolean(this._updateJob && this._updateJob.state === 'running');
 	},
 
 	refreshStatus: function() {
@@ -141,9 +176,203 @@ return view.extend({
 			self._latestData = data || {};
 			self.updateDisplay(self._latestData);
 		}).catch(function(err) {
+			if (self.isUpdating() && self._latestData && !self._latestData.error)
+				return;
 			self._latestData = { error: errMsg(err) };
 			self.updateDisplay(self._latestData);
 		}).finally(function() { self._inFlight = false; });
+	},
+
+	stopUpdatePoll: function() {
+		this._updatePolling = false;
+		if (this._updatePollTimer) {
+			clearTimeout(this._updatePollTimer);
+			this._updatePollTimer = null;
+		}
+	},
+
+	startUpdatePoll: function() {
+		var self = this;
+		if (self._updatePolling) return;
+		self._updatePolling = true;
+		self._updateTransientErrors = 0;
+
+		var scheduleNext = function() {
+			if (!self._updatePolling) return;
+			self._updatePollTimer = setTimeout(function() {
+				self._updatePollTimer = null;
+				if (!self._statusContainer || (typeof document !== 'undefined' && document.body && !document.body.contains(self._statusContainer))) {
+					self.stopUpdatePoll();
+					return;
+				}
+				self.pollUpdateJob(scheduleNext);
+			}, 2000);
+		};
+		scheduleNext();
+	},
+
+	pollUpdateJob: function(scheduleNext) {
+		var self = this;
+		if (!self._updatePolling) return;
+
+		callUpdateStatus().then(function(st) {
+			if (!self._updatePolling) return;
+			self._updateTransientErrors = 0;
+			var state = (st && st.state) || 'idle';
+			if (state === 'running') {
+				self._updateJob = st;
+				self.updateDisplay(self._latestData || {});
+				scheduleNext();
+				return;
+			}
+			self.stopUpdatePoll();
+			if (state === 'done') {
+				self._updateJob = st;
+				self._updateCheck = null;
+				if (!self._updateNotified) {
+					self._updateNotified = true;
+					ui.addNotification(null, E('p', _('Warren update completed. Reload the page to load updated LuCI views.')), 'info');
+				}
+				self.refreshStatus();
+				return;
+			}
+			if (state === 'error') {
+				self._updateJob = st;
+				self.updateDisplay(self._latestData || {});
+				if (!self._updateNotified) {
+					self._updateNotified = true;
+					ui.addNotification(_('Warren Update Failed'), E('p', st.output || _('Update failed.')), 'danger');
+				}
+				self.refreshStatus();
+				return;
+			}
+			return callStatus().then(function(fresh) {
+				if (fresh && !fresh.error) {
+					self._latestData = fresh;
+					if (self._preUpdateVersion && fresh.agent_version && fresh.agent_version !== self._preUpdateVersion) {
+						self._updateJob = { state: 'done', output: _('Updated to v%s.').format(fresh.agent_version) };
+						self._updateCheck = null;
+					} else {
+						self._updateJob = { state: 'idle' };
+					}
+					self.updateDisplay(self._latestData);
+				}
+			}).catch(function() {
+				self._updateJob = { state: 'idle' };
+				self.updateDisplay(self._latestData || {});
+			});
+		}).catch(function() {
+			if (!self._updatePolling) return;
+			self._updateTransientErrors = (self._updateTransientErrors || 0) + 1;
+			callStatus().then(function(fresh) {
+				if (!self._updatePolling) return;
+				if (fresh && !fresh.error && self._preUpdateVersion && fresh.agent_version && fresh.agent_version !== self._preUpdateVersion) {
+					self.stopUpdatePoll();
+					self._latestData = fresh;
+					self._updateJob = { state: 'done', output: _('Updated to v%s.').format(fresh.agent_version) };
+					self._updateCheck = null;
+					if (!self._updateNotified) {
+						self._updateNotified = true;
+						ui.addNotification(null, E('p', _('Warren update completed. Reload the page to load updated LuCI views.')), 'info');
+					}
+					self.updateDisplay(self._latestData);
+					return;
+				}
+				if (self._updateTransientErrors >= 15) {
+					self.stopUpdatePoll();
+					self._updateJob = { state: 'error', output: _('Lost connection to LuCI while waiting for the update to finish. Reload the page to verify the installed version.') };
+					self.updateDisplay(self._latestData || {});
+					return;
+				}
+				scheduleNext();
+			}).catch(function() {
+				if (!self._updatePolling) return;
+				if (self._updateTransientErrors >= 15) {
+					self.stopUpdatePoll();
+					self._updateJob = { state: 'error', output: _('Lost connection to LuCI while waiting for the update to finish. Reload the page to verify the installed version.') };
+					self.updateDisplay(self._latestData || {});
+					return;
+				}
+				scheduleNext();
+			});
+		});
+	},
+
+	handleUpdateCheck: function() {
+		var self = this;
+		if (self._updateChecking || self.isUpdating()) return Promise.resolve();
+		self._updateChecking = true;
+		if (self._updateJob && self._updateJob.state !== 'running')
+			self._updateJob = null;
+		self.updateDisplay(self._latestData || {});
+
+		var curData = self._latestData || {};
+		var forChannel = (curData.policy && curData.policy.update_channel) || 'release';
+		var forVersion = curData.agent_version || '';
+
+		return callUpdateCheck().then(function(res) {
+			var checked = Object.assign({
+				_forChannel: (res && res.channel) || forChannel,
+				_forVersion: (res && res.current_version) || forVersion
+			}, res || { ok: false, output: _('Empty response from update check.') });
+			self._updateCheck = checked;
+			if (self._latestData && !self._latestData.error && checked.prerequisites) {
+				self._latestData.update_prerequisites = checked.prerequisites;
+				if (checked.package_manager) self._latestData.package_manager = checked.package_manager;
+			}
+		}).catch(function(err) {
+			self._updateCheck = {
+				ok: false,
+				output: errMsg(err),
+				_forChannel: forChannel,
+				_forVersion: forVersion
+			};
+		}).finally(function() {
+			self._updateChecking = false;
+			self.updateDisplay(self._latestData || {});
+		});
+	},
+
+	openUpdateModal: function(data) {
+		var self = this, policy = (data && data.policy) || {};
+		var channel = policy.update_channel || 'release';
+		var statusMsg = E('div', { 'style': 'margin-top:10px' });
+		var cancelBtn = E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': function() { self.closeModal(); } }, _('Cancel'));
+		var confirmBtn = E('button', {
+			'class': 'cbi-button cbi-button-positive',
+			'click': function() {
+				confirmBtn.disabled = cancelBtn.disabled = true;
+				dom.content(statusMsg, E('p', { 'class': 'spinning' }, _('Starting update…')));
+				self._preUpdateVersion = (self._latestData && self._latestData.agent_version) || null;
+				callUpdateApply().then(function(res) {
+					if (res && res.ok) {
+						self.closeModal();
+						self._updateNotified = false;
+						self._updateJob = { state: 'running', output: res.already_running ? (res.output || '') : '' };
+						self.updateDisplay(self._latestData || {});
+						self.startUpdatePoll();
+						return;
+					}
+					dom.content(statusMsg, alertBox('error', (res && res.output) || _('Failed to start Warren update.')));
+					confirmBtn.disabled = cancelBtn.disabled = false;
+				}).catch(function(err) {
+					dom.content(statusMsg, alertBox('error', errMsg(err)));
+					confirmBtn.disabled = cancelBtn.disabled = false;
+				});
+			}
+		}, _('Update now'));
+
+		var summary = this._updateCheck && this._updateCheck.ok && this._updateCheck.update_available
+			? _('Download, verify, and install Warren %s from the "%s" channel (and sync luci-app-warren if included). The VPN tunnel will briefly restart and LuCI may reload during the update.').format(
+				this._updateCheck.latest_tag || ('v' + this._updateCheck.latest_version), channel)
+			: _('Download, verify, and install the latest Warren build on the "%s" channel (and sync luci-app-warren if included). The VPN tunnel will briefly restart and LuCI may reload during the update.').format(channel);
+
+		self._modalOpen = true;
+		ui.showModal(_('Update Warren'), [
+			E('p', {}, summary),
+			statusMsg,
+			E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [cancelBtn, ' ', confirmBtn])
+		]);
 	},
 
 	handleServiceAction: function(action, btn) {
@@ -327,6 +556,88 @@ return view.extend({
 		return E('div', { 'class': 'cbi-section' }, children);
 	},
 
+	renderUpdatesCard: function(data) {
+		var self = this, policy = (data && data.policy) || {}, registered = Boolean(data && data.registered);
+		var check = this._updateCheck, job = this._updateJob, updating = this.isUpdating();
+		var prereqs = (data && data.update_prerequisites) || (check && check.prerequisites) || null;
+		var pkgMgr = (data && data.package_manager) || (check && check.package_manager) || '';
+		var prereqsReady = !prereqs || prereqs.ready !== false;
+
+		var statusCell;
+		if (updating) {
+			statusCell = E('span', { 'class': 'spinning' }, _('Updating Warren and reloading LuCI…'));
+		} else if (this._updateChecking) {
+			statusCell = E('span', { 'class': 'spinning' }, _('Checking for updates…'));
+		} else if (job && job.state === 'done') {
+			statusCell = makeBadge(_('Updated'), '#2e7d32');
+		} else if (job && job.state === 'error') {
+			statusCell = makeBadge(_('Update failed'), '#c62828');
+		} else if (check) {
+			if (!check.ok) {
+				statusCell = E('span', {}, [
+					makeBadge(_('Check failed'), '#c62828'), ' ',
+					E('span', {}, check.output || _('Failed to check for updates.'))
+				]);
+			} else if (check.update_available) {
+				var availLabel = check.latest_tag || (check.latest_version ? 'v' + check.latest_version : _('Update'));
+				statusCell = makeBadge(_('%s available').format(availLabel), '#1565c0');
+			} else {
+				statusCell = makeBadge(_('Up to date'), '#2e7d32');
+			}
+		} else {
+			statusCell = E('span', { 'style': 'opacity:0.75' }, _('Not checked'));
+		}
+
+		var rows = [
+			statusRow(_('Current Version'), data.agent_version ? 'v' + data.agent_version : '—'),
+			statusRow(_('Update Channel'), policy.update_channel || 'release'),
+			statusRow(_('Automatic Updates'), policy.remote_updates ? makeBadge(_('On'), '#2e7d32') : makeBadge(_('Off'), '#6c757d')),
+			statusRow(_('Update Status'), statusCell)
+		];
+
+		var children = [E('h3', {}, _('Updates'))];
+		var prereqAlert = renderPrereqAlert(prereqs, pkgMgr);
+		if (prereqAlert) children.push(prereqAlert);
+		children.push(E('div', { 'class': 'table' }, rows));
+
+		if (job && (job.state === 'running' || job.state === 'done' || job.state === 'error')) {
+			if (job.output) {
+				children.push(makeOutputBox(job.output));
+			} else if (job.state === 'running') {
+				children.push(E('div', { 'style': 'margin-top:8px;opacity:0.75;font-size:90%' },
+					_('Downloading, verifying, and installing update. The tunnel may briefly restart and LuCI may reload.')));
+			}
+		}
+
+		var upToDate = Boolean(check && check.ok && !check.update_available);
+		var applyDisabled = !prereqsReady || !registered || this._updateChecking || updating || upToDate;
+		var buttons = [
+			E('button', {
+				'class': 'cbi-button cbi-button-action',
+				'disabled': (this._updateChecking || updating) ? 'disabled' : null,
+				'click': function() { self.handleUpdateCheck(); }
+			}, _('Check for updates')),
+			E('button', {
+				'class': 'cbi-button cbi-button-positive',
+				'disabled': applyDisabled ? 'disabled' : null,
+				'click': function() { self.openUpdateModal(data); }
+			}, _('Update now'))
+		];
+		if (job && job.state === 'done') {
+			buttons.push(E('button', {
+				'class': 'cbi-button cbi-button-neutral',
+				'click': function() { window.location.reload(); }
+			}, _('Reload LuCI')));
+		}
+		children.push(E('div', { 'style': 'margin-top:12px;display:flex;flex-wrap:wrap;gap:6px' }, buttons));
+
+		if (!registered) {
+			children.push(E('div', { 'style': 'margin-top:8px;opacity:0.75;font-size:90%' },
+				_('Enroll this router before running an update from LuCI.')));
+		}
+		return E('div', { 'class': 'cbi-section' }, children);
+	},
+
 	renderPeersSection: function(data) {
 		var peers = Array.isArray(data.peers) ? data.peers : [];
 		return E('div', { 'class': 'cbi-section' }, [
@@ -390,12 +701,21 @@ return view.extend({
 
 	updateDisplay: function(data) {
 		var nodes = [], hasError = Boolean(data && data.error), registered = Boolean(data && !hasError && data.registered);
+		if (!hasError && this._updateCheck) {
+			var curChannel = (data.policy && data.policy.update_channel) || 'release';
+			var curVer = data.agent_version || '';
+			if ((this._updateCheck._forChannel && this._updateCheck._forChannel !== curChannel) ||
+			    (this._updateCheck._forVersion && this._updateCheck._forVersion !== curVer)) {
+				this._updateCheck = null;
+			}
+		}
 		if (hasError) {
 			nodes.push(alertBox('error', [E('strong', {}, _('Error: ')), String(data.error)]));
 		} else {
 			if (data.last_error)
 				nodes.push(alertBox('warning', [E('strong', {}, _('Last error: ')), String(data.last_error)]));
 			nodes.push(this.renderStatusCard(data));
+			nodes.push(this.renderUpdatesCard(data));
 			if (registered) {
 				nodes.push(this.renderPeersSection(data));
 				nodes.push(this.renderRoutesAndDnsSection(data));
@@ -408,14 +728,28 @@ return view.extend({
 		}
 	},
 
-	render: function(initialData) {
+	render: function(initial) {
 		var self = this;
-		this._latestData = initialData || {};
+		var initialData = Array.isArray(initial) ? (initial[0] || {}) : (initial || {});
+		var initialJob = Array.isArray(initial) ? (initial[1] || null) : null;
+		this._latestData = initialData;
 		this._inFlight = false;
 		this._modalOpen = false;
+		this._updateChecking = false;
+		this._updateCheck = null;
+		this._updateJob = (initialJob && initialJob.state && initialJob.state !== 'idle') ? initialJob : null;
+		this._updatePolling = false;
+		this._updatePollTimer = null;
+		this._updateNotified = false;
+		this._preUpdateVersion = null;
 		this._statusContainer = E('div', { 'id': 'warren-status-container' });
 		this._enrollContainer = E('div', { 'id': 'warren-enroll-container', 'style': 'display:none' }, [this.buildEnrollCard()]);
 		this.updateDisplay(this._latestData);
+
+		if (this.isUpdating()) {
+			this._preUpdateVersion = (this._latestData && this._latestData.agent_version) || null;
+			this.startUpdatePoll();
+		}
 
 		if (!this._pollAdded) {
 			this._pollAdded = true;

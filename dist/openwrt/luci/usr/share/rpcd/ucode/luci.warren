@@ -1,10 +1,15 @@
 'use strict';
 
-import { popen, open, access, chmod, unlink } from 'fs';
+import { popen, open, access, chmod, unlink, stat, lstat, mkdir, rmdir } from 'fs';
 
 const WARREN_BIN = '/usr/bin/warren';
 const INIT_SCRIPT = '/etc/init.d/warren';
 const NO_BIN_MSG = 'Warren binary not found at /usr/bin/warren';
+const UPDATE_DIR = '/tmp/run/warren-luci-update';
+const UPDATE_CTL_LOCK = UPDATE_DIR + '/ctl.lock';
+const UPDATE_LOCK = UPDATE_DIR + '/lock';
+const UPDATE_LOCK_GRACE_SECS = 10;
+const UPDATE_LOG_MAX = 16384;
 const ALLOWED_SERVICE_ACTIONS = { start: true, stop: true, restart: true, reload: true, enable: true, disable: true };
 
 function fail(msg) { return { ok: false, output: msg }; }
@@ -47,6 +52,172 @@ function is_valid_dns_listen(v) {
 	let m = match(v, /^127\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5]):([1-9][0-9]{0,4})$/);
 	let port = m ? int(m[4]) : 0;
 	return port >= 1 && port <= 65535;
+}
+
+function is_valid_channel(v) {
+	return type(v) == 'string' && (v == 'release' || v == 'main');
+}
+
+function detect_package_manager() {
+	for (let p in ['/usr/bin/apk', '/sbin/apk', '/bin/apk', '/usr/sbin/apk']) {
+		if (access(p, 'x')) return 'apk';
+	}
+	for (let p in ['/bin/opkg', '/usr/bin/opkg', '/sbin/opkg', '/usr/sbin/opkg']) {
+		if (access(p, 'x')) return 'opkg';
+	}
+	return '';
+}
+
+function detect_update_prereqs(status_data) {
+	if (type(status_data) == 'object' && type(status_data.update_prerequisites) == 'object')
+		return status_data.update_prerequisites;
+	let has_curl = !!(access('/usr/bin/curl', 'x') || access('/bin/curl', 'x'));
+	let has_ca = false;
+	for (let p in ['/etc/ssl/certs/ca-certificates.crt', '/etc/ssl/cert.pem', '/etc/pki/tls/certs/ca-bundle.crt']) {
+		let st = stat(p);
+		if (st && st.size > 0) { has_ca = true; break; }
+	}
+	return { curl: has_curl, ca_bundle: has_ca, ready: has_curl && has_ca };
+}
+
+function update_dir_ok() {
+	let st = lstat(UPDATE_DIR);
+	return st != null && st.type == 'directory' && st.uid === 0;
+}
+
+function ensure_update_dir() {
+	if (!stat('/tmp/run')) mkdir('/tmp/run', 0o755);
+	let st = lstat(UPDATE_DIR);
+	if (!st) {
+		if (!mkdir(UPDATE_DIR, 0o700)) return false;
+		st = lstat(UPDATE_DIR);
+	}
+	if (!st || st.type != 'directory' || st.uid !== 0) return false;
+	chmod(UPDATE_DIR, 0o700);
+	return true;
+}
+
+function acquire_ctl_lock() {
+	let use_sleep = (type(sleep) == 'function');
+	for (let i = 0; i < 10; i++) {
+		if (mkdir(UPDATE_CTL_LOCK, 0o700)) return true;
+		let st = lstat(UPDATE_CTL_LOCK);
+		if (st && (time() - st.mtime) > UPDATE_LOCK_GRACE_SECS) {
+			rmdir(UPDATE_CTL_LOCK);
+			continue;
+		}
+		if (use_sleep) sleep(50);
+		else system(['sleep', '1']);
+	}
+	return false;
+}
+
+function release_ctl_lock() {
+	rmdir(UPDATE_CTL_LOCK);
+}
+
+function read_file_text(path) {
+	let f = open(path, 'r');
+	if (!f) return null;
+	let data = f.read('all');
+	f.close();
+	return data ?? '';
+}
+
+function write_file_text(path, content) {
+	let f = open(path, 'w', 0o600);
+	if (!f) return false;
+	chmod(path, 0o600);
+	let wrote = f.write(content);
+	f.close();
+	return wrote == length(content);
+}
+
+function read_update_log() {
+	let path = UPDATE_DIR + '/output.log';
+	let st = stat(path);
+	if (!st || st.size <= 0) return '';
+	let f = open(path, 'r');
+	if (!f) return '';
+	if (st.size > UPDATE_LOG_MAX)
+		f.seek(st.size - UPDATE_LOG_MAX, 0);
+	let raw = f.read(UPDATE_LOG_MAX) ?? '';
+	f.close();
+	return trim(raw);
+}
+
+function is_pid_alive(pid_str) {
+	if (type(pid_str) != 'string' || match(pid_str, /^[1-9][0-9]*$/) == null) return false;
+	return stat('/proc/' + pid_str) != null && system(['kill', '-0', pid_str]) === 0;
+}
+
+function parse_result_file(raw) {
+	let rc = null, finished = null;
+	for (let line in split(raw, '\n')) {
+		let m_rc = match(line, /^rc=(-?[0-9]+)$/);
+		if (m_rc) rc = int(m_rc[1]);
+		let m_fin = match(line, /^finished=([0-9]+)$/);
+		if (m_fin) finished = int(m_fin[1]);
+	}
+	return { rc: rc, finished: finished };
+}
+
+function read_update_state() {
+	if (!update_dir_ok()) return { ok: true, state: 'idle' };
+
+	let result_raw = read_file_text(UPDATE_DIR + '/result');
+	let pid_raw = read_file_text(UPDATE_DIR + '/pid');
+	let started_raw = read_file_text(UPDATE_DIR + '/started');
+	let lock_st = lstat(UPDATE_LOCK);
+	let output = read_update_log();
+
+	if (result_raw == null && pid_raw == null && started_raw == null && lock_st == null)
+		return { ok: true, state: 'idle' };
+
+	let started_at = null;
+	if (started_raw != null) {
+		let s = trim(started_raw);
+		if (match(s, /^[0-9]+$/) != null) started_at = int(s);
+	}
+
+	if (result_raw != null) {
+		let parsed = parse_result_file(result_raw);
+		let rc = parsed.rc != null ? parsed.rc : 1;
+		return {
+			ok: true,
+			state: rc === 0 ? 'done' : 'error',
+			code: rc,
+			started_at: started_at,
+			finished_at: parsed.finished,
+			output: output
+		};
+	}
+
+	let pid = pid_raw != null ? trim(pid_raw) : '';
+	if (is_pid_alive(pid)) {
+		return {
+			ok: true,
+			state: 'running',
+			started_at: started_at,
+			output: output
+		};
+	}
+
+	if (lock_st != null && (time() - lock_st.mtime) < UPDATE_LOCK_GRACE_SECS) {
+		return {
+			ok: true,
+			state: 'running',
+			started_at: started_at,
+			output: output
+		};
+	}
+
+	return {
+		ok: true,
+		state: 'error',
+		started_at: started_at,
+		output: output || 'Update process stopped unexpectedly'
+	};
 }
 
 function make_secret_file(secret) {
@@ -107,6 +278,8 @@ const methods = {
 			let data = read_status();
 			if (data.error) return data;
 			data.service_enabled = access(INIT_SCRIPT, 'x') ? (system([INIT_SCRIPT, 'enabled']) === 0) : false;
+			data.package_manager = detect_package_manager();
+			data.update_prerequisites = detect_update_prereqs(data);
 			return data;
 		}
 	},
@@ -215,13 +388,14 @@ const methods = {
 	set_settings: {
 		args: {
 			gateway: true, accept_routes: true, manage_firewall: true, fwmark: 'string',
-			accept_dns: true, dns_manage_os: true, dns_listen: 'string', exit_node: true
+			accept_dns: true, dns_manage_os: true, dns_listen: 'string', exit_node: true,
+			update_channel: 'string', remote_updates: true
 		},
 		call: function(req) {
 			let args = req.args || {}, err = check_bin();
 			if (err) return err;
 
-			let route_flags = [], dns_flags = [], exit_arg = null;
+			let route_flags = [], dns_flags = [], update_flags = [], exit_arg = null;
 			err = add_bool_flags(args, { gateway: '--gateway', accept_routes: '--accept', manage_firewall: '--manage-firewall' }, route_flags);
 			if (err) return err;
 			if (args.fwmark != null) {
@@ -247,12 +421,25 @@ const methods = {
 				push(dns_flags, '--listen ' + shellquote(listen));
 			}
 
-			if (!length(route_flags) && !length(dns_flags) && exit_arg == null) return fail('No settings specified');
+			if (args.update_channel != null) {
+				if (!is_valid_channel(args.update_channel))
+					return fail('Invalid update channel (expected release or main)');
+				push(update_flags, '--channel ' + args.update_channel);
+			}
+			if (args.remote_updates != null) {
+				if (type(args.remote_updates) != 'bool')
+					return fail('Invalid remote_updates value');
+				push(update_flags, '--remote ' + (args.remote_updates ? 'on' : 'off'));
+			}
+
+			if (!length(route_flags) && !length(dns_flags) && exit_arg == null && !length(update_flags))
+				return fail('No settings specified');
 
 			let outputs = [];
 			for (let step in [
 				[route_flags, 'routes', 'Failed to update routing settings'],
-				[dns_flags, 'dns', 'Failed to update DNS settings']
+				[dns_flags, 'dns', 'Failed to update DNS settings'],
+				[update_flags, 'update', 'Failed to update update settings']
 			]) {
 				if (!length(step[0])) continue;
 				let res = run_cmd(sprintf('%s %s %s 2>&1', shellquote(WARREN_BIN), step[1], join(' ', step[0])));
@@ -265,6 +452,154 @@ const methods = {
 				if (!res.ok) return fail(join('\n', outputs) || 'Failed to update exit node setting');
 			}
 			return { ok: true, output: join('\n', outputs) };
+		}
+	},
+
+	update_check: {
+		args: { channel: 'string' },
+		call: function(req) {
+			let args = req.args || {}, err = check_bin();
+			if (err) return err;
+
+			let channel = null;
+			if (args.channel != null && args.channel != '') {
+				if (!is_valid_channel(args.channel))
+					return fail('Invalid update channel (expected release or main)');
+				channel = args.channel;
+			}
+
+			let st = read_status();
+			let prereqs = detect_update_prereqs(st);
+			let pkg_mgr = detect_package_manager();
+
+			let cmd = sprintf('%s update --check --json', shellquote(WARREN_BIN));
+			if (channel != null) cmd += ' --channel ' + channel;
+			cmd += ' 2>&1';
+
+			let res = run_cmd(cmd);
+			if (!res.ok) {
+				return {
+					ok: false,
+					output: res.output || 'Update check failed',
+					prerequisites: prereqs,
+					package_manager: pkg_mgr
+				};
+			}
+
+			let data = null;
+			if (res.output != '') {
+				try { data = json(res.output); } catch (e) { data = null; }
+			}
+			if (type(data) != 'object') {
+				return {
+					ok: false,
+					output: 'Invalid JSON response from warren update --check',
+					prerequisites: prereqs,
+					package_manager: pkg_mgr
+				};
+			}
+
+			return {
+				ok: true,
+				channel: data.channel,
+				current_version: data.current_version,
+				latest_version: data.latest_version,
+				latest_tag: data.latest_tag,
+				update_available: data.update_available === true,
+				prerequisites: type(data.prerequisites) == 'object' ? data.prerequisites : prereqs,
+				package_manager: pkg_mgr
+			};
+		}
+	},
+
+	update_status: {
+		call: function() {
+			return read_update_state();
+		}
+	},
+
+	update_apply: {
+		call: function() {
+			let err = check_bin();
+			if (err) return err;
+
+			let st = read_status();
+			if (!st.error && !st.registered)
+				return fail('Enroll this router before running an update from LuCI.');
+
+			let prereqs = detect_update_prereqs(st);
+			if (!prereqs.ready)
+				return fail('Missing OpenWrt update prerequisites (curl and ca-bundle).');
+
+			if (!ensure_update_dir())
+				return fail('Failed to prepare private update state directory.');
+
+			if (!acquire_ctl_lock())
+				return { ok: true, started: false, already_running: true, state: 'running', output: 'An update is already in progress.' };
+
+			let start_locked = function() {
+				let lock_st = lstat(UPDATE_LOCK);
+				if (lock_st != null) {
+					let pid_raw = read_file_text(UPDATE_DIR + '/pid');
+					let pid = pid_raw != null ? trim(pid_raw) : '';
+					if (is_pid_alive(pid) || (time() - lock_st.mtime) < UPDATE_LOCK_GRACE_SECS)
+						return { ok: true, started: false, already_running: true, state: 'running', output: 'An update is already in progress.' };
+					rmdir(UPDATE_LOCK);
+					unlink(UPDATE_DIR + '/pid');
+				}
+
+				if (!mkdir(UPDATE_LOCK, 0o700))
+					return { ok: true, started: false, already_running: true, state: 'running', output: 'An update is already in progress.' };
+
+				unlink(UPDATE_DIR + '/result');
+				unlink(UPDATE_DIR + '/result.tmp');
+				unlink(UPDATE_DIR + '/pid');
+				unlink(UPDATE_DIR + '/output.log');
+
+				if (!write_file_text(UPDATE_DIR + '/started', sprintf('%d\n', time()))) {
+					rmdir(UPDATE_LOCK);
+					return fail('Failed to write update start timestamp.');
+				}
+
+				let child_script =
+					'trap "" HUP; ' +
+					'dir="$1"; bin="$2"; child_pid=""; ' +
+					'cleanup() { rm -f "$dir/pid"; rmdir "$dir/lock" 2>/dev/null || true; }; ' +
+					'on_term() { [ -n "$child_pid" ] && kill "$child_pid" 2>/dev/null || true; cleanup; exit 143; }; ' +
+					'on_int() { [ -n "$child_pid" ] && kill "$child_pid" 2>/dev/null || true; cleanup; exit 130; }; ' +
+					'trap cleanup EXIT; trap on_term TERM; trap on_int INT; ' +
+					'printf "%d\\n" "$$" > "$dir/pid"; ' +
+					'"$bin" update > "$dir/output.log" 2>&1 & ' +
+					'child_pid=$!; ' +
+					'wait "$child_pid"; ' +
+					'rc=$?; ' +
+					'child_pid=""; ' +
+					'printf "rc=%d\\nfinished=%s\\n" "$rc" "$(date +%s)" > "$dir/result.tmp"; ' +
+					'mv -f "$dir/result.tmp" "$dir/result"';
+
+				let outer_script = sprintf(
+					'umask 077; /bin/sh -c %s warren-update %s %s </dev/null >/dev/null 2>&1 &',
+					shellquote(child_script), shellquote(UPDATE_DIR), shellquote(WARREN_BIN)
+				);
+
+				let rc = system(['/bin/sh', '-c', outer_script]);
+				if (rc !== 0) {
+					rmdir(UPDATE_LOCK);
+					unlink(UPDATE_DIR + '/started');
+					return fail(sprintf('Failed to start update process (exit code %d)', type(rc) == 'int' ? rc : -1));
+				}
+
+				return { ok: true, started: true, state: 'running' };
+			};
+
+			let result = null;
+			try {
+				result = start_locked();
+			} catch (e) {
+				result = fail(sprintf('Failed to start update process: %s', e));
+			}
+			release_ctl_lock();
+			return result;
 		}
 	}
 };
