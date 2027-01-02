@@ -9,7 +9,7 @@ use warren_server::acl::Subject;
 use warren_server::agent_api::control_router;
 use warren_server::api;
 use warren_server::config::server_ip;
-use warren_server::db::DEFAULT_DNS_DOMAIN;
+use warren_server::db::{DEFAULT_DNS_DOMAIN, UpdateConsent};
 use warren_server::state::AppState;
 
 #[tokio::test]
@@ -54,7 +54,10 @@ async fn dns_rules_crud_permissions_gateway_hints_and_audit() {
         json!([{ "device_id": gw, "device_name": "office-gw", "cidr": "192.168.10.0/24", "active": false }])
     );
 
-    state.db.set_device_gateway_enabled(gw, true).unwrap();
+    state
+        .db
+        .device_report(gw, "office-gw", "linux-x86_64", "0.4.0", UpdateConsent::Unreported, None, true, false)
+        .unwrap();
     state.rebuild().unwrap();
 
     let (s, r_alpha) = admin
@@ -234,14 +237,9 @@ fn setup_acl_dns_fixture() -> (Arc<AppState>, i64) {
 }
 
 #[tokio::test]
-async fn acl_filtering_of_hosts_and_rules_and_legacy_capability_gating() {
+async fn acl_filtering_of_hosts_and_rules() {
     let (state, _gw) = setup_acl_dns_fixture();
     let control = control_router(state.clone());
-
-    let legacy_raw = poll_raw(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1")).await;
-    assert!(
-        !legacy_raw.contains("dns_domain=") && !legacy_raw.contains("dns_rule=") && !legacy_raw.contains("dns_host=")
-    );
 
     let expected_partial = vec![
         DnsRule {
@@ -255,7 +253,7 @@ async fn acl_filtering_of_hosts_and_rules_and_legacy_capability_gating() {
             label: "Mesh DNS".into(),
         },
     ];
-    let before_optin = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let before_optin = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!(before_optin.dns.domain.as_deref(), Some("warren.internal"));
     assert_eq!(
         before_optin.dns.hosts,
@@ -267,24 +265,17 @@ async fn acl_filtering_of_hosts_and_rules_and_legacy_capability_gating() {
     );
     assert_eq!(before_optin.dns.rules, expected_partial);
 
-    let gw_cfg =
-        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1&gateway=1&dns=1")).await;
+    let gw_cfg = poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&gateway=1")).await;
     assert!(gw_cfg.dns.rules.iter().any(|r| r.domain == "corp.local"));
 
-    let alice_after = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let alice_after = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!(
         alice_after.dns.rules.iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(),
         ["corp.local", "hybrid.example", "mesh-dns.local"]
     );
     assert_eq!(alice_after.dns.rules.iter().find(|r| r.domain == "hybrid.example").unwrap().nameservers.len(), 2);
 
-    let dns_only = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&dns=1")).await;
-    assert_eq!(
-        (dns_only.dns.domain.as_deref(), dns_only.dns.hosts.len(), dns_only.dns.rules),
-        (Some("warren.internal"), 3, expected_partial)
-    );
-
-    let iso_cfg = poll_config(&control, 5, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let iso_cfg = poll_config(&control, 5, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!(iso_cfg.dns.hosts, vec![DnsHost { name: "alice-iso".into(), address: ip(5) }]);
     assert_eq!(
         iso_cfg.dns.rules,
@@ -295,7 +286,7 @@ async fn acl_filtering_of_hosts_and_rules_and_legacy_capability_gating() {
         }]
     );
 
-    let bob_ok_cfg = poll_config(&control, 7, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let bob_ok_cfg = poll_config(&control, 7, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!(
         bob_ok_cfg.dns.hosts,
         vec![
@@ -309,21 +300,24 @@ async fn acl_filtering_of_hosts_and_rules_and_legacy_capability_gating() {
         ["corp.local", "hybrid.example"]
     );
 
-    let bob_denied_cfg = poll_config(&control, 6, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let bob_denied_cfg = poll_config(&control, 6, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!(bob_denied_cfg.dns.rules.iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(), ["hybrid.example"]);
 }
 
 #[tokio::test]
 async fn settings_dns_domain_changes_toggle_internal_naming_without_affecting_rules() {
     let (state, gw) = setup_acl_dns_fixture();
-    state.db.set_device_gateway_enabled(gw, true).unwrap();
+    state
+        .db
+        .device_report(gw, "office-gw", "linux-x86_64", "0.4.0", UpdateConsent::Unreported, None, true, false)
+        .unwrap();
     state.rebuild().unwrap();
     let (admin, control) = (Api::new(&api::router(state.clone()), Some("admin-tok")), control_router(state.clone()));
 
     let (s, settings) = admin.patch("/settings", json!({ "dns_domain": "" })).await;
     assert_eq!((s, &settings["dns_domain"]), (StatusCode::OK, &json!("")));
 
-    let disabled_cfg = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let disabled_cfg = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!((disabled_cfg.dns.domain, disabled_cfg.dns.hosts, disabled_cfg.dns.rules.len()), (None, vec![], 3));
 
     let (s, dev_view) = admin.get(&format!("/devices/{gw}")).await;
@@ -331,7 +325,7 @@ async fn settings_dns_domain_changes_toggle_internal_naming_without_affecting_ru
 
     let (s, settings) = admin.patch("/settings", json!({ "dns_domain": "mesh.example.com" })).await;
     assert_eq!((s, &settings["dns_domain"]), (StatusCode::OK, &json!("mesh.example.com")));
-    let custom_cfg = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&dns=1")).await;
+    let custom_cfg = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!((custom_cfg.dns.domain.as_deref(), custom_cfg.dns.hosts.len()), (Some("mesh.example.com"), 3));
 }
 
@@ -343,13 +337,13 @@ async fn long_poll_pushes_and_withdraws_dns_changes() {
     state.rebuild().unwrap();
     let (admin, control) = (Api::new(&api::router(state.clone()), Some("admin-tok")), control_router(state.clone()));
 
-    let initial = poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&dns=1")).await;
+    let initial = poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     assert_eq!(
         (&initial.dns.rules, &initial.dns.hosts),
         (&vec![], &vec![DnsHost { name: "laptop".into(), address: ip(2) }])
     );
 
-    let q1 = format!("{E2EE_POLL}&agent=0.4.0&dns=1&v={}&wait=30", initial.version);
+    let q1 = format!("{E2EE_POLL}&agent=0.4.0&v={}&wait=30", initial.version);
     let wait_add = poll_config(&control, 2, &q1);
     tokio::pin!(wait_add);
     tokio::select! { biased; _ = &mut wait_add => panic!("long poll returned early"), () = tokio::task::yield_now() => {} }
@@ -361,7 +355,7 @@ async fn long_poll_pushes_and_withdraws_dns_changes() {
     let after_add = tokio::time::timeout(Duration::from_secs(2), wait_add).await.unwrap();
     assert_eq!((after_add.dns.rules.len(), after_add.dns.rules[0].domain.as_str()), (1, "lab.internal"));
 
-    let q2 = format!("{E2EE_POLL}&agent=0.4.0&dns=1&v={}&wait=30", after_add.version);
+    let q2 = format!("{E2EE_POLL}&agent=0.4.0&v={}&wait=30", after_add.version);
     let wait_del = poll_config(&control, 2, &q2);
     tokio::pin!(wait_del);
     tokio::select! { biased; _ = &mut wait_del => panic!("long poll returned early"), () = tokio::task::yield_now() => {} }
@@ -369,7 +363,7 @@ async fn long_poll_pushes_and_withdraws_dns_changes() {
     let after_del = tokio::time::timeout(Duration::from_secs(2), wait_del).await.unwrap();
     assert_eq!(after_del.dns.rules, []);
 
-    let q3 = format!("{E2EE_POLL}&agent=0.4.0&dns=1&v={}&wait=30", after_del.version);
+    let q3 = format!("{E2EE_POLL}&agent=0.4.0&v={}&wait=30", after_del.version);
     let wait_rename = poll_config(&control, 2, &q3);
     tokio::pin!(wait_rename);
     tokio::select! { biased; _ = &mut wait_rename => panic!("long poll returned early"), () = tokio::task::yield_now() => {} }

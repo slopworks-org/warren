@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use warren_proto::register::{RegToken, sign_request, verify_reply};
 use warren_proto::{AgentConfig, Kv, REGISTER_PATH, codec};
-use warren_server::db::{DeviceKind, RegTokenRow};
+use warren_server::db::RegTokenRow;
 use warren_server::http::ClientIp;
 use warren_server::util::now;
 
@@ -91,7 +91,7 @@ async fn android_qr_uses_scoped_one_time_agent_tokens() {
     let config = AgentConfig::from_kv(&reply).unwrap();
     assert_eq!(config.name, "Lab phone");
     let device = state.db.device(i64::try_from(config.device_id).unwrap()).unwrap().unwrap();
-    assert_eq!((device.user_id, device.kind, device.os.as_str()), (user, DeviceKind::Agent, "android"));
+    assert_eq!((device.user_id, device.os.as_str()), (user, "android"));
     assert_eq!(
         client.request(registration(&uri, &token, "another-nonce")).await.unwrap().status(),
         StatusCode::FORBIDDEN

@@ -9,7 +9,7 @@ use warren_server::api;
 use warren_server::db::Db;
 
 async fn route_peer_names(control: &Router, host: u16) -> Vec<String> {
-    poll(control, host, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::OK)
+    poll(control, host, &format!("{E2EE_POLL}&route_pages=true"), StatusCode::OK)
         .await
         .get_all("route_peer")
         .map(|row| row.splitn(3, ' ').nth(2).unwrap_or_default().to_string())

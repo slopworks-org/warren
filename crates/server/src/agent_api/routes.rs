@@ -15,7 +15,7 @@ use warren_proto::codec;
 const PAGE_BYTES: usize = 64 * 1024;
 const PAGE_FIELDS_BYTES: usize = "route_peers=2\nroute_revision=\nroute_next=\n".len() + 64 + 15;
 
-pub(super) fn row(device: &Device) -> String {
+fn row(device: &Device) -> String {
     // Keep the existing wire identity across renames, address changes and database
     // upgrades, without exposing the WireGuard key in the directory.
     let id = codec::hex_encode(&Sha256::digest(device.public_key.as_bytes())[..16]);

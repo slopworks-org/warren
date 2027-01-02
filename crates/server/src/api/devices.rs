@@ -5,7 +5,7 @@ use super::routes::map_route_db_err;
 use super::{ApiError, ApiResult, Auth, Caller, JsonResult, ServerState, ok, rebuild, required_name};
 use crate::agent_api::clean_name;
 use crate::auth::Perm;
-use crate::db::{Device, DeviceKind, RegTokenRow, UpdateRequest, is_gateway_eligible_device};
+use crate::db::{Device, RegTokenRow, UpdateRequest, is_gateway_eligible_device};
 use crate::state::AppState;
 use crate::util::{now, random};
 use axum::Json;
@@ -55,7 +55,7 @@ pub async fn get_one(State(state): ServerState, auth: Auth, Path(id): Path<i64>)
 /// `POST /api/v1/devices/{id}/update`: requests the current release for an opted-in device.
 pub async fn request_update(caller: Caller, Path(id): Path<i64>) -> JsonResult {
     let device = visible(&caller.state, &caller.auth, id)?;
-    if device.kind != DeviceKind::Agent || !device.enabled || device.remote_updates != Some(true) {
+    if !device.enabled || device.remote_updates != Some(true) || device.update_generation.is_none() {
         return Err(ApiError::Conflict("This device must be enabled and allow updates locally.".into()));
     }
     let target = caller
@@ -136,9 +136,6 @@ pub struct UpdateReq {
 /// `PATCH /api/v1/devices/{id}`: rename, update DNS name, disable/enable, approve exit node, or update group memberships.
 pub async fn update(caller: Caller, Path(id): Path<i64>, Json(req): Json<UpdateReq>) -> JsonResult {
     let d = visible(&caller.state, &caller.auth, id)?;
-    if d.kind != DeviceKind::Agent && req.enabled == Some(true) {
-        return Err(ApiError::Conflict("legacy manual devices cannot be enabled; enroll with the Warren agent".into()));
-    }
     if req.exit_node_approved == Some(true) && !is_gateway_eligible_device(&d) {
         return Err(ApiError::bad("Only Linux and OpenWrt devices can act as exit nodes."));
     }

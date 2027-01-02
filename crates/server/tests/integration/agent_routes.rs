@@ -10,8 +10,7 @@ use warren_server::agent_api::control_router;
 use warren_server::update::Release;
 use warren_server::wg::PeerStats;
 
-const PAGED_CONFIG: &str =
-    "/agent/v1/config?e2ee=1&session=0123456789abcdef0123456789abcdef&route_peers=1&route_pages=true";
+const PAGED_CONFIG: &str = "/agent/v1/config?session=0123456789abcdef0123456789abcdef&route_pages=true";
 const PAGE_LIMIT: usize = 64 * 1024;
 const CONFIG_LIMIT: usize = 256 * 1024;
 
@@ -31,17 +30,22 @@ async fn update_requests_are_per_device_and_require_current_local_consent() {
     let admin = warren_server::api::router(state.clone());
     let (owner_api, other_api, control) =
         (Api::new(&admin, Some("owner-secret")), Api::new(&admin, Some("other-secret")), control_router(state.clone()));
-    let legacy = format!("{E2EE_POLL}&agent=0.4.0");
+    let no_policy = format!("{E2EE_POLL}&agent=0.4.0");
     let off = format!("{E2EE_POLL}&agent=0.4.0&remote_updates=0");
-    let on = format!("{E2EE_POLL}&agent=0.4.0&remote_updates=1");
-    for query in [&legacy, &off] {
+    let no_generation = format!("{E2EE_POLL}&agent=0.4.0&remote_updates=1");
+    let epoch = "0123456789abcdef0123456789abcdef";
+    let on = |version, generation| {
+        format!("{E2EE_POLL}&agent={version}&remote_updates=1&update_generation={epoch}%3A{generation}")
+    };
+    let on1 = on("0.4.0", 1);
+    for query in [&no_policy, &off, &no_generation] {
         assert!(poll(&control, 2, query, StatusCode::OK).await.get("update").is_none());
         assert_eq!(upd(&owner_api, first).await, StatusCode::CONFLICT);
     }
-    let cfg = poll(&control, 2, &on, StatusCode::OK).await;
-    poll(&control, 3, &on, StatusCode::OK).await;
+    let cfg = poll(&control, 2, &on1, StatusCode::OK).await;
+    poll(&control, 3, &on1, StatusCode::OK).await;
     assert_eq!(upd(&other_api, first).await, StatusCode::NOT_FOUND);
-    let query = format!("{on}&v={}&wait=30", cfg.req("version").unwrap());
+    let query = format!("{on1}&v={}&wait=30", cfg.req("version").unwrap());
     let waiting = poll(&control, 2, &query, StatusCode::OK);
     tokio::pin!(waiting);
     tokio::select! {
@@ -52,34 +56,33 @@ async fn update_requests_are_per_device_and_require_current_local_consent() {
     assert_eq!(upd(&owner_api, first).await, StatusCode::OK);
     let reply = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap();
     assert_eq!(reply.get("update"), Some("9.0.0"));
+    assert_eq!(reply.get("update_generation"), Some(format!("{epoch}:1").as_str()));
     assert_eq!(upd(&owner_api, first).await, StatusCode::OK);
     let audit = state.db.audit_page(Some(owner), None, 50).unwrap();
     assert_eq!(audit.iter().filter(|e| e.action == "device.update.request").count(), 1);
-    assert!(poll(&control, 3, &on, StatusCode::OK).await.get("update").is_none());
+    assert!(poll(&control, 3, &on1, StatusCode::OK).await.get("update").is_none());
     assert!(state.db.device(second).unwrap().unwrap().update_target.is_none());
 
     assert!(poll(&control, 2, &off, StatusCode::OK).await.get("update").is_none());
     let device = state.db.device(first).unwrap().unwrap();
     assert_eq!((device.remote_updates, device.update_target), (Some(false), None));
     assert_eq!(upd(&owner_api, first).await, StatusCode::CONFLICT);
-    poll(&control, 2, &on, StatusCode::OK).await;
+    poll(&control, 2, &on1, StatusCode::OK).await;
     assert_eq!(upd(&owner_api, first).await, StatusCode::OK);
-    let updated = poll(&control, 2, &format!("{E2EE_POLL}&agent=9.0.0&remote_updates=1"), StatusCode::OK).await;
+    let updated = poll(&control, 2, &on("9.0.0", 1), StatusCode::OK).await;
     assert!(updated.get("update").is_none());
     assert!(state.db.device(first).unwrap().unwrap().update_target.is_none());
 
-    let epoch = "0123456789abcdef0123456789abcdef";
-    let query = |generation| format!("{on}&update_generation={epoch}%3A{generation}");
-    poll(&control, 2, &query(1), StatusCode::OK).await;
+    poll(&control, 2, &on("0.4.0", 1), StatusCode::OK).await;
     assert_eq!(upd(&owner_api, first).await, StatusCode::OK);
-    let first_hint = poll(&control, 2, &query(1), StatusCode::OK).await;
+    let first_hint = poll(&control, 2, &on("0.4.0", 1), StatusCode::OK).await;
     assert_eq!(first_hint.get("update"), Some("9.0.0"));
     assert_eq!(first_hint.get("update_generation"), Some(format!("{epoch}:1").as_str()));
-    let reenabled = poll(&control, 2, &query(3), StatusCode::OK).await;
+    let reenabled = poll(&control, 2, &on("0.4.0", 3), StatusCode::OK).await;
     assert!(reenabled.get("update").is_none());
     assert!(state.db.device(first).unwrap().unwrap().update_target.is_none());
     assert_eq!(upd(&owner_api, first).await, StatusCode::OK);
-    let fresh = poll(&control, 2, &query(3), StatusCode::OK).await;
+    let fresh = poll(&control, 2, &on("0.4.0", 3), StatusCode::OK).await;
     assert_eq!(fresh.get("update"), Some("9.0.0"));
     assert_eq!(fresh.get("update_generation"), Some(format!("{epoch}:3").as_str()));
 }
@@ -98,7 +101,9 @@ async fn changing_the_channel_clears_queued_targets_and_uses_the_new_catalog() {
     let (api, control) =
         (Api::new(&warren_server::api::router(state.clone()), Some("secret")), control_router(state.clone()));
     let path = format!("/devices/{id}/update");
-    let report = |v, ch| format!("{E2EE_POLL}&agent={v}&remote_updates=1&update_channel={ch}");
+    let epoch = "0123456789abcdef0123456789abcdef";
+    let report =
+        |v, ch| format!("{E2EE_POLL}&agent={v}&remote_updates=1&update_generation={epoch}%3A1&update_channel={ch}");
     let on_main = report("0.4.0", "main");
     poll(&control, 2, &on_main, StatusCode::OK).await;
     let view =
@@ -119,7 +124,7 @@ async fn changing_the_channel_clears_queued_targets_and_uses_the_new_catalog() {
 }
 
 fn rows(reply: &Kv) -> Vec<(&str, &str, &str)> {
-    assert!(matches!(reply.get("route_peers"), Some("1" | "2")));
+    assert_eq!(reply.get("route_peers"), Some("2"));
     reply
         .get_all("route_peer")
         .map(|row| {
@@ -176,16 +181,14 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
     let router = control_router(state.clone());
 
     let base = poll(&router, 2, E2EE_POLL, StatusCode::OK).await;
-    let display = poll(&router, 2, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::OK).await;
+    let display = poll(&router, 2, &format!("{E2EE_POLL}&route_pages=true"), StatusCode::OK).await;
     let peers = rows(&display);
     assert_eq!(
         peers.iter().map(|&(_, address, name)| (address, name)).collect::<Vec<_>>(),
         [("10.77.0.3", "Home NAS"), ("10.77.0.4", "Peer A"), ("10.77.0.5", "Symmetric peer")]
     );
     assert_eq!(base.get("route_peers"), None);
-    let small = control_kv(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT).await;
-    assert_eq!(small.get("route_next"), Some("end"));
-    assert_eq!(rows(&small), peers);
+    assert_eq!(display.get("route_next"), Some("end"));
     let mut actual = AgentConfig::from_kv(&display).unwrap();
     let expected = AgentConfig::from_kv(&base).unwrap();
     assert_ne!(actual.version, expected.version);
@@ -197,14 +200,14 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
     );
     for h in [6, 7] {
         assert_eq!(
-            poll(&router, h, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::FORBIDDEN).await.get("route_peers"),
+            poll(&router, h, &format!("{E2EE_POLL}&route_pages=true"), StatusCode::FORBIDDEN).await.get("route_peers"),
             None
         );
     }
 
     let version = display.req("version").unwrap();
-    poll(&router, 2, &format!("{E2EE_POLL}&route_peers=1&v={version}"), StatusCode::NOT_MODIFIED).await;
-    let query = format!("{E2EE_POLL}&route_peers=1&v={version}&wait=30");
+    poll(&router, 2, &format!("{E2EE_POLL}&route_pages=true&v={version}"), StatusCode::NOT_MODIFIED).await;
+    let query = format!("{E2EE_POLL}&route_pages=true&v={version}&wait=30");
     let pending = poll(&router, 2, &query, StatusCode::OK);
     tokio::pin!(pending);
     assert!(!tokio::select! { biased; _ = &mut pending => true, () = tokio::task::yield_now() => false });
@@ -217,7 +220,7 @@ async fn route_display_follows_symmetric_acl_and_live_device_state() {
 
     state.db.delete_device(nas).unwrap();
     state.rebuild().unwrap();
-    let query = format!("{E2EE_POLL}&route_peers=1&v={}", changed.req("version").unwrap());
+    let query = format!("{E2EE_POLL}&route_pages=true&v={}", changed.req("version").unwrap());
     assert_eq!(rows(&poll(&router, 2, &query, StatusCode::OK).await), []);
     poll(&router, 2, &format!("{E2EE_POLL}&v={}", base.req("version").unwrap()), StatusCode::OK).await;
 }
@@ -233,15 +236,13 @@ async fn route_display_is_bounded_and_ordered() {
     }
     state.rebuild().unwrap();
     let router = control_router(state);
-    let reply = poll(&router, 2, &format!("{E2EE_POLL}&route_peers=1"), StatusCode::OK).await;
-    let peers = rows(&reply);
+    let first = control_kv(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT).await;
+    let peers = rows(&first);
     assert_eq!(peers.len(), 256);
     for (host, (_, address, name)) in (3..).zip(peers) {
         assert_eq!(address, ip(host).to_string());
         assert_eq!(name.chars().count(), if host == 3 { 64 } else { 1 });
     }
-    let first = control_kv(&router, 2, PAGED_CONFIG, StatusCode::OK, PAGE_LIMIT).await;
-    assert_eq!(rows(&first).len(), 256);
     let rest = enumerate(&router, &first).await;
     assert_eq!(
         (rest.len(), rows(&rest[0].1).len(), rows(&rest[0].1).last().unwrap().1),
@@ -381,11 +382,8 @@ async fn all_peers_require_e2ee_and_hub_collision_is_excluded() {
     let control = control_router(Arc::clone(&state));
     poll(&control, 5, E2EE_POLL, StatusCode::FORBIDDEN).await;
     assert!(state.snapshot().peers.iter().all(|peer| peer.ip != ip(5)));
-    for q in ["e2ee=1", "e2ee=1&session=", "e2ee=1&session=1234", "e2ee=1&session=0123456789abcdef0123456789abcdeg"] {
+    for q in ["", "agent=old", "session=", "session=1234", "session=0123456789abcdef0123456789abcdeg"] {
         poll(&control, 2, q, StatusCode::BAD_REQUEST).await;
-    }
-    for q in ["", "agent=old", "e2ee=0&session=0123456789abcdef0123456789abcdef"] {
-        poll(&control, 2, q, StatusCode::UPGRADE_REQUIRED).await;
     }
     let config = poll_config(&control, 2, E2EE_POLL).await;
     assert_eq!(config.peers[0].allowed_ips, ["10.77.0.0/16"]);
