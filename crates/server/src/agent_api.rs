@@ -3,9 +3,9 @@
 
 mod routes;
 
-use crate::db::{DbError, Device, ReceiptSigner, is_gateway_eligible_os};
+use crate::db::{DbError, Device, ReceiptSigner, UpdateConsent, is_gateway_eligible_os};
 use crate::lan::LanReport;
-use crate::state::{AppState, ClientCaps, Snapshot};
+use crate::state::{AppState, Snapshot};
 use crate::util::{fnv64, now, sha256_hex};
 use axum::Router;
 use axum::body::Body;
@@ -153,7 +153,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
         &clip(field("hostname"), 64),
         &os,
         &clip(field("version"), MAX_VERSION_LEN),
-        None,
+        UpdateConsent::Unreported,
         None,
         false,
         false,
@@ -195,16 +195,10 @@ struct PollQuery {
     os: String,
     hostname: String,
     lan: String,
-    e2ee: u8,
     session: String,
     direct_port: u16,
-    wan: Option<u8>,
-    route_peers: u8,
     route_pages: bool,
     gateway: Option<u8>,
-    subnets: Option<u8>,
-    dns: Option<u8>,
-    exit_nodes: Option<u8>,
     exit_node: Option<u8>,
 }
 
@@ -213,12 +207,14 @@ impl PollQuery {
         self.update_channel.as_deref().and_then(warren_proto::UpdateChannel::parse)
     }
 
-    fn update_consent(&self) -> Option<(bool, Option<&str>)> {
-        let enabled = self.remote_updates? == 1;
-        match self.update_generation.as_deref() {
-            Some(generation) if enabled && valid_update_generation(generation) => Some((true, Some(generation))),
-            Some(_) => Some((false, None)),
-            None => Some((enabled, None)),
+    fn update_consent(&self) -> UpdateConsent<'_> {
+        let Some(flag) = self.remote_updates else { return UpdateConsent::Unreported };
+        if flag == 1
+            && let Some(generation) = self.update_generation.as_deref().filter(|g| valid_update_generation(g))
+        {
+            UpdateConsent::Enabled(generation)
+        } else {
+            UpdateConsent::Disabled
         }
     }
 }
@@ -233,25 +229,6 @@ fn valid_update_generation(generation: &str) -> bool {
     })
 }
 
-// Read outgoing pairs from the compiled symmetric ACL, ordered by overlay address.
-fn route_display(snap: &Snapshot, source: Ipv4Addr, budget: usize) -> String {
-    const MARKER: &str = "route_peers=1\n";
-    if budget < MARKER.len() {
-        return String::new();
-    }
-    let mut display = MARKER.to_string();
-    let range = (source, Ipv4Addr::UNSPECIFIED)..=(source, Ipv4Addr::BROADCAST);
-    let peers = snap.acl.e2ee.range(range).filter_map(|(_, ip)| snap.active_device_at(*ip));
-    for device in peers.take(MAX_ROUTE_PEERS) {
-        let row = routes::row(device);
-        if display.len() + row.len() > budget {
-            break;
-        }
-        display.push_str(&row);
-    }
-    display
-}
-
 fn config_body(
     state: &AppState,
     snap: &Snapshot,
@@ -260,20 +237,14 @@ fn config_body(
     secret: [u8; 32],
     relay_bindings: &HashMap<Ipv4Addr, SocketAddr>,
 ) -> (u64, String, Option<HeaderValue>) {
-    let caps = ClientCaps {
-        subnets: q.subnets == Some(1),
-        dns: q.dns == Some(1),
-        exit_nodes: q.exit_nodes == Some(1),
-        wan: q.wan == Some(1),
-    };
-    let mut cfg = state.encrypted_config(snap, device, secret, caps, relay_bindings);
-    if let Some((true, generation)) = q.update_consent() {
+    let mut cfg = state.encrypted_config(snap, device, secret, relay_bindings);
+    if let UpdateConsent::Enabled(generation) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
                 if warren_proto::is_update_available(q.channel().unwrap_or_default(), &target, &q.agent) =>
             {
                 cfg.update = target;
-                cfg.update_generation = generation.map(str::to_string);
+                cfg.update_generation = Some(generation.to_string());
                 cfg.version = 0;
                 crate::state::trim_dns_hosts_to_budget(&mut cfg, MAX_CONFIG_BYTES);
                 cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
@@ -283,24 +254,22 @@ fn config_body(
         }
     }
     let mut body = cfg.to_kv().encode();
-    if q.route_pages || q.route_peers == 1 {
+    if q.route_pages {
         // Reserve room for the new version (a positive 63-bit integer).
         let budget = MAX_CONFIG_BYTES.saturating_sub(body.len() + 19 - cfg.version.to_string().len());
-        let page = q.route_pages.then(|| routes::first_page(state, snap, device, budget));
-        let display = page.as_ref().map_or_else(|| route_display(snap, device.address, budget), routes::Page::encode);
-        if !display.is_empty() {
-            body.push_str(&display);
-            cfg.version = fnv64(body.as_bytes()) >> 1;
-            if display.len() > budget
-                && let Some(header) = page.and_then(|p| p.config_header(cfg.version))
-            {
-                // If there is no room for even the metadata, move it and the
-                // version to a header. No directory rows fit in this case.
-                return (cfg.version, cfg.to_kv().encode_without("version"), Some(header));
-            }
-            body = cfg.to_kv().encode();
-            body.push_str(&display);
+        let page = routes::first_page(state, snap, device, budget);
+        let display = page.encode();
+        body.push_str(&display);
+        cfg.version = fnv64(body.as_bytes()) >> 1;
+        if display.len() > budget
+            && let Some(header) = page.config_header(cfg.version)
+        {
+            // If there is no room for even the metadata, move it and the
+            // version to a header. No directory rows fit in this case.
+            return (cfg.version, cfg.to_kv().encode_without("version"), Some(header));
         }
+        body = cfg.to_kv().encode();
+        body.push_str(&display);
     }
     (cfg.version, body, None)
 }
@@ -321,24 +290,14 @@ async fn config(
     };
     let (id, key, stored_os) = (device.id, device.public_key.clone(), device.os.clone());
     drop(snap);
-    if q.e2ee != 1 {
-        return error(StatusCode::UPGRADE_REQUIRED, "this server requires an E2EE-capable client");
-    }
     let Some(client): Option<[u8; 16]> = codec::hex_decode(&q.session).and_then(|v| v.try_into().ok()) else {
         return error(StatusCode::BAD_REQUEST, "invalid relay session");
     };
-    let effective_os = if q.os.trim().is_empty() { stored_os.as_str() } else { q.os.as_str() };
-    let eligible_os = is_gateway_eligible_os(effective_os);
-    let gateway_enabled = q.gateway == Some(1) && eligible_os;
-    let exit_node_enabled = q.exit_node == Some(1) && eligible_os;
-    if q.agent.is_empty() {
-        if q.gateway.is_some() {
-            state.record_gateway_enabled(id, gateway_enabled);
-        }
-        if q.exit_node.is_some() {
-            state.record_exit_node_enabled(id, exit_node_enabled);
-        }
-    } else {
+    if !q.agent.is_empty() {
+        let effective_os = if q.os.trim().is_empty() { stored_os.as_str() } else { q.os.as_str() };
+        let eligible_os = is_gateway_eligible_os(effective_os);
+        let gateway_enabled = q.gateway == Some(1) && eligible_os;
+        let exit_node_enabled = q.exit_node == Some(1) && eligible_os;
         state.record_agent_report(
             id,
             &clip(&q.hostname, 64),
@@ -351,7 +310,6 @@ async fn config(
         );
         state.record_lan(id, LanReport::parse(&q.lan, q.direct_port));
     }
-    state.record_wan_capable(id, q.wan == Some(1));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(LONG_POLL_SECS + 5));
     let mut rx = state.subscribe();
     let mut new_poll = true;
@@ -366,11 +324,8 @@ async fn config(
             let Some((secret, binding_cleared)) = relay.credential(device, client, new_poll) else {
                 return error(StatusCode::CONFLICT, "relay session superseded");
             };
-            let relay_bindings = if q.wan == Some(1) && state.config.wireguard.wan_peers {
-                relay.bound_addresses(Instant::now())
-            } else {
-                HashMap::new()
-            };
+            let relay_bindings =
+                if state.config.wireguard.wan_peers { relay.bound_addresses(Instant::now()) } else { HashMap::new() };
             drop(relay);
             let cfg =
                 state.policy_installed(&snap).then(|| config_body(&state, &snap, device, &q, secret, &relay_bindings));
@@ -432,7 +387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_poll_gates_wan_endpoints_on_wan_query_param() {
+    async fn config_poll_emits_wan_endpoints_unconditionally() {
         let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
         let certs =
             Arc::new(CertStore::new(TlsMode::SelfSigned, PathBuf::new(), config.admin_host(), None, None).unwrap());
@@ -461,9 +416,9 @@ mod tests {
             }
         };
 
-        let base = "e2ee=1&session=0123456789abcdef0123456789abcdef";
+        let base = "session=0123456789abcdef0123456789abcdef";
         // Establish relay sessions for both devices.
-        let _ = poll_cfg(ip_a, &format!("{base}&wan=1")).await;
+        let _ = poll_cfg(ip_a, base).await;
         let _ = poll_cfg(ip_b, base).await;
         {
             let mut relay = state.relay.lock().unwrap();
@@ -472,16 +427,10 @@ mod tests {
             relay.set_bound_for_test(ip_b, "203.0.113.20:41002".parse().unwrap(), now);
         }
 
-        // B did not send wan=1 -> neither A nor B gets a WAN endpoint.
-        let cfg_a = poll_cfg(ip_a, &format!("{base}&wan=1")).await;
-        assert_eq!(cfg_a.relay.unwrap().peers[0].endpoint, "");
+        // Both peers receive each other's WAN endpoint without capability flags.
         let cfg_b = poll_cfg(ip_b, base).await;
-        assert_eq!(cfg_b.relay.unwrap().peers[0].endpoint, "");
-
-        // Once B sends wan=1, both receive each other's WAN endpoint.
-        let cfg_b = poll_cfg(ip_b, &format!("{base}&wan=1")).await;
         assert_eq!(cfg_b.relay.unwrap().peers[0].endpoint, "198.51.100.10:41001");
-        let cfg_a = poll_cfg(ip_a, &format!("{base}&wan=1")).await;
+        let cfg_a = poll_cfg(ip_a, base).await;
         assert_eq!(cfg_a.relay.unwrap().peers[0].endpoint, "203.0.113.20:41002");
     }
 }

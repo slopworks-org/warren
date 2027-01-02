@@ -654,7 +654,7 @@ fn flows(s: &Scenario, dir: &Path, dev: &Netns, admin: &mut Client, agent_bin: &
     check_audit(admin, &bob);
 }
 
-fn check_trial_and_non_e2ee_rejection(
+fn check_trial_and_invalid_session_rejection(
     dev: &Netns,
     admin: &Client,
     agent_bin: &str,
@@ -664,18 +664,18 @@ fn check_trial_and_non_e2ee_rejection(
 ) {
     use warren_proto::{AgentConfig, CONFIG_PATH, Kv, REGISTER_PATH, codec, register};
 
-    let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "legacy" })));
+    let token = admin.ok("POST", "/devices/tokens", Some(json!({ "name": "trial" })));
     let token = register::RegToken::parse(token["token"].as_str().unwrap()).unwrap();
     let key = [42; 32];
     let public = x25519_dalek::x25519(key, x25519_dalek::X25519_BASEPOINT_BYTES);
     let mut request = Kv::new();
     request.push("token_id", token.id_hex());
     request.push("pubkey", codec::encode_key(&public));
-    request.push("nonce", "legacy-enrollment");
+    request.push("nonce", "trial-enrollment");
     register::sign_request(&token.secret, &mut request);
     let receipt = must(&["curl", "-fsS", "--data-binary", &request.encode(), &format!("{url}{REGISTER_PATH}")]);
     let receipt = Kv::parse(&receipt).unwrap();
-    assert!(register::verify_reply(&token.secret, "legacy-enrollment", &receipt));
+    assert!(register::verify_reply(&token.secret, "trial-enrollment", &receipt));
     let mut config = AgentConfig::from_kv(&receipt).unwrap().to_kv();
     config.push("server", url);
     config.push("interface", iface);
@@ -693,10 +693,10 @@ fn check_trial_and_non_e2ee_rejection(
     assert_eq!(trial.stdout, b"R", "{}", String::from_utf8_lossy(&trial.stderr));
     assert!(String::from_utf8_lossy(&trial.stderr).contains("waiting for the supervisor to commit"));
 
-    // Restore the worker's tunnel from disk and verify non-E2EE polls are rejected with 426.
+    // Restore the worker's tunnel from disk and verify polls without a relay session are rejected with 400.
     let rollback = fs::read_to_string(dir.join("agent.conf")).unwrap();
-    let legacy = AgentConfig::from_kv(&Kv::parse(&rollback).unwrap()).unwrap();
-    let hub = &legacy.peers[0];
+    let enrolled = AgentConfig::from_kv(&Kv::parse(&rollback).unwrap()).unwrap();
+    let hub = &enrolled.peers[0];
     dev.must(&["ip", "link", "add", iface, "type", "wireguard"]);
     dev.must(&[
         "wg",
@@ -711,13 +711,18 @@ fn check_trial_and_non_e2ee_rejection(
         "allowed-ips",
         &hub.allowed_ips.join(","),
     ]);
-    dev.must(&["ip", "address", "add", &legacy.address, "dev", iface]);
+    dev.must(&["ip", "address", "add", &enrolled.address, "dev", iface]);
     dev.must(&["ip", "link", "set", iface, "up"]);
-    let url = format!("http://{}{CONFIG_PATH}?agent=old", legacy.control);
+    let url = format!("http://{}{CONFIG_PATH}?agent=old", enrolled.control);
     let poll = dev.exec(&["curl", "-sS", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", &url]);
-    assert_eq!(poll.stdout, b"426", "non-E2EE poll must return 426: {}", String::from_utf8_lossy(&poll.stderr));
+    assert_eq!(
+        poll.stdout,
+        b"400",
+        "poll without a relay session must return 400: {}",
+        String::from_utf8_lossy(&poll.stderr)
+    );
     assert_eq!(rollback, config.encode());
-    let device = format!("/devices/{}", legacy.device_id);
+    let device = format!("/devices/{}", enrolled.device_id);
     admin.ok("DELETE", &device, None);
 }
 
@@ -740,7 +745,7 @@ fn register_agent(s: &Scenario, dir: &Path, dev: &Netns, admin: &Client, agent_b
     .map(ToString::to_string)
     .collect();
     let server_url = format!("http://{}.1:{}", s.subnet, s.http_port);
-    check_trial_and_non_e2ee_rejection(dev, admin, agent_bin, &cfg_dir, &iface, &server_url);
+    check_trial_and_invalid_session_rejection(dev, admin, agent_bin, &cfg_dir, &iface, &server_url);
     let up = agent_args(&common, &[agent_bin, "up", "--server", &server_url, "--token", token]);
     let mut force = up.clone();
     force.push("--force");

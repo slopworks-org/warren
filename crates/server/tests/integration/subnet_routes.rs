@@ -6,6 +6,7 @@ use warren_proto::{Ipv4Cidr, PeerRoute, SubnetRoute};
 use warren_server::acl::Subject;
 use warren_server::agent_api::control_router;
 use warren_server::api;
+use warren_server::db::UpdateConsent;
 
 async fn post_route(api: &Api, device_id: i64, body: Value) -> (StatusCode, Value) {
     api.post(&format!("/devices/{device_id}/routes"), Some(body)).await
@@ -44,7 +45,7 @@ async fn route_crud_audit_and_device_view_active_flag() {
     let cidrs: Vec<&str> = list.as_array().unwrap().iter().map(|r| r["cidr"].as_str().unwrap()).collect();
     assert_eq!((s, cidrs), (StatusCode::OK, vec!["192.168.10.0/24", "192.168.20.0/24"]));
 
-    poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1&gateway=1")).await;
+    poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&gateway=1")).await;
     let (s, dev) = alice.get(&format!("/devices/{gw}")).await;
     let routes = dev["routes"].as_array().unwrap();
     assert_eq!((s, &dev["gateway_enabled"], routes.len()), (StatusCode::OK, &json!(true), 2));
@@ -190,25 +191,23 @@ async fn hybrid_gateway_opt_in_and_long_poll_distribution() {
         StatusCode::OK
     );
     assert_eq!(
-        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1&gateway=0"))
-            .await
-            .gateway_routes,
+        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&gateway=0")).await.gateway_routes,
         []
     );
 
-    let client_before = poll_config(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1")).await;
+    let client_before = poll_config(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0")).await;
     let relay_before = client_before.relay.as_ref().unwrap();
     assert_eq!(
         (&relay_before.peers[0].allowed_ips, &relay_before.routes),
         (&vec!["10.77.0.2/32".to_string()], &vec![])
     );
 
-    let q1 = format!("{E2EE_POLL}&agent=0.4.0&subnets=1&v={}&wait=30", client_before.version);
+    let q1 = format!("{E2EE_POLL}&agent=0.4.0&v={}&wait=30", client_before.version);
     let waiting = poll_config(&control, 3, &q1);
     tokio::pin!(waiting);
     tokio::select! { biased; _ = &mut waiting => panic!("long poll returned early"), () = tokio::task::yield_now() => {} }
 
-    let gw_on = poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1&gateway=1")).await;
+    let gw_on = poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&gateway=1")).await;
     let cidr = Ipv4Cidr::parse_subnet("192.168.10.0/24").unwrap();
     assert_eq!(gw_on.gateway_routes, vec![SubnetRoute { cidr, label: "Office LAN".into() }]);
 
@@ -217,15 +216,13 @@ async fn hybrid_gateway_opt_in_and_long_poll_distribution() {
     assert_eq!(relay_after.peers[0].allowed_ips, ["10.77.0.2/32", "192.168.10.0/24"]);
     assert_eq!(relay_after.routes, vec![PeerRoute { gateway: ip(2), cidr, label: "Office LAN".into() }]);
 
-    let q2 = format!("{E2EE_POLL}&agent=0.4.0&subnets=1&v={}&wait=30", client_after.version);
+    let q2 = format!("{E2EE_POLL}&agent=0.4.0&v={}&wait=30", client_after.version);
     let waiting_withdraw = poll_config(&control, 3, &q2);
     tokio::pin!(waiting_withdraw);
     tokio::select! { biased; _ = &mut waiting_withdraw => panic!("long poll returned early"), () = tokio::task::yield_now() => {} }
 
     assert_eq!(
-        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1&gateway=0"))
-            .await
-            .gateway_routes,
+        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&gateway=0")).await.gateway_routes,
         []
     );
     let relay_withdrawn = tokio::time::timeout(Duration::from_secs(2), waiting_withdraw).await.unwrap().relay.unwrap();
@@ -236,7 +233,7 @@ async fn hybrid_gateway_opt_in_and_long_poll_distribution() {
 }
 
 #[tokio::test]
-async fn access_control_multiple_gateways_and_legacy_backward_compat() {
+async fn access_control_and_multiple_gateways() {
     let state = make_state("");
     let (alice, bob) = (add_user(&state, "alice", "user", None), add_user(&state, "bob", "user", None));
     let gw1 = add_device(&state, alice, "gw-office", 2, "linux-x86_64");
@@ -252,12 +249,18 @@ async fn access_control_multiple_gateways_and_legacy_backward_compat() {
     state.db.create_device_route(gw1, "192.168.10.0/24", "Office", true, state.network).unwrap();
     state.db.create_device_route(gw1, "192.168.11.0/24", "Printers", true, state.network).unwrap();
     state.db.create_device_route(gw2, "172.16.20.0/24", "Lab", true, state.network).unwrap();
-    state.db.set_device_gateway_enabled(gw1, true).unwrap();
-    state.db.set_device_gateway_enabled(gw2, true).unwrap();
+    state
+        .db
+        .device_report(gw1, "gw-office", "linux-x86_64", "0.4.0", UpdateConsent::Unreported, None, true, false)
+        .unwrap();
+    state
+        .db
+        .device_report(gw2, "gw-lab", "linux-aarch64", "0.4.0", UpdateConsent::Unreported, None, true, false)
+        .unwrap();
     state.rebuild().unwrap();
     let control = control_router(state.clone());
 
-    let shared_relay = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1")).await.relay.unwrap();
+    let shared_relay = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0")).await.relay.unwrap();
     assert_eq!(
         shared_relay.peers.iter().find(|p| p.overlay_ip() == Some(ip(2))).unwrap().allowed_ips,
         ["10.77.0.2/32", "192.168.10.0/24", "192.168.11.0/24"]
@@ -268,30 +271,19 @@ async fn access_control_multiple_gateways_and_legacy_backward_compat() {
     );
     assert_eq!(shared_relay.routes.len(), 3);
 
-    let iso_relay = poll_config(&control, 5, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1")).await.relay.unwrap();
+    let iso_relay = poll_config(&control, 5, &format!("{E2EE_POLL}&agent=0.4.0")).await.relay.unwrap();
     assert_eq!((&iso_relay.peers, &iso_relay.routes), (&vec![], &vec![]));
 
-    let bob_blocked = poll_config(&control, 6, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1")).await.relay.unwrap();
+    let bob_blocked = poll_config(&control, 6, &format!("{E2EE_POLL}&agent=0.4.0")).await.relay.unwrap();
     assert!(bob_blocked.routes.is_empty() && bob_blocked.peers.iter().all(|p| p.overlay_ip() != Some(ip(2))));
 
-    let bob_relay = poll_config(&control, 7, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1")).await.relay.unwrap();
+    let bob_relay = poll_config(&control, 7, &format!("{E2EE_POLL}&agent=0.4.0")).await.relay.unwrap();
     assert!(bob_relay.peers.iter().all(|p| p.overlay_ip() != Some(ip(3))));
     assert_eq!(
         bob_relay.peers.iter().find(|p| p.overlay_ip() == Some(ip(2))).unwrap().allowed_ips,
         ["10.77.0.2/32", "192.168.10.0/24", "192.168.11.0/24"]
     );
     assert_eq!(bob_relay.routes.len(), 2);
-
-    let legacy_cfg = poll_config(&control, 4, E2EE_POLL).await;
-    assert_eq!(legacy_cfg.gateway_routes, []);
-    let legacy_relay = legacy_cfg.relay.unwrap();
-    assert!(
-        legacy_relay.routes.is_empty()
-            && legacy_relay.peers.iter().all(|p| p.allowed_ips.len() == 1 && p.overlay_ip().is_some())
-    );
-
-    let legacy_gw = poll_config(&control, 2, &format!("{E2EE_POLL}&gateway=1")).await;
-    assert_eq!((&legacy_gw.gateway_routes, &legacy_gw.relay.unwrap().routes), (&vec![], &vec![]));
 }
 
 #[tokio::test]
@@ -308,22 +300,17 @@ async fn ineligible_os_poll_cannot_enable_gateway_or_distribute_routes() {
     assert_eq!(post_route(&alice, android, json!({ "cidr": "192.168.71.0/24" })).await.0, StatusCode::OK);
 
     assert_eq!(
-        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=macos-aarch64&subnets=1&gateway=1"))
+        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&os=macos-aarch64&gateway=1")).await.gateway_routes,
+        []
+    );
+    assert_eq!(
+        poll_config(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0&os=android-arm64-v8a&gateway=1"))
             .await
             .gateway_routes,
         []
     );
-    assert_eq!(
-        poll_config(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0&os=android-arm64-v8a&subnets=1&gateway=1"))
-            .await
-            .gateway_routes,
-        []
-    );
-    assert_eq!(
-        poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&subnets=1&gateway=1")).await.gateway_routes,
-        []
-    );
-    assert_eq!(poll_config(&control, 3, &format!("{E2EE_POLL}&subnets=1&gateway=1")).await.gateway_routes, []);
+    assert_eq!(poll_config(&control, 2, &format!("{E2EE_POLL}&agent=0.4.0&gateway=1")).await.gateway_routes, []);
+    assert_eq!(poll_config(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0&gateway=1")).await.gateway_routes, []);
 
     let (m, a) = (state.db.device(mac).unwrap().unwrap(), state.db.device(android).unwrap().unwrap());
     assert_eq!(
@@ -331,8 +318,7 @@ async fn ineligible_os_poll_cannot_enable_gateway_or_distribute_routes() {
         (false, "macos-aarch64", false, "android-arm64-v8a")
     );
 
-    let relay =
-        poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1")).await.relay.unwrap();
+    let relay = poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64")).await.relay.unwrap();
     assert!(relay.routes.is_empty() && relay.peers.iter().all(|p| p.allowed_ips.len() == 1));
 }
 
@@ -357,20 +343,14 @@ async fn staged_route_blocked_after_ineligible_os_reported_but_cleanup_allowed()
         let (r_en_id, r_dis_id) = (r_en["id"].as_i64().unwrap(), r_dis["id"].as_i64().unwrap());
 
         assert_eq!(
-            poll_config(&control, host, &format!("{E2EE_POLL}&agent=0.4.0&os={os}&subnets=1&gateway=1"))
-                .await
-                .gateway_routes,
+            poll_config(&control, host, &format!("{E2EE_POLL}&agent=0.4.0&os={os}&gateway=1")).await.gateway_routes,
             []
         );
         let (s, dev) = alice.get(&format!("/devices/{dev_id}")).await;
         assert_eq!((s, &dev["gateway_enabled"]), (StatusCode::OK, &json!(false)));
         assert!(dev["routes"].as_array().unwrap().iter().all(|r| r["active"] == false));
         assert_eq!(
-            poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64&subnets=1"))
-                .await
-                .relay
-                .unwrap()
-                .routes,
+            poll_config(&control, 4, &format!("{E2EE_POLL}&agent=0.4.0&os=linux-x86_64")).await.relay.unwrap().routes,
             []
         );
 

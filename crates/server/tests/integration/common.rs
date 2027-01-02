@@ -10,14 +10,14 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use warren_proto::{AgentConfig, CONFIG_PATH, Kv, codec};
 use warren_server::config::{Config, TlsMode};
-use warren_server::db::Db;
+use warren_server::db::{Db, UpdateConsent};
 use warren_server::http::ClientIp;
 use warren_server::state::AppState;
 use warren_server::tls::CertStore;
 use warren_server::util::sha256_hex;
 use warren_server::wg::Backend;
 
-pub const E2EE_POLL: &str = "e2ee=1&session=0123456789abcdef0123456789abcdef";
+pub const E2EE_POLL: &str = "session=0123456789abcdef0123456789abcdef";
 
 pub fn make_state(extra_toml: &str) -> Arc<AppState> {
     let toml = format!("domain = 'warren.test'\n{extra_toml}\n[tls]\nmode = 'self-signed'\n");
@@ -56,7 +56,7 @@ pub fn add_device(state: &AppState, owner: i64, name: &str, host: u16, os: &str)
     let encoded = codec::encode_key(&x25519_dalek::x25519(secret, x25519_dalek::X25519_BASEPOINT_BYTES));
     let id = state.db.create_device(owner, name, &encoded, ip(host)).unwrap();
     if !os.is_empty() {
-        state.db.device_report(id, name, os, "0.4.0", None, None, false, false).unwrap();
+        state.db.device_report(id, name, os, "0.4.0", UpdateConsent::Unreported, None, false, false).unwrap();
     }
     id
 }

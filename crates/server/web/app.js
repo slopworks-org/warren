@@ -337,7 +337,7 @@ function formatAuditAction(raw) {
 }
 
 function isGatewayEligible(d) {
-  if (!d || d.kind !== 'agent') return false;
+  if (!d) return false;
   const os = (d.os || '').trim().toLowerCase();
   return !os || /^(linux|openwrt)($|[-/])/.test(os);
 }
@@ -388,7 +388,7 @@ function isRoleGatewayOrExit(d) {
 }
 
 function isDeviceMeshActive(d, usersById) {
-  if (!d || d.kind !== 'agent' || !d.enabled) return false;
+  if (!d || !d.enabled) return false;
   if (usersById && usersById.size > 0) {
     const u = usersById.get(d.user_id);
     if (u && u.disabled) return false;
@@ -453,8 +453,6 @@ function matchesAclSubject(d, subject) {
 function evaluateReachability(a, b, groupsById, acls, usersById) {
   if (!a || !b) return { status: 'invalid', sharedGroups: [], matchedRules: [] };
   if (a.id === b.id) return { status: 'same', sharedGroups: [], matchedRules: [] };
-  if (a.kind !== 'agent') return { status: 'legacy', device: a, sharedGroups: [], matchedRules: [] };
-  if (b.kind !== 'agent') return { status: 'legacy', device: b, sharedGroups: [], matchedRules: [] };
   if (!a.enabled) return { status: 'disabled', device: a, sharedGroups: [], matchedRules: [] };
   if (!b.enabled) return { status: 'disabled', device: b, sharedGroups: [], matchedRules: [] };
   if (usersById && usersById.size > 0) {
@@ -888,7 +886,7 @@ async function openCommandPalette() {
           },
         });
       }
-      if (d.kind === 'agent' && d.agent_outdated && d.remote_updates && d.enabled && !d.update_target) {
+      if (d.agent_outdated && d.remote_updates && d.enabled && !d.update_target) {
         actions.push({
           label: 'Update agent: ' + d.name,
           meta: 'v' + d.agent_latest_version,
@@ -1317,7 +1315,7 @@ function buildDeviceBuckets(list, groups, forcedGroupId) {
   const isolated = [];
   for (const d of list) {
     const validGroups = (d.group_ids || []).filter((id) => groupById.has(id));
-    if (!d.enabled || d.kind !== 'agent' || validGroups.length === 0) {
+    if (!d.enabled || validGroups.length === 0) {
       isolated.push(d);
     } else {
       const primaryId = validGroups[0];
@@ -1377,7 +1375,7 @@ function buildSvgDeviceNode(d, nx, ny, nodeW, nodeH, opts) {
   }
 
   const validGroupCount = (d.group_ids || []).filter((id) => groupById.has(id)).length;
-  if (d.enabled && d.kind === 'agent' && validGroupCount > 1) {
+  if (d.enabled && validGroupCount > 1) {
     const bw = 24;
     tagX -= bw;
     badgeEls.push(svg('g', {},
@@ -2607,7 +2605,7 @@ async function mapPage(el, params) {
   }
 
   function isIsolatedDevice(d, groupsById) {
-    return !d.enabled || d.kind !== 'agent' || !(d.group_ids || []).some((id) => groupsById.has(id));
+    return !d.enabled || !(d.group_ids || []).some((id) => groupsById.has(id));
   }
 
   function visibleDevices() {
@@ -2756,7 +2754,7 @@ async function mapPage(el, params) {
             h('span', { class: 'map-peer-main' },
               h('span', { class: 'dot ' + dotCls, 'aria-hidden': 'true' }),
               h('span', { class: 'truncate', text: d.name })),
-            h('span', { class: 'mono map-peer-ip', text: active ? d.address : (!d.enabled ? 'Disabled' : d.kind !== 'agent' ? 'Legacy' : 'Owner blocked') }));
+            h('span', { class: 'mono map-peer-ip', text: active ? d.address : (!d.enabled ? 'Disabled' : 'Owner blocked') }));
         }))
         : h('div', { class: 'field-hint', text: 'No matching devices.' }));
 
@@ -3349,7 +3347,6 @@ async function devicesPage(el, params) {
       return;
     }
 
-    const isAgent = d.kind === 'agent';
     const eligible = isGatewayEligible(d);
     const routes = d.routes || [];
     const groupsById = new Map(groups.map((g) => [g.id, g]));
@@ -3404,9 +3401,9 @@ async function devicesPage(el, params) {
 
     // Header actions
     let updateAction = null;
-    if (isAgent && d.update_target) {
+    if (d.update_target) {
       updateAction = tag('tag-muted', !d.enabled ? 'Update queued until enabled' : d.online ? 'Update requested' : 'Update queued until online');
-    } else if (isAgent && d.agent_outdated && d.remote_updates && d.enabled) {
+    } else if (d.agent_outdated && d.remote_updates && d.enabled) {
       updateAction = btn('Update to v' + d.agent_latest_version, async (ev) => {
         const b = ev.currentTarget;
         b.disabled = true;
@@ -3417,18 +3414,16 @@ async function devicesPage(el, params) {
       }, 'btn btn-sm');
     }
 
-    const toggleEnableAction = isAgent
-      ? btn(d.enabled ? 'Disable' : 'Enable', async () => {
-        const prev = d.enabled;
-        const r = await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: !prev }));
-        if (r) {
-          toast((!prev ? 'Enabled ' : 'Disabled ') + d.name, async () => {
-            if (await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: prev }))) await load(false);
-          });
-          await load(false);
-        }
-      }, 'btn btn-sm')
-      : null;
+    const toggleEnableAction = btn(d.enabled ? 'Disable' : 'Enable', async () => {
+      const prev = d.enabled;
+      const r = await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: !prev }));
+      if (r) {
+        toast((!prev ? 'Enabled ' : 'Disabled ') + d.name, async () => {
+          if (await attempt(() => api('PATCH', '/devices/' + d.id, { enabled: prev }))) await load(false);
+        });
+        await load(false);
+      }
+    }, 'btn btn-sm');
 
     const revokeAction = btn('Revoke', () => {
       confirmDialog(
@@ -3449,12 +3444,6 @@ async function devicesPage(el, params) {
 
     // Contextual callouts (ONLY when action needed)
     const callouts = [];
-    if (!isAgent) {
-      callouts.push(h('div', { class: 'callout' },
-        h('div', { class: 'callout-text' },
-          h('span', { class: 'callout-title', text: 'Legacy manual device' }),
-          h('span', { class: 'callout-sub', text: 'Manual WireGuard configs are no longer supported. Re-enroll this device with the Warren agent or Android app.' }))));
-    }
     if (hasPendingExitApproval(d)) {
       callouts.push(h('div', { class: 'callout' },
         h('div', { class: 'callout-text' },
@@ -3495,7 +3484,7 @@ async function devicesPage(el, params) {
           h('span', { class: 'callout-sub' }, 'Run ', h('code', { text: 'warren routes --gateway on' }), ' on this device.')),
         btn('Copy command', () => copyText('warren routes --gateway on', 'command'), 'btn btn-sm')));
     }
-    if (isAgent && d.agent_outdated && !d.remote_updates) {
+    if (d.agent_outdated && !d.remote_updates) {
       const isAndroid = (d.os || '').toLowerCase().startsWith('android-');
       const subEl = isAndroid
         ? h('span', { class: 'callout-sub', text: 'Update the Warren app on this Android device.' })
@@ -3512,19 +3501,19 @@ async function devicesPage(el, params) {
     }
 
     // Telemetry KV grid
-    const verText = !isAgent ? 'Manual config' : (d.agent_version ? 'v' + d.agent_version.replace(/^v/, '') : 'Unknown');
+    const verText = d.agent_version ? 'v' + d.agent_version.replace(/^v/, '') : 'Unknown';
     const kvItems = [
       ['Endpoint', h('span', { class: 'mono truncate', text: d.endpoint || '—', title: d.endpoint || '' })],
       ['Hostname', h('span', { class: 'mono truncate', text: d.hostname || '—', title: d.hostname || '' })],
       ['OS', h('span', { text: d.os || '—' })],
       ['Agent', h('span', { class: 'tags-row' },
-        h('span', { class: isAgent ? 'mono' : 'muted', text: verText }),
+        h('span', { class: 'mono', text: verText }),
         d.update_channel === 'main' ? tag('', 'main') : null,
         d.agent_outdated ? tag('tag-warn', 'Outdated') : null)],
       ['Last handshake', h('span', { class: 'num', text: ago(d.last_handshake), title: fmtTime(d.last_handshake) })],
       ['Last seen', h('span', { class: 'num', text: ago(d.last_seen_at), title: fmtTime(d.last_seen_at) })],
       ['Traffic', h('span', { class: 'num', text: d.last_handshake ? '↓ ' + bytes(d.rx_bytes) + '  ↑ ' + bytes(d.tx_bytes) : '—' })],
-      ['E2EE peers', h('span', { class: 'num', text: isAgent ? (d.e2ee_peer_count + (d.e2ee_peer_count === 1 ? ' peer' : ' peers')) : 'Not supported' })],
+      ['E2EE peers', h('span', { class: 'num', text: d.e2ee_peer_count + (d.e2ee_peer_count === 1 ? ' peer' : ' peers') })],
     ];
     if (can('devices.all')) kvItems.push(['Owner', h('span', { text: d.owner || '—' })]);
 
@@ -4155,10 +4144,6 @@ async function accessPage(el) {
       if (res.status === 'same') {
         headline = 'Select two different devices';
         detail = 'Choose another device to check whether peers can exchange encrypted traffic.';
-      } else if (res.status === 'legacy') {
-        verdictCls = 'blocked';
-        headline = devA.name + ' and ' + devB.name + ' cannot connect';
-        detail = res.device.name + ' is a legacy manual device and cannot participate in the mesh.';
       } else if (res.status === 'disabled') {
         verdictCls = 'blocked';
         headline = devA.name + ' and ' + devB.name + ' cannot connect';

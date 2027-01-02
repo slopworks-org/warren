@@ -151,7 +151,7 @@ pub(super) fn enroll(s: &Scenario, dir: &Path, ns: &Netns, admin: &Client, bin: 
     let device =
         || admin.ok("GET", "/devices", None).as_array().unwrap().iter().find(|d| d["name"] == name).unwrap().clone();
     let d = device();
-    assert_eq!(d["kind"], "agent");
+    assert!(d.get("kind").is_none());
     let saved = fs::read_to_string(etc.join("agent.conf")).unwrap();
     assert!(!saved.contains("relay_secret"));
     let mut args = vec![bin, "run"];

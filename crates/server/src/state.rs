@@ -9,7 +9,7 @@ use crate::acl::{Acl, Node, Rule};
 use crate::auth::RateLimiter;
 use crate::config::{Config, allocate_ip, server_ip};
 use crate::db::{
-    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceKind, DeviceRoute, DnsRuleRecord, Settings, User,
+    AuditEntry, Db, DbError, Device, DeviceGroup, DeviceRoute, DnsRuleRecord, Settings, UpdateConsent, User,
     is_gateway_eligible_device, is_gateway_eligible_os,
 };
 use crate::lan::{self, LanReport, Seen};
@@ -147,17 +147,6 @@ pub struct AppState {
     alloc: Mutex<()>,
     agent_reports: Mutex<HashMap<i64, (i64, String)>>,
     lan_reports: RwLock<HashMap<i64, LanReport>>,
-    wan_capable: RwLock<HashSet<i64>>,
-}
-
-/// Capabilities advertised by an agent on its config long-poll.
-#[derive(Clone, Copy, Default)]
-#[expect(clippy::struct_excessive_bools, reason = "independent optional agent capability flags negotiated on poll")]
-pub(crate) struct ClientCaps {
-    pub(crate) subnets: bool,
-    pub(crate) dns: bool,
-    pub(crate) exit_nodes: bool,
-    pub(crate) wan: bool,
 }
 
 fn is_active_gateway(device: &Device) -> bool {
@@ -328,7 +317,6 @@ impl AppState {
             alloc: Mutex::new(()),
             agent_reports: Mutex::new(HashMap::new()),
             lan_reports: RwLock::new(HashMap::new()),
-            wan_capable: RwLock::new(HashSet::new()),
         }
     }
 
@@ -370,10 +358,7 @@ impl AppState {
         }
 
         let (mut peers, mut nodes, mut device_by_ip) = (Vec::new(), Vec::new(), HashMap::new());
-        for d in devices
-            .values()
-            .filter(|d| d.enabled && d.kind == DeviceKind::Agent && users.get(&d.user_id).is_some_and(|u| !u.disabled))
-        {
+        for d in devices.values().filter(|d| d.enabled && users.get(&d.user_id).is_some_and(|u| !u.disabled)) {
             let Some(key) = self.device_key(&d.public_key) else {
                 tracing::warn!(device_id = d.id, address = %d.address, "excluding device with invalid stored public key");
                 continue;
@@ -415,7 +400,6 @@ impl AppState {
         }
         *wlock(&self.snapshot) = Arc::clone(&snap);
         drop(relay);
-        wlock(&self.wan_capable).retain(|id| snap.active_device(*id).is_some());
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -461,24 +445,17 @@ impl AppState {
         snap: &Snapshot,
         d: &Device,
         secret: [u8; 32],
-        caps: ClientCaps,
         relay_bindings: &HashMap<Ipv4Addr, SocketAddr>,
     ) -> AgentConfig {
         let mut cfg = self.enrollment_config(d);
-        if caps.subnets {
-            cfg.gateway_routes = active_gateway_routes(snap, d, self.network)
-                .map(|(cidr, r)| SubnetRoute { cidr, label: r.label.clone() })
-                .collect();
-        }
+        cfg.gateway_routes = active_gateway_routes(snap, d, self.network)
+            .map(|(cidr, r)| SubnetRoute { cidr, label: r.label.clone() })
+            .collect();
         let mut direct = self.direct_lan_endpoints(snap, d);
-        if self.config.wireguard.wan_peers && caps.wan {
-            let wan_capable = rlock(&self.wan_capable);
+        if self.config.wireguard.wan_peers {
             let addr_d = relay_bindings.get(&d.address).map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()));
             for other in snap.device_by_ip.values().filter(|&&id| id != d.id).filter_map(|id| snap.active_device(*id)) {
-                if !snap.acl.e2ee.contains(&(d.address, other.address))
-                    || direct.contains_key(&other.address)
-                    || !wan_capable.contains(&other.id)
-                {
+                if !snap.acl.e2ee.contains(&(d.address, other.address)) || direct.contains_key(&other.address) {
                     continue;
                 }
                 let Some(&raw_o) = relay_bindings.get(&other.address) else { continue };
@@ -499,11 +476,9 @@ impl AppState {
             let ip = other.address;
             if snap.acl.e2ee.contains(&(d.address, ip)) {
                 let mut allowed_ips = vec![format!("{ip}/32")];
-                if caps.subnets {
-                    for (cidr, r) in active_gateway_routes(snap, other, self.network) {
-                        allowed_ips.push(cidr.to_string());
-                        peer_routes.push(PeerRoute { gateway: ip, cidr, label: r.label.clone() });
-                    }
+                for (cidr, r) in active_gateway_routes(snap, other, self.network) {
+                    allowed_ips.push(cidr.to_string());
+                    peer_routes.push(PeerRoute { gateway: ip, cidr, label: r.label.clone() });
                 }
                 peers.push(PeerConfig {
                     public_key: other.public_key.clone(),
@@ -511,7 +486,7 @@ impl AppState {
                     allowed_ips,
                     keepalive: 0,
                 });
-                if caps.exit_nodes && is_active_exit_node(other) {
+                if is_active_exit_node(other) {
                     exit_nodes.push(ExitNode { overlay_ip: ip, name: sanitize_exit_name(&other.name) });
                 }
             }
@@ -521,32 +496,28 @@ impl AppState {
         exit_nodes.sort_by_key(|e| e.overlay_ip);
         cfg.relay =
             Some(warren_proto::RelayConfig { port: self.config.relay_port(), secret, peers, routes: peer_routes });
-        if caps.exit_nodes {
-            cfg.exit_self = is_active_exit_node(d);
-            cfg.exit_nodes = exit_nodes;
-            if !cfg.exit_nodes.is_empty() && !snap.settings.exit_dns.is_empty() {
-                let hub_ip = server_ip(self.network);
-                let mut seen = BTreeSet::new();
-                cfg.exit_dns = snap
-                    .settings
-                    .exit_dns
-                    .iter()
-                    .filter_map(|raw| raw.trim().parse::<Ipv4Addr>().ok())
-                    .filter(|&ip| ip != hub_ip && warren_proto::dns::is_valid_nameserver_ip(ip) && seen.insert(ip))
-                    .take(warren_proto::dns::MAX_DNS_NAMESERVERS)
-                    .collect();
-            }
+        cfg.exit_self = is_active_exit_node(d);
+        cfg.exit_nodes = exit_nodes;
+        if !cfg.exit_nodes.is_empty() && !snap.settings.exit_dns.is_empty() {
+            let hub_ip = server_ip(self.network);
+            let mut seen = BTreeSet::new();
+            cfg.exit_dns = snap
+                .settings
+                .exit_dns
+                .iter()
+                .filter_map(|raw| raw.trim().parse::<Ipv4Addr>().ok())
+                .filter(|&ip| ip != hub_ip && warren_proto::dns::is_valid_nameserver_ip(ip) && seen.insert(ip))
+                .take(warren_proto::dns::MAX_DNS_NAMESERVERS)
+                .collect();
         }
-        if caps.dns {
-            cfg.dns = self.build_dns_config(snap, d, caps.subnets);
-            trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
-        }
+        cfg.dns = self.build_dns_config(snap, d);
+        trim_dns_hosts_to_budget(&mut cfg, crate::agent_api::MAX_CONFIG_BYTES);
         cfg.version = 0;
         cfg.version = fnv64(cfg.to_kv().encode().as_bytes()) >> 1;
         cfg
     }
 
-    fn build_dns_config(&self, snap: &Snapshot, d: &Device, subnets_capable: bool) -> DnsConfig {
+    fn build_dns_config(&self, snap: &Snapshot, d: &Device) -> DnsConfig {
         let mut dns = DnsConfig::default();
         if let Some(domain) = normalize_internal_domain(&snap.settings.dns_domain) {
             dns.domain = Some(domain);
@@ -598,8 +569,7 @@ impl AppState {
                             *route_enabled
                                 && snap.active_device(*gw_id).is_some_and(|gw| {
                                     is_active_gateway(gw)
-                                        && (gw.id == d.id
-                                            || (subnets_capable && snap.acl.e2ee.contains(&(d.address, gw.address))))
+                                        && (gw.id == d.id || snap.acl.e2ee.contains(&(d.address, gw.address)))
                                 })
                         })
                 })
@@ -646,16 +616,6 @@ impl AppState {
             .filter(|o| snap.acl.e2ee.contains(&(d.address, o.address)))
             .filter_map(|o| lan::endpoint(&me, &seen(o.id)?).map(|addr| (o.address, addr.to_string())))
             .collect()
-    }
-
-    /// Stores whether an agent advertised direct WAN / Probe v2 capability; wakes agents on change.
-    pub fn record_wan_capable(&self, device: i64, capable: bool) {
-        let mut set = wlock(&self.wan_capable);
-        let changed = if capable { set.insert(device) } else { set.remove(&device) };
-        drop(set);
-        if changed {
-            self.notify_agents();
-        }
     }
 
     /// Stores what an agent reports about its LAN; wakes the agents when it changed.
@@ -708,7 +668,7 @@ impl AppState {
         hostname: &str,
         os: &str,
         version: &str,
-        remote_updates: Option<(bool, Option<&str>)>,
+        remote_updates: UpdateConsent<'_>,
         update_channel: Option<UpdateChannel>,
         gateway_enabled: bool,
         exit_node_enabled: bool,
@@ -743,44 +703,6 @@ impl AppState {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "recording agent details");
-                    false
-                }
-            }
-        };
-        self.apply_gateway_change(changed);
-    }
-
-    /// Records a local gateway opt-in update when an agent polls without full metadata.
-    pub fn record_gateway_enabled(&self, device: i64, gateway_enabled: bool) {
-        let changed = {
-            let mut reports = lock(&self.agent_reports);
-            match self.db.set_device_gateway_enabled(device, gateway_enabled) {
-                Ok(true) => {
-                    reports.remove(&device);
-                    true
-                }
-                Ok(false) => false,
-                Err(e) => {
-                    tracing::warn!(error = %e, "recording gateway opt-in state");
-                    false
-                }
-            }
-        };
-        self.apply_gateway_change(changed);
-    }
-
-    /// Records a local exit-node opt-in update when an agent polls without full metadata.
-    pub fn record_exit_node_enabled(&self, device: i64, exit_node_enabled: bool) {
-        let changed = {
-            let mut reports = lock(&self.agent_reports);
-            match self.db.set_device_exit_node_enabled(device, exit_node_enabled) {
-                Ok(true) => {
-                    reports.remove(&device);
-                    true
-                }
-                Ok(false) => false,
-                Err(e) => {
-                    tracing::warn!(error = %e, "recording exit-node opt-in state");
                     false
                 }
             }
@@ -843,7 +765,7 @@ impl AppState {
     /// API view of a device.
     pub fn device_view(&self, snap: &Snapshot, d: &Device) -> DeviceView {
         let s = self.peer_stats(d.id);
-        let agent_latest_version = (d.kind == DeviceKind::Agent && warren_proto::valid_version(&d.agent_version))
+        let agent_latest_version = warren_proto::valid_version(&d.agent_version)
             .then(|| self.latest_agent_version(d.update_channel))
             .flatten();
         let agent_outdated = agent_latest_version
@@ -1107,11 +1029,10 @@ mod tests {
         mac.gateway_enabled = true;
         let (mac_copy, peer) = (mac.clone(), snap.devices[&peer_id].clone());
 
-        let caps = ClientCaps { subnets: true, ..ClientCaps::default() };
         let no_bindings = HashMap::new();
         assert!(!DeviceRouteView::from_parts(&mac_copy, route).active);
-        assert_eq!(state.encrypted_config(&snap, &mac_copy, [9; 32], caps, &no_bindings).gateway_routes, []);
-        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], caps, &no_bindings);
+        assert_eq!(state.encrypted_config(&snap, &mac_copy, [9; 32], &no_bindings).gateway_routes, []);
+        let peer_cfg = state.encrypted_config(&snap, &peer, [9; 32], &no_bindings);
         let relay = peer_cfg.relay.as_ref().unwrap();
         assert_eq!(relay.routes, []);
         assert_eq!(relay.peers.len(), 1);
@@ -1156,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_endpoint_pairing_respects_capabilities_lan_priority_family_and_config() {
+    fn wan_endpoint_pairing_respects_lan_priority_family_and_config() {
         let make_state_with = |extra: &str| {
             let toml = format!("domain = 'warren.test'\n[tls]\nmode = 'self-signed'\n{extra}");
             let config = Config::from_toml(&toml).unwrap();
@@ -1182,8 +1103,6 @@ mod tests {
         state.rebuild().unwrap();
         let snap = state.snapshot();
         let (da, db, dc) = (&snap.devices[&dev_a], &snap.devices[&dev_b], &snap.devices[&dev_c]);
-        let wan_caps = ClientCaps { wan: true, ..ClientCaps::default() };
-        let legacy_caps = ClientCaps::default();
 
         let bindings = HashMap::from([
             (da.address, "198.51.100.10:41001".parse().unwrap()),
@@ -1191,31 +1110,19 @@ mod tests {
             (dc.address, "[2001:db8::30]:41003".parse().unwrap()),
         ]);
 
-        // Neither advertised wan=1 yet -> no WAN endpoints.
-        let cfg_a = state.encrypted_config(&snap, da, [9; 32], wan_caps, &bindings);
-        assert!(cfg_a.relay.unwrap().peers.iter().all(|p| p.endpoint.is_empty()));
-
-        // Only a and b advertise wan=1 -> a gets b's WAN endpoint, not c's; legacy client gets none.
-        state.record_wan_capable(dev_a, true);
-        state.record_wan_capable(dev_b, true);
         let peer_ep = |cfg: &AgentConfig, ip: Ipv4Addr| -> String {
             cfg.relay.as_ref().unwrap().peers.iter().find(|p| p.overlay_ip() == Some(ip)).unwrap().endpoint.clone()
         };
-        let cfg_a = state.encrypted_config(&snap, da, [9; 32], wan_caps, &bindings);
-        assert_eq!(peer_ep(&cfg_a, db.address), "203.0.113.20:41002");
-        assert_eq!(peer_ep(&cfg_a, dc.address), "");
-        let cfg_a_legacy = state.encrypted_config(&snap, da, [9; 32], legacy_caps, &bindings);
-        assert_eq!(peer_ep(&cfg_a_legacy, db.address), "");
 
-        // Even with c wan=1, IPv4 a does not receive IPv6 c (family mismatch); IPv6 peer gets IPv6 c.
-        state.record_wan_capable(dev_c, true);
-        let cfg_a = state.encrypted_config(&snap, da, [9; 32], wan_caps, &bindings);
+        // IPv4 a gets IPv4 b's WAN endpoint, not IPv6 c (family mismatch); IPv6 peer gets IPv6 c.
+        let cfg_a = state.encrypted_config(&snap, da, [9; 32], &bindings);
+        assert_eq!(peer_ep(&cfg_a, db.address), "203.0.113.20:41002");
         assert_eq!(peer_ep(&cfg_a, dc.address), "");
         let v6_bindings = HashMap::from([
             (da.address, "[2001:db8::10]:41001".parse().unwrap()),
             (dc.address, "[2001:db8::30]:41003".parse().unwrap()),
         ]);
-        let cfg_a_v6 = state.encrypted_config(&snap, da, [9; 32], wan_caps, &v6_bindings);
+        let cfg_a_v6 = state.encrypted_config(&snap, da, [9; 32], &v6_bindings);
         assert_eq!(peer_ep(&cfg_a_v6, dc.address), "[2001:db8::30]:41003");
 
         // Same public IP (same NAT without LAN match) suppresses hairpinning.
@@ -1223,7 +1130,7 @@ mod tests {
             (da.address, "203.0.113.20:41001".parse().unwrap()),
             (db.address, "203.0.113.20:41002".parse().unwrap()),
         ]);
-        let cfg_a_nat = state.encrypted_config(&snap, da, [9; 32], wan_caps, &same_nat);
+        let cfg_a_nat = state.encrypted_config(&snap, da, [9; 32], &same_nat);
         assert_eq!(peer_ep(&cfg_a_nat, db.address), "");
 
         // Private IPv4 a -> public IPv4 b is allowed (e.g. local hub + public VPS peer),
@@ -1232,11 +1139,8 @@ mod tests {
             (da.address, "192.168.1.50:41001".parse().unwrap()),
             (db.address, "203.0.113.20:41002".parse().unwrap()),
         ]);
-        assert_eq!(
-            peer_ep(&state.encrypted_config(&snap, da, [9; 32], wan_caps, &mixed_priv), db.address),
-            "203.0.113.20:41002"
-        );
-        assert_eq!(peer_ep(&state.encrypted_config(&snap, db, [9; 32], wan_caps, &mixed_priv), da.address), "");
+        assert_eq!(peer_ep(&state.encrypted_config(&snap, da, [9; 32], &mixed_priv), db.address), "203.0.113.20:41002");
+        assert_eq!(peer_ep(&state.encrypted_config(&snap, db, [9; 32], &mixed_priv), da.address), "");
 
         // IPv4-mapped IPv6 binding is canonicalized before checking routability and formatting.
         let mapped_bindings = HashMap::from([
@@ -1244,7 +1148,7 @@ mod tests {
             (db.address, "[::ffff:203.0.113.20]:41002".parse().unwrap()),
         ]);
         assert_eq!(
-            peer_ep(&state.encrypted_config(&snap, da, [9; 32], wan_caps, &mapped_bindings), db.address),
+            peer_ep(&state.encrypted_config(&snap, da, [9; 32], &mapped_bindings), db.address),
             "203.0.113.20:41002"
         );
 
@@ -1255,20 +1159,15 @@ mod tests {
         ]));
         state.record_lan(dev_a, LanReport::parse("192.168.1.10/24", 42001));
         state.record_lan(dev_b, LanReport::parse("192.168.1.11/24", 42002));
-        assert_eq!(
-            peer_ep(&state.encrypted_config(&snap, da, [9; 32], wan_caps, &bindings), db.address),
-            "192.168.1.11:42002"
-        );
+        assert_eq!(peer_ep(&state.encrypted_config(&snap, da, [9; 32], &bindings), db.address), "192.168.1.11:42002");
 
         // wan_peers = false disables WAN endpoints globally.
         let (disabled, u2) = make_state_with("[wireguard]\nwan_peers = false\n");
         let dev_x = disabled.db.create_device(u2.id, "x", &key(7), Ipv4Addr::new(10, 77, 0, 2)).unwrap();
         let dev_y = disabled.db.create_device(u2.id, "y", &key(8), Ipv4Addr::new(10, 77, 0, 3)).unwrap();
         disabled.rebuild().unwrap();
-        disabled.record_wan_capable(dev_x, true);
-        disabled.record_wan_capable(dev_y, true);
         let snap2 = disabled.snapshot();
-        let cfg_x = disabled.encrypted_config(&snap2, &snap2.devices[&dev_x], [9; 32], wan_caps, &bindings);
+        let cfg_x = disabled.encrypted_config(&snap2, &snap2.devices[&dev_x], [9; 32], &bindings);
         assert_eq!(peer_ep(&cfg_x, snap2.devices[&dev_y].address), "");
     }
 }
