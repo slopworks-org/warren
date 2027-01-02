@@ -48,6 +48,7 @@ type engine struct {
 	local, control   uint32
 	controlPort      uint16
 	elapsed          func() time.Duration
+	configMu         sync.Mutex
 	mu               sync.Mutex
 	forwarding       bool
 	peers            map[uint32]*lanPeer
@@ -160,6 +161,8 @@ func (e *engine) setForwarding(enabled bool) {
 		if e.relay != nil {
 			e.relay.clearRoaming()
 		}
+	} else if now := e.elapsed(); e.authorized(now) && e.relay != nil {
+		e.relay.registerIfDue(now)
 	}
 	e.mu.Unlock()
 	if prev != enabled {
@@ -687,6 +690,8 @@ func (e *engine) sendProbes() {
 // Keep packet authorization closed during replacement. IpcSet can wait on a
 // peer's receive goroutine, so it must run without the packet path lock.
 func (e *engine) configurePeers(config, addresses, relay string, deadline time.Duration) error {
+	e.configMu.Lock()
+	defer e.configMu.Unlock()
 	e.mu.Lock()
 	now := e.elapsed()
 	if deadline != 0 && !beforeDeadline(now, deadline) {
@@ -731,9 +736,13 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	}
 	e.subnets = mergeSubnets(e.subnets, subnets)
 	e.peers, e.lease, e.lanConfig = nil, 0, ""
+	e.relay.beginConfigure()
 	e.mu.Unlock()
 
 	if err := e.lan.IpcSet(config); err != nil {
+		e.mu.Lock()
+		e.relay.finishConfigure(e.elapsed())
+		e.mu.Unlock()
 		diagLogf("E", "engine", "configurePeers lan IpcSet failed: %v", err)
 		return err
 	}
@@ -752,6 +761,7 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		leaseSet = true
 	}
 	e.lanConfig, e.relayConfig = config, relay
+	e.relay.finishConfigure(elapsedAfter)
 	e.mu.Unlock()
 	diagLogf("I", "engine", "configurePeers applied peers=%d pinned=%d subnets=%d leaseSet=%t leaseMs=%d",
 		len(peers), len(pins), len(subnets), leaseSet, (deadline - elapsedAfter).Milliseconds())

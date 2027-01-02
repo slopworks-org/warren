@@ -34,7 +34,19 @@ const (
 	roamedGrace          = 8 * time.Second
 	candidateTTL         = 10 * time.Second
 	candidateProbeWindow = 2 * time.Second
+
+	wgInitiationLen = 148
+	wgResponseLen   = 92
+	pendingInitTTL  = 5 * time.Second
 )
+
+func isWireGuardInitiation(p []byte) bool {
+	return len(p) == wgInitiationLen && binary.LittleEndian.Uint32(p) == 1
+}
+
+func isWireGuardResponse(p []byte) bool {
+	return len(p) == wgResponseLen && binary.LittleEndian.Uint32(p) == 2
+}
 
 func wireguardPacket(p []byte) bool {
 	if len(p) < 4 || len(p) > maxWG {
@@ -42,9 +54,9 @@ func wireguardPacket(p []byte) bool {
 	}
 	switch binary.LittleEndian.Uint32(p) {
 	case 1:
-		return len(p) == 148
+		return len(p) == wgInitiationLen
 	case 2:
-		return len(p) == 92
+		return len(p) == wgResponseLen
 	case 3:
 		return len(p) == 64
 	case 4:
@@ -192,6 +204,11 @@ func isLanEndpoint(ep conn.Endpoint) bool {
 	return ip.Is4() && ip.IsPrivate()
 }
 
+type pendingInitiation struct {
+	pkt  [wgInitiationLen]byte
+	sent time.Duration
+}
+
 type relayBind struct {
 	conn.Bind
 	// Shared with the engine so packet I/O and policy replacement see the same lease.
@@ -204,6 +221,9 @@ type relayBind struct {
 	seq          uint64
 	window       replayWindow
 	nextRegister time.Duration
+	pendingInit  map[uint32]pendingInitiation
+	configuring  bool
+	stagedInit   map[uint32][wgInitiationLen]byte
 	peers        map[uint32]*transportPeer
 	direct       map[string]*transportPeer
 	legacy       map[string]bool
@@ -213,6 +233,89 @@ type relayBind struct {
 func (b *relayBind) clearRoaming() {
 	for _, p := range b.peers {
 		p.clearRoaming()
+	}
+	b.pendingInit = nil
+	b.nextRegister = 0
+	if !b.configuring {
+		b.stagedInit = nil
+	}
+}
+
+func (b *relayBind) beginConfigure() {
+	b.configuring = true
+	b.stagedInit = nil
+}
+
+func (b *relayBind) registerIfDue(now time.Duration) {
+	if b.server == nil || !b.authorized(now) || now < b.nextRegister {
+		return
+	}
+	if err := b.sendRelay(0, nil); err == nil {
+		diagLogf("D", "relay", "register sent to %s", b.server.DstToString())
+		b.nextRegister = now + 5*time.Second
+	}
+}
+
+func (b *relayBind) recordPendingInit(peerIP uint32, packet []byte, now time.Duration) {
+	if b.server == nil || !isWireGuardInitiation(packet) {
+		return
+	}
+	entry := pendingInitiation{sent: now}
+	copy(entry.pkt[:], packet)
+	if b.pendingInit == nil {
+		b.pendingInit = make(map[uint32]pendingInitiation)
+	}
+	b.pendingInit[peerIP] = entry
+}
+
+func (b *relayBind) flushPendingInits(now time.Duration) {
+	if len(b.pendingInit) == 0 || b.server == nil || !b.authorized(now) {
+		return
+	}
+	for ip, entry := range b.pendingInit {
+		delete(b.pendingInit, ip)
+		if now < entry.sent || now-entry.sent >= pendingInitTTL {
+			continue
+		}
+		if p := b.peers[ip]; p == nil || p.activeDirect(now) != nil {
+			continue
+		}
+		if err := b.sendRelay(ip, entry.pkt[:]); err == nil {
+			diagLogf("D", "relay", "replayed handshake initiation to %s after challenge", formatIPv4(ip))
+		}
+	}
+}
+
+func (b *relayBind) finishConfigure(now time.Duration) {
+	b.configuring = false
+	staged := b.stagedInit
+	b.stagedInit = nil
+	if !b.authorized(now) {
+		b.clearRoaming()
+		return
+	}
+	b.registerIfDue(now)
+	for ip, raw := range staged {
+		p := b.peers[ip]
+		if p == nil {
+			continue
+		}
+		if target := p.activeDirect(now); target != nil {
+			err := b.Bind.Send([][]byte{raw[:]}, target)
+			if b.metrics != nil {
+				if err != nil {
+					b.metrics.directSendErr.Add(1)
+					if b.metrics.rlDirectSend.allow(time.Second) {
+						diagLogf("W", "relay", "direct send to %s (%s) failed: %v", formatIPv4(ip), target.DstToString(), err)
+					}
+				} else {
+					b.metrics.directTxPkts.Add(1)
+				}
+			}
+		} else if b.server != nil {
+			b.recordPendingInit(ip, raw[:], now)
+			_ = b.sendRelay(ip, raw[:])
+		}
 	}
 }
 
@@ -247,7 +350,7 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 		}
 	}
 	if spec == "" {
-		b.server, b.peers, b.direct, b.legacy = nil, peers, direct, legacy
+		b.server, b.peers, b.direct, b.legacy, b.nextRegister, b.pendingInit = nil, peers, direct, legacy, 0, nil
 		return pins, nil
 	}
 	lines := strings.Split(strings.TrimSpace(spec), "\n")
@@ -323,7 +426,7 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 	if keyChanged {
 		b.key, b.seq, b.window = [32]byte(key), 0, replayWindow{}
 	}
-	b.server, b.peers, b.direct, b.legacy, b.nextRegister = server, peers, direct, legacy, 0
+	b.server, b.peers, b.direct, b.legacy, b.nextRegister, b.pendingInit = server, peers, direct, legacy, 0, nil
 	diagLogf("I", "relay", "configured server=%s peers=%d direct=%d legacy=%d keyRotated=%t",
 		server.DstToString(), len(peers), len(direct), len(legacy), keyChanged)
 	return pins, nil
@@ -491,6 +594,21 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	defer b.mu.Unlock()
 	now := b.elapsed()
 	if !b.authorized(now) {
+		if b.configuring {
+			if peer, ok := ep.(*meshEndpoint); ok && b.peers[peer.ip] != nil {
+				for _, packet := range bufs {
+					if isWireGuardInitiation(packet) {
+						var raw [wgInitiationLen]byte
+						copy(raw[:], packet)
+						if b.stagedInit == nil {
+							b.stagedInit = make(map[uint32][wgInitiationLen]byte)
+						}
+						b.stagedInit[peer.ip] = raw
+					}
+				}
+			}
+			return nil
+		}
 		b.clearRoaming()
 		return nil
 	}
@@ -506,6 +624,7 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return nil
 	}
 	if target := p.activeDirect(now); target != nil {
+		delete(b.pendingInit, peer.ip)
 		err := b.Bind.Send(bufs, target)
 		if b.metrics != nil {
 			if err != nil {
@@ -521,6 +640,7 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 	for _, packet := range bufs {
 		if wireguardPacket(packet) {
+			b.recordPendingInit(peer.ip, packet, now)
 			if err := b.sendRelay(peer.ip, packet); err != nil {
 				return err
 			}
@@ -537,12 +657,7 @@ func (b *relayBind) tick(now time.Duration) {
 		b.clearRoaming()
 		return
 	}
-	if now >= b.nextRegister {
-		if err := b.sendRelay(0, nil); err == nil {
-			diagLogf("D", "relay", "register sent to %s", b.server.DstToString())
-		}
-		b.nextRegister = now + 5*time.Second
-	}
+	b.registerIfDue(now)
 	for _, p := range b.peers {
 		roamedAlive := false
 		if p.roamed != nil {
@@ -610,7 +725,9 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 	defer b.mu.Unlock()
 	now := b.elapsed()
 	if !b.authorized(now) {
-		b.clearRoaming()
+		if !b.configuring {
+			b.clearRoaming()
+		}
 		return 0, nil
 	}
 	addr := endpointKey(ep)
@@ -631,7 +748,9 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 				b.metrics.relayKeepalive.Add(1)
 			}
 			diagLogf("D", "relay", "keepalive challenge seq=%d from %s", seq, addr)
-			_ = b.Bind.Send([][]byte{sealRelay(b.key[:], false, b.ip, b.ip, seq, nil)}, b.server)
+			if err := b.Bind.Send([][]byte{sealRelay(b.key[:], false, b.ip, b.ip, seq, nil)}, b.server); err == nil {
+				b.flushPendingInits(now)
+			}
 		} else if p := b.peers[src]; p != nil && wireguardPacket(frame[relayHeader:]) {
 			if !b.window.accept(seq) {
 				if b.metrics != nil {
@@ -643,11 +762,15 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 				}
 				return 0, nil
 			}
+			payload := frame[relayHeader:]
+			if isWireGuardResponse(payload) {
+				delete(b.pendingInit, src)
+			}
 			if b.metrics != nil {
 				b.metrics.relayRxPkts.Add(1)
-				b.metrics.relayRxBytes.Add(uint64(len(frame) - relayHeader))
+				b.metrics.relayRxBytes.Add(uint64(len(payload)))
 			}
-			return copy(frame, frame[relayHeader:]), p.endpoint
+			return copy(frame, payload), p.endpoint
 		} else if b.metrics != nil {
 			b.metrics.relayDropUnknown.Add(1)
 		}
