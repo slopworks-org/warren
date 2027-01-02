@@ -19,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -151,6 +152,70 @@ internal class TunnelControlState(
     }
 }
 
+internal suspend fun <N : Any> runUnderlayTunnel(
+    underlays: Flow<UnderlaySnapshot<N>?>,
+    desired: () -> Boolean,
+    healthy: HealthySessionTracker,
+    nowNanos: () -> Long,
+    createEndpoints: (UnderlaySnapshot<N>) -> HubEndpoints,
+    runSession: suspend (UnderlaySnapshot<N>, HubEndpoints) -> Boolean,
+    onStatus: (VpnStatus) -> Unit,
+    onNoActiveProfile: () -> Unit,
+    canRetry: () -> Boolean,
+    wait: suspend (Long) -> Unit,
+) {
+    var attempted = false
+    underlays.collectLatest { network ->
+        if (network == null) {
+            DiagnosticsLog.w("VpnService") { "underlay lost (attempted=$attempted)" }
+            if (attempted) onStatus(VpnStatus(Phase.RECOVERING))
+            return@collectLatest
+        }
+        if (network.suspended) {
+            DiagnosticsLog.w("VpnService") {
+                "underlay suspended net=${network.network} transport=${network.transport} (attempted=$attempted)"
+            }
+            if (attempted) onStatus(VpnStatus(Phase.RECOVERING))
+            return@collectLatest
+        }
+        DiagnosticsLog.i("VpnService") {
+            "underlay ready net=${network.network} transport=${network.transport} " +
+                "iface=${network.links.interfaceName} mtu=${network.links.mtu} " +
+                "lan=${network.lan} dns=${network.dnsServers.map { it.hostAddress }}"
+        }
+        val endpoints = createEndpoints(network)
+        var lastRevoked = false
+        retryTunnel(
+            desired = desired,
+            attempt = {
+                healthy.resetAttempt()
+                lastRevoked = false
+                onStatus(VpnStatus(if (attempted) Phase.RECOVERING else Phase.CONNECTING))
+                attempted = true
+                try {
+                    val active = runSession(network, endpoints)
+                    if (!active) {
+                        DiagnosticsLog.i("VpnService") { "no active profile; stopping tunnel" }
+                        onNoActiveProfile()
+                    }
+                } catch (e: AgentException) {
+                    if (e.failure == AgentFailure.REVOKED) lastRevoked = true
+                    DiagnosticsLog.w("VpnService", e) { "session ended with AgentFailure.${e.failure}" }
+                    throw e
+                }
+            },
+            canRetry = canRetry,
+            wait = {
+                DiagnosticsLog.i("VpnService") { "waiting ${it}ms before tunnel retry" }
+                onStatus(VpnStatus(Phase.RECOVERING, failed = true))
+                wait(it)
+            },
+            hasAlternative = { !lastRevoked && endpoints.consumeFailedAlternative() },
+            shouldResetBackoff = { !lastRevoked && healthy.wasHealthy(nowNanos()) },
+        )
+    }
+}
+
 internal class WarrenVpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var store: ProfileStore
@@ -277,6 +342,10 @@ internal class WarrenVpnService : VpnService() {
                 try {
                     val underlayDns = MutableStateFlow<List<InetAddress>>(emptyList())
                     val healthy = HealthySessionTracker(HEALTHY_SESSION_RESET_NANOS)
+                    val publishStatus: (VpnStatus) -> Unit = { value ->
+                        healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
+                        control.publishIfCurrent(current, value)
+                    }
                     val session = TunnelSession(
                         this@WarrenVpnService, store, open,
                         ConnectionPrefs.acceptExternalRoutes.flow(this@WarrenVpnService),
@@ -284,62 +353,28 @@ internal class WarrenVpnService : VpnService() {
                         underlayDns,
                         ConnectionPrefs.selectedExitNode.flow(this@WarrenVpnService),
                         ConnectionPrefs.exitAllowLan.flow(this@WarrenVpnService),
-                    ) { value ->
-                        healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
-                        control.publishIfCurrent(current, value)
-                    }
-                    var attempted = false
-                    getSystemService(ConnectivityManager::class.java)
-                        .underlays { underlayDns.value = it }
-                        .collectLatest { network ->
-                            if (network == null) {
-                                DiagnosticsLog.w("VpnService") { "underlay lost (attempted=$attempted)" }
-                                if (attempted) control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING))
-                                return@collectLatest
+                        publish = publishStatus,
+                    )
+                    runUnderlayTunnel(
+                        underlays = getSystemService(ConnectivityManager::class.java)
+                            .underlays { underlayDns.value = it },
+                        desired = { control.isCurrentDesired(current) },
+                        healthy = healthy,
+                        nowNanos = SystemClock::elapsedRealtimeNanos,
+                        createEndpoints = { HubEndpoints(it.network::getAllByName) },
+                        runSession = { network, endpoints -> session.run(network, endpoints) },
+                        onStatus = publishStatus,
+                        onNoActiveProfile = { disconnectIfCurrent(current, failed = false) },
+                        canRetry = {
+                            val consent = VpnService.prepare(this@WarrenVpnService) == null
+                            if (!consent) {
+                                DiagnosticsLog.w("VpnService") { "retry aborted: VPN consent missing" }
+                                disconnectIfCurrent(current, failed = true)
                             }
-                            DiagnosticsLog.i("VpnService") {
-                                "underlay ready net=${network.network} transport=${network.transport} " +
-                                    "iface=${network.links.interfaceName} mtu=${network.links.mtu} " +
-                                    "lan=${network.lan} dns=${network.dnsServers.map { it.hostAddress }}"
-                            }
-                            val endpoints = HubEndpoints(network.network::getAllByName)
-                            var lastRevoked = false
-                            retryTunnel(
-                                desired = { control.isCurrentDesired(current) },
-                                attempt = {
-                                    healthy.resetAttempt()
-                                    lastRevoked = false
-                                    control.publishIfCurrent(current, VpnStatus(if (attempted) Phase.RECOVERING else Phase.CONNECTING))
-                                    attempted = true
-                                    try {
-                                        val active = session.run(network, endpoints)
-                                        if (!active) {
-                                            DiagnosticsLog.i("VpnService") { "no active profile; stopping tunnel" }
-                                            disconnectIfCurrent(current, failed = false)
-                                        }
-                                    } catch (e: AgentException) {
-                                        if (e.failure == AgentFailure.REVOKED) lastRevoked = true
-                                        DiagnosticsLog.w("VpnService", e) { "session ended with AgentFailure.${e.failure}" }
-                                        throw e
-                                    }
-                                },
-                                canRetry = {
-                                    val consent = VpnService.prepare(this@WarrenVpnService) == null
-                                    if (!consent) {
-                                        DiagnosticsLog.w("VpnService") { "retry aborted: VPN consent missing" }
-                                        disconnectIfCurrent(current, failed = true)
-                                    }
-                                    consent
-                                },
-                                wait = {
-                                    DiagnosticsLog.i("VpnService") { "waiting ${it}ms before tunnel retry" }
-                                    control.publishIfCurrent(current, VpnStatus(Phase.RECOVERING, failed = true))
-                                    delay(it)
-                                },
-                                hasAlternative = { !lastRevoked && endpoints.consumeFailedAlternative() },
-                                shouldResetBackoff = { !lastRevoked && healthy.wasHealthy(SystemClock.elapsedRealtimeNanos()) },
-                            )
-                        }
+                            consent
+                        },
+                        wait = { delay(it) },
+                    )
                 } finally {
                     diagJob.cancel()
                 }

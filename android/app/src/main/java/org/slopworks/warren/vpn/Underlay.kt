@@ -75,6 +75,7 @@ internal data class UnderlaySnapshot<N : Any>(
     val transport: Transport,
     val links: UnderlayLinks,
     val dnsServers: List<InetAddress> = emptyList(),
+    val suspended: Boolean = false,
 ) {
     val wifi get() = transport == Transport.WIFI
     val lan = if (transport != Transport.OTHER) links.addresses.mapNotNull { (address, bits) ->
@@ -82,7 +83,8 @@ internal data class UnderlaySnapshot<N : Any>(
         Ipv4.parse(address.hostAddress ?: return@mapNotNull null).takeIf { it.isPrivate }?.let { Prefix(it, bits) }
     }.sortedWith(compareBy({ it.ip.bits }, { it.bits })).take(8) else emptyList()
 
-    fun sameTransportAs(other: UnderlaySnapshot<N>) = network == other.network && transport == other.transport && links == other.links
+    fun sameTransportAs(other: UnderlaySnapshot<N>) =
+        network == other.network && transport == other.transport && links == other.links && suspended == other.suspended
 }
 
 internal class UnderlayTracker<N : Any>(
@@ -93,14 +95,16 @@ internal class UnderlayTracker<N : Any>(
     private var transport: Transport? = null
     private var links: UnderlayLinks? = null
     private var dnsServers: List<InetAddress> = emptyList()
+    private var suspended: Boolean = false
     private var observed: UnderlaySnapshot<N>? = null
 
     fun available(network: N) { if (this.network != network) reset(network) }
     fun lost(network: N) { if (this.network == network) reset(null) }
 
-    fun capabilities(network: N, transport: Transport) {
+    fun capabilities(network: N, transport: Transport, suspended: Boolean = false) {
         if (this.network != network) return
         this.transport = transport
+        this.suspended = suspended
         emitReady(network)
     }
 
@@ -112,18 +116,24 @@ internal class UnderlayTracker<N : Any>(
     }
 
     private fun reset(next: N?) {
-        network = next; transport = null; links = null; dnsServers = emptyList()
+        network = next; transport = null; links = null; dnsServers = emptyList(); suspended = false
         emit(null)
     }
 
-    private fun emitReady(network: N) { emit(UnderlaySnapshot(network, transport ?: return, links ?: return, dnsServers)) }
+    private fun emitReady(network: N) {
+        emit(UnderlaySnapshot(network, transport ?: return, links ?: return, dnsServers, suspended))
+    }
 
     private fun emit(next: UnderlaySnapshot<N>?) {
         val previous = observed
         if (next == previous) return
         observed = next
-        onDnsServers(next?.dnsServers.orEmpty())
-        if (next != null && previous != null) {
+        if (next != null && previous != null && previous.suspended && next.suspended) {
+            DiagnosticsLog.d("Underlay") { "ignoring update while suspended on net=${next.network}" }
+            return
+        }
+        onDnsServers(if (next != null && !next.suspended) next.dnsServers else emptyList())
+        if (next != null && previous != null && !previous.suspended && !next.suspended) {
             if (previous.sameTransportAs(next)) {
                 DiagnosticsLog.d("Underlay") { "dns-only update on net=${next.network} dns=${next.dnsServers.map { it.hostAddress }}" }
                 return
@@ -132,6 +142,11 @@ internal class UnderlayTracker<N : Any>(
                 DiagnosticsLog.i("Underlay") { "suppressed tunnel restart for IPv6-only addition on net=${next.network}" }
                 return
             }
+        }
+        if (next != null && next.suspended) {
+            DiagnosticsLog.i("Underlay") { "underlay suspended on net=${next.network} transport=${next.transport}" }
+        } else if (previous != null && previous.suspended && next != null && !next.suspended) {
+            DiagnosticsLog.i("Underlay") { "underlay resumed on net=${next.network} transport=${next.transport}" }
         }
         publish(next)
     }
@@ -160,11 +175,15 @@ internal fun ConnectivityManager.underlays(onDnsServers: (List<InetAddress>) -> 
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             DiagnosticsLog.d("Underlay") { "onCapabilitiesChanged net=$network ${SystemTelemetry.formatCapabilities(caps)}" }
-            tracker.capabilities(network, when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WIFI
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.ETHERNET
-                else -> Transport.OTHER
-            })
+            tracker.capabilities(
+                network,
+                when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WIFI
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.ETHERNET
+                    else -> Transport.OTHER
+                },
+                suspended = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+            )
         }
 
         override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
