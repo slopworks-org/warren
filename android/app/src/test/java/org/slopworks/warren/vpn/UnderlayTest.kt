@@ -251,4 +251,132 @@ class UnderlayTest {
             UnderlaySnapshot(301, Transport.OTHER, withBroadPrefix),
         ), changes)
     }
+
+    @Test
+    fun suspendedAndResumedOnSameNetworkEmitsTransitionsAndRestoresDns() {
+        val dns = listOf(ip("1.1.1.1"), ip("8.8.8.8"))
+        val cellular = links.copy(interfaceName = "rmnet_data0", mtu = 1420)
+        val active = UnderlaySnapshot(101, Transport.OTHER, cellular, dns, suspended = false)
+        val suspended = active.copy(suspended = true)
+        assertFalse(active.sameTransportAs(suspended))
+
+        val observedDns = mutableListOf<List<InetAddress>>()
+        val changes = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int>(onDnsServers = observedDns::add) { changes.add(it) }
+        tracker.available(101)
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+        tracker.properties(101, cellular, dns)
+        tracker.capabilities(101, Transport.OTHER, suspended = true)
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+
+        assertEquals(listOf(active, suspended, active), changes)
+        assertEquals(listOf(dns, emptyList(), dns), observedDns)
+    }
+
+    @Test
+    fun startingAlreadySuspendedDelaysActiveEmissionUntilResumed() {
+        val dns = listOf(ip("9.9.9.9"))
+        val cellular = links.copy(interfaceName = "rmnet_data0", mtu = 1420)
+        val expectedSuspended = UnderlaySnapshot(101, Transport.OTHER, cellular, dns, suspended = true)
+        val expectedActive = expectedSuspended.copy(suspended = false)
+
+        // Order 1: capabilities before properties.
+        val dns1 = mutableListOf<List<InetAddress>>()
+        val changes1 = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker1 = UnderlayTracker<Int>(onDnsServers = dns1::add) { changes1.add(it) }
+        tracker1.available(101)
+        tracker1.capabilities(101, Transport.OTHER, suspended = true)
+        tracker1.properties(101, cellular, dns)
+        assertTrue(changes1.all { it?.suspended == true })
+        assertEquals(listOf(expectedSuspended), changes1)
+        assertEquals(listOf(emptyList<InetAddress>()), dns1)
+        tracker1.capabilities(101, Transport.OTHER, suspended = false)
+        assertEquals(listOf(expectedSuspended, expectedActive), changes1)
+        assertEquals(listOf(emptyList(), dns), dns1)
+
+        // Order 2: properties before capabilities.
+        val dns2 = mutableListOf<List<InetAddress>>()
+        val changes2 = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker2 = UnderlayTracker<Int>(onDnsServers = dns2::add) { changes2.add(it) }
+        tracker2.available(101)
+        tracker2.properties(101, cellular, dns)
+        tracker2.capabilities(101, Transport.OTHER, suspended = true)
+        assertTrue(changes2.all { it?.suspended == true })
+        assertEquals(listOf(expectedSuspended), changes2)
+        assertEquals(listOf(emptyList<InetAddress>()), dns2)
+        tracker2.capabilities(101, Transport.OTHER, suspended = false)
+        assertEquals(listOf(expectedSuspended, expectedActive), changes2)
+        assertEquals(listOf(emptyList(), dns), dns2)
+    }
+
+    @Test
+    fun updatesWhileSuspendedAreSuppressedAndAppliedOnResume() {
+        val dns1 = listOf(ip("1.1.1.1"))
+        val dns2 = listOf(ip("8.8.4.4"))
+        val cellular1 = links.copy(interfaceName = "rmnet_data0", mtu = 1420)
+        val cellular2 = cellular1.copy(addresses = setOf(ip("100.64.0.2") to 24), mtu = 1380)
+
+        val observedDns = mutableListOf<List<InetAddress>>()
+        val changes = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int>(onDnsServers = observedDns::add) { changes.add(it) }
+        tracker.available(101)
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+        tracker.properties(101, cellular1, dns1)
+        tracker.capabilities(101, Transport.OTHER, suspended = true)
+
+        // Simulate VALIDATED dropping (duplicate suspended capabilities) and link/DNS churn while suspended.
+        tracker.capabilities(101, Transport.OTHER, suspended = true)
+        tracker.properties(101, cellular2, dns1)
+        tracker.properties(101, cellular2, dns2)
+        tracker.capabilities(101, Transport.OTHER, suspended = true)
+
+        val active1 = UnderlaySnapshot(101, Transport.OTHER, cellular1, dns1, suspended = false)
+        val suspended1 = active1.copy(suspended = true)
+        assertEquals(listOf(active1, suspended1), changes)
+        assertEquals(listOf(dns1, emptyList()), observedDns)
+
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+        val active2 = UnderlaySnapshot(101, Transport.OTHER, cellular2, dns2, suspended = false)
+        assertEquals(listOf(active1, suspended1, active2), changes)
+        assertEquals(listOf(dns1, emptyList(), dns2), observedDns)
+    }
+
+    @Test
+    fun suspendedThenLostAndSuspendedThenSwitchToWifi() {
+        val dns = listOf(ip("1.1.1.1"))
+        val cellular = links.copy(interfaceName = "rmnet_data0", mtu = 1420)
+        val observedDns = mutableListOf<List<InetAddress>>()
+        val changes = mutableListOf<UnderlaySnapshot<Int>?>()
+        val tracker = UnderlayTracker<Int>(onDnsServers = observedDns::add) { changes.add(it) }
+
+        // Suspended -> lost ignores stale callbacks on the lost network.
+        tracker.available(101)
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+        tracker.properties(101, cellular, dns)
+        tracker.capabilities(101, Transport.OTHER, suspended = true)
+        tracker.lost(101)
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+        tracker.properties(101, cellular, dns)
+
+        val cellActive = UnderlaySnapshot(101, Transport.OTHER, cellular, dns, suspended = false)
+        val cellSuspended = cellActive.copy(suspended = true)
+        assertEquals(listOf(cellActive, cellSuspended, null), changes)
+        assertEquals(listOf(dns, emptyList(), emptyList()), observedDns)
+
+        // Suspended cellular -> switch to Wi-Fi resets suspended flag and publishes Wi-Fi immediately.
+        tracker.available(101)
+        tracker.capabilities(101, Transport.OTHER, suspended = false)
+        tracker.properties(101, cellular, dns)
+        tracker.capabilities(101, Transport.OTHER, suspended = true)
+        tracker.available(105)
+        tracker.properties(105, wifi, dns)
+        tracker.capabilities(105, Transport.WIFI)
+
+        val wifiActive = UnderlaySnapshot(105, Transport.WIFI, wifi, dns, suspended = false)
+        assertEquals(
+            listOf(cellActive, cellSuspended, null, cellActive, cellSuspended, null, wifiActive),
+            changes,
+        )
+        assertEquals(listOf(dns, emptyList(), emptyList(), dns, emptyList(), emptyList(), dns), observedDns)
+    }
 }
