@@ -4,8 +4,8 @@ use crate::error::{Error, Result};
 use crate::gateway::GatewayState;
 use crate::relay::{MeshConfig, Proxy, Target};
 use crate::routing::{EffectiveRoutes, RoutingPolicy};
+use crate::state;
 use crate::state::Saved;
-use crate::{lan, state};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, SystemTime};
@@ -549,22 +549,9 @@ fn relay_targets(
     Ok(targets)
 }
 
-/// Identifies an interface left by an earlier process using the saved key.
-pub fn remove_owned(name: &str, public: wg::Key) -> Result<bool> {
-    if let Ok(iface) = wg::Interface::lookup(name) {
-        let link = Link { iface, public };
-        // A non-WireGuard link cannot belong to this registration.
-        if link.device()?.is_some() {
-            wg::delete_link_at(name, link.iface.index())?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Verify every affected link before removing any of them with the saved registration key.
 pub fn remove_registration(hubs: &[&str], public: impl FnOnce() -> Result<wg::Key>) -> Result<()> {
-    let names: BTreeSet<_> = hubs.iter().flat_map(|&hub| [hub.to_owned(), lan::interface(hub)]).collect();
+    let names: BTreeSet<_> = hubs.iter().copied().collect();
     let mut interfaces = names.iter().filter_map(|name| wg::Interface::lookup(name).ok()).peekable();
     if interfaces.peek().is_none() {
         return Ok(());

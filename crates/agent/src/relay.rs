@@ -243,11 +243,7 @@ fn probe_peer(
         && (allow_wan || relay::is_lan_endpoint(ep))
         && let Some(sock) = socket_for_pair(v4, v6, ep)
     {
-        if relay::is_lan_endpoint(ep) {
-            peer.configured_probe.send_lan(sock, ep, local, peer_ip, &peer.shared, now);
-        } else {
-            peer.configured_probe.send_v2(sock, ep, local, peer_ip, &peer.shared, now);
-        }
+        peer.configured_probe.send_v2(sock, ep, local, peer_ip, &peer.shared, now);
     }
     if let Some(ep) = peer.roamed
         && (allow_wan || relay::is_lan_endpoint(ep))
@@ -503,10 +499,6 @@ impl Transport {
             self.incoming_v2_request(local, addr, packet, now);
         } else if packet.len() == mesh_probe::V2_REPLY_LEN && packet[0] == mesh_probe::V2_REPLY {
             self.incoming_v2_reply(local, addr, packet, now);
-        } else if packet.len() == mesh_probe::V1_LEN
-            && (packet[0] == mesh_probe::V1_REQ || packet[0] == mesh_probe::V1_REPLY)
-        {
-            self.incoming_v1(local, addr, packet, now);
         } else if relay::wireguard(packet) {
             self.incoming_wireguard(addr, packet, now);
         }
@@ -596,25 +588,6 @@ impl Transport {
                     other.roamed = None;
                     other.roamed_probe = mesh_probe::Probe::default();
                 }
-            }
-        }
-    }
-
-    fn incoming_v1(&mut self, local: Ipv4Addr, addr: SocketAddr, packet: &[u8], now: Instant) {
-        if !self.allow_wan_roaming && !relay::is_lan_endpoint(addr) {
-            return;
-        }
-        if let Some((&ip, peer)) =
-            self.peers.iter_mut().find(|(_, p)| p.configured == Some(addr) && p.shared != [0; 32])
-        {
-            if packet[0] == mesh_probe::V1_REQ {
-                if let Some(sock) = socket_for_pair(&self.v4, self.v6.as_ref(), addr) {
-                    let reply = mesh_probe::build_v1_reply(local, ip, &peer.shared, &packet[1..]);
-                    let _ = sock.send_to(&reply, addr);
-                }
-            } else {
-                let shared = peer.shared;
-                peer.configured_probe.receive_v1(packet, now, |nonce| relay::direct_proof(&shared, local, ip, &nonce));
             }
         }
     }
@@ -1520,45 +1493,6 @@ mod tests {
         assert_eq!(t.peers[&peer_a].roamed, Some(legit_addr));
         assert_eq!(t.peers[&peer_a].active_direct(now + Duration::from_millis(70)), Some(legit_addr));
         assert!(t.peers[&peer_a].candidates.is_empty());
-    }
-
-    #[test]
-    fn probe_v1_backwards_compatibility_only_accepts_configured_endpoint() {
-        let local_ip = Ipv4Addr::new(10, 77, 0, 2);
-        let peer_ip = Ipv4Addr::new(10, 77, 0, 3);
-        let shared = [0x55; 32];
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
-        legacy.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-        let stray = UdpSocket::bind("127.0.0.1:0").unwrap();
-        stray.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let (mut t, _, _) = make_transport(
-            local_ip,
-            server.local_addr().unwrap(),
-            vec![(peer_ip, [3; 32], shared, Some(legacy.local_addr().unwrap()))],
-        );
-        let now = Instant::now();
-
-        // Stray source sending v1 request is ignored.
-        let mut req = [mesh_probe::V1_REQ; mesh_probe::V1_LEN];
-        req[1..].copy_from_slice(&[0xaa; 16]);
-        t.incoming(stray.local_addr().unwrap(), &req, now);
-        let mut buf = [0u8; 64];
-        assert!(stray.recv_from(&mut buf).is_err());
-
-        // Configured peer sending v1 request receives v1 reply.
-        t.incoming(legacy.local_addr().unwrap(), &req, now);
-        let (n, _) = legacy.recv_from(&mut buf).unwrap();
-        assert_eq!((n, buf[0]), (mesh_probe::V1_LEN, mesh_probe::V1_REPLY));
-        assert_eq!(&buf[1..17], &relay::direct_proof(&shared, peer_ip, local_ip, &[0xaa; 16]));
-
-        // Sending v1 probe and receiving v1 reply marks configured endpoint alive.
-        t.peers.get_mut(&peer_ip).unwrap().configured_probe.send_v1(&t.v4, legacy.local_addr().unwrap(), now);
-        let (n, _) = legacy.recv_from(&mut buf).unwrap();
-        assert_eq!((n, buf[0]), (mesh_probe::V1_LEN, mesh_probe::V1_REQ));
-        let reply = mesh_probe::build_v1_reply(peer_ip, local_ip, &shared, &buf[1..17]);
-        t.incoming(legacy.local_addr().unwrap(), &reply, now);
-        assert_eq!(t.peers[&peer_ip].active_direct(now), Some(legacy.local_addr().unwrap()));
     }
 
     #[test]

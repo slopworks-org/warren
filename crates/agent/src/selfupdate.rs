@@ -189,7 +189,7 @@ pub(crate) fn open_policy_dir(paths: &Paths, create: bool) -> Result<File> {
 
 struct Consent {
     enabled: bool,
-    generation: Option<Generation>,
+    generation: Generation,
 }
 
 struct Generation {
@@ -226,12 +226,8 @@ fn read_consent(dir: &File) -> io::Result<Option<Consent>> {
         return Ok(None);
     }
     let value = value.trim();
-    let (mode, generation) = if let Some((mode, generation)) = value.split_once(' ') {
-        let Some(generation) = Generation::parse(generation) else { return Ok(None) };
-        (mode, Some(generation))
-    } else {
-        (value, None)
-    };
+    let Some((mode, generation)) = value.split_once(' ') else { return Ok(None) };
+    let Some(generation) = Generation::parse(generation) else { return Ok(None) };
     let enabled = match mode {
         "on" => true,
         "off" => false,
@@ -242,7 +238,7 @@ fn read_consent(dir: &File) -> io::Result<Option<Consent>> {
 
 fn write_consent(dir: &File, enabled: bool) -> Result<String> {
     let failed = |e| Error::io("reading the remote update consent generation")(e);
-    let previous = read_consent(dir).map_err(failed)?.and_then(|state| state.generation);
+    let previous = read_consent(dir).map_err(failed)?.map(|state| state.generation);
     let generation = if let Some(mut previous) = previous {
         previous.counter = previous
             .counter
@@ -268,11 +264,7 @@ pub fn remote_enabled(paths: &Paths) -> bool {
 pub fn remote_generation(paths: &Paths) -> Option<String> {
     let dir = open_policy_dir(paths, false).ok()?;
     let consent = read_consent(&dir).ok().flatten().filter(|consent| consent.enabled)?;
-    if let Some(generation) = consent.generation {
-        return Some(generation.encode());
-    }
-    // Upgrade an existing opt-in under the policy lock before reporting it.
-    Policy::lock(paths, false).ok()?.generation_for_poll().ok().flatten()
+    Some(consent.generation.encode())
 }
 
 impl Policy {
@@ -284,22 +276,12 @@ impl Policy {
 
     pub fn authorizes(&self, generation: Option<&str>) -> bool {
         generation.is_some_and(|generation| {
-            self.active_consent()
-                .and_then(|state| state.generation)
-                .is_some_and(|current| current.encode() == generation)
+            self.active_consent().is_some_and(|state| state.generation.encode() == generation)
         })
     }
 
     fn active_consent(&self) -> Option<Consent> {
         read_consent(&self.dir).ok().flatten().filter(|state| state.enabled)
-    }
-
-    fn generation_for_poll(&self) -> Result<Option<String>> {
-        match self.active_consent() {
-            Some(Consent { generation: Some(generation), .. }) => Ok(Some(generation.encode())),
-            Some(_) => write_consent(&self.dir, true).map(Some),
-            None => Ok(None),
-        }
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<()> {
@@ -375,7 +357,7 @@ impl<'a> Forget<'a> {
 
     pub fn revoke(self) -> Result<()> {
         let failed = |e| Self::error(self.paths, e);
-        if read_consent(&self.dir).is_ok_and(|state| state.is_some_and(|s| s.generation.is_some())) {
+        if read_consent(&self.dir).is_ok_and(|state| state.is_some()) {
             write_consent(&self.dir, false)?;
         } else if state::unlink_at(&self.dir, POLICY_NAME).map_err(failed)? {
             self.dir.sync_all().map_err(failed)?;
@@ -437,7 +419,7 @@ fn install(
     let Some(_guard) = try_lock(&install.update_lock)? else {
         return Err(err("installing the update", "another update is in progress"));
     };
-    if install.pending_handoff().is_some() || install.replacement_pending()? {
+    if install.has_pending_handoff() || install.replacement_pending()? {
         return Err(err("installing the update", "another update is pending"));
     }
     let current = reported_version(&install.exe)?;
@@ -476,7 +458,8 @@ fn install(
             .map_err(Error::io("writing the staged agent"))?;
         drop(staged);
         let candidate = Binary::record(&install.candidate, Some(&release.binary))?;
-        let mut request = Request::new(installed, candidate, version, consent.map(str::to_string));
+        let mut request =
+            Request::new(installed, candidate, version, consent.map(str::to_string), install.registration.clone());
         if let Some(luci) = &release.luci {
             stage_luci_candidate(&install.luci_candidate, luci)?;
             request = request.with_luci(luci.filename.clone(), luci.sha256.clone());
@@ -746,7 +729,7 @@ mod tests {
         // Revoking consent during download never invokes candidate; old generation cannot download.
         let fixture = Fixture::new();
         let (paths, inst) = (fixture.paths(), &fixture.install);
-        state::write_private(&paths.update_policy(), b"on\n").unwrap();
+        Policy::lock(&paths, false).unwrap().set_enabled(true).unwrap();
         let _service = fixture.claim();
         assert!(remote_enabled(&paths));
         let generation = remote_generation(&paths).unwrap();
@@ -788,7 +771,7 @@ mod tests {
         assert!(!policy.authorizes(Some(&cur)));
         policy.set_enabled(true).unwrap();
         assert!(!policy.authorizes(Some(&cur)));
-        let next = policy.generation_for_poll().unwrap().unwrap();
+        let next = policy.active_consent().unwrap().generation.encode();
         assert!(policy.authorizes(Some(&next)) && !policy.authorizes(None) && next != cur);
     }
 
@@ -860,21 +843,24 @@ mod tests {
         use std::os::unix::fs::symlink;
         use update_service::tests::Fixture;
 
+        const ON_POLICY: &[u8] = b"on 0123456789abcdef0123456789abcdef:1\n";
+        const OFF_POLICY: &[u8] = b"off 0123456789abcdef0123456789abcdef:1\n";
+
         // Untrusted directory & symlinked marker still revoke cleanly without touching target.
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let marker = paths.update_policy();
-        state::write_private(&marker, b"on\n").unwrap();
+        state::write_private(&marker, ON_POLICY).unwrap();
         assert!(remote_enabled(&paths));
         fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(protected_dir(&fixture.dir, false).is_err());
         Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
         assert!(!marker.exists());
         let target = fixture.dir.join("untouched");
-        fs::write(&target, b"on\n").unwrap();
+        fs::write(&target, ON_POLICY).unwrap();
         symlink(&target, &marker).unwrap();
         Forget::open(&paths).unwrap().unwrap().revoke().unwrap();
-        assert!(fs::symlink_metadata(&marker).is_err() && fs::read(&target).unwrap() == b"on\n");
+        assert!(fs::symlink_metadata(&marker).is_err() && fs::read(&target).unwrap() == ON_POLICY);
         fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(protected_dir(&fixture.dir, false).is_ok() && !remote_enabled(&paths));
 
@@ -882,7 +868,7 @@ mod tests {
         let (first, second) = (fixture.dir.join("first"), fixture.dir.join("second"));
         for (dir, iface) in [(&first, "warrenA"), (&second, "warrenB")] {
             fs::create_dir(dir).unwrap();
-            fs::write(dir.join("remote-updates"), b"on\n").unwrap();
+            fs::write(dir.join("remote-updates"), ON_POLICY).unwrap();
             fs::write(dir.join("private.key"), b"key").unwrap();
             fs::write(dir.join("agent.conf"), format!("interface={iface}\nserver=https://warren.test\nversion=1\ndevice_id=1\nname=agent\naddress=10.0.0.2/24\ncontrol=10.0.0.1:80\n")).unwrap();
         }
@@ -896,9 +882,12 @@ mod tests {
         assert!(try_lock(&lp(&first)).unwrap().is_none() && try_lock(&lp(&second)).unwrap().is_some());
         assert_eq!(reg.load_config().unwrap().interface, "warrenA");
         reg.revoke().unwrap();
-        for name in ["agent.conf", "private.key", "remote-updates"] {
+        for name in ["agent.conf", "private.key"] {
             assert!(!first.join(name).exists() && second.join(name).exists());
         }
+        let revoked = read_consent(&open_dir(&first).unwrap()).unwrap().unwrap();
+        assert!(!revoked.enabled && revoked.generation.counter == 2);
+        assert!(read_consent(&open_dir(&second).unwrap()).unwrap().unwrap().enabled);
 
         // Policy reads and writes stay pinned to the locked dirfd after directory substitution.
         let (dir, original) = (fixture.dir.join("registration"), fixture.dir.join("original"));
@@ -906,13 +895,13 @@ mod tests {
         let policy = Policy::lock(&p, true).unwrap();
         policy.set_enabled(true).unwrap();
         fs::rename(&dir, &original).unwrap();
-        state::write_private(&p.update_policy(), b"off\n").unwrap();
+        state::write_private(&p.update_policy(), OFF_POLICY).unwrap();
         assert!(policy.active_consent().is_some());
         policy.set_enabled(false).unwrap();
         let off = read_consent(&open_dir(&original).unwrap()).unwrap().unwrap();
-        assert!(!off.enabled && off.generation.unwrap().counter == 2);
+        assert!(!off.enabled && off.generation.counter == 2);
         policy.set_enabled(true).unwrap();
-        assert!(fs::read(p.update_policy()).unwrap() == b"off\n" && policy.active_consent().is_some());
+        assert!(fs::read(p.update_policy()).unwrap() == OFF_POLICY && policy.active_consent().is_some());
     }
 
     #[cfg(target_os = "linux")]
@@ -929,7 +918,7 @@ mod tests {
         fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777)).unwrap();
         let original = Paths { config_dir: source, run_dir: fixture.dir.clone() };
         let aliased = Paths { config_dir: alias, run_dir: fixture.dir.clone() };
-        state::write_private(&original.update_policy(), b"on\n").unwrap();
+        state::write_private(&original.update_policy(), b"on 0123456789abcdef0123456789abcdef:1\n").unwrap();
         let policy = Policy::lock(&original, false).unwrap();
         assert!(policy.active_consent().is_some() && protected_dir(&aliased.config_dir, false).is_err());
         fs::set_permissions(&original.config_dir, fs::Permissions::from_mode(0o777)).unwrap();

@@ -413,7 +413,7 @@ fn is_own_pid(pid: libc::pid_t) -> bool {
 }
 
 fn reload_target_pid(kv: &Kv) -> Option<libc::pid_t> {
-    if !crate::status::status_is_current(kv) || kv.get("reload_sighup") != Some("1") {
+    if !crate::status::status_is_current(kv) {
         return None;
     }
     kv.get("pid")?.parse::<libc::pid_t>().ok().filter(|&pid| pid > 1 && !is_own_pid(pid))
@@ -822,27 +822,20 @@ mod tests {
         let boot = state::boot_id().unwrap();
         let other: libc::pid_t = if std::process::id() == 4242 { 4243 } else { 4242 };
         let own = libc::pid_t::try_from(std::process::id()).unwrap();
-        let make = |b: &str, flag: Option<&str>, pid: &str| {
+        let make = |b: &str, pid: &str| {
             let mut kv = Kv::new();
             kv.push("boot_id", b);
-            if let Some(f) = flag {
-                kv.push("reload_sighup", f);
-            }
             kv.push("pid", pid);
             kv
         };
-        assert_eq!(reload_target_pid(&make(&boot, Some("1"), &other.to_string())), Some(other));
-        assert_eq!(reload_target_pid(&make(&boot, None, &other.to_string())), None);
-        assert_eq!(reload_target_pid(&make(&boot, Some("1"), "1")), None);
-        assert_eq!(reload_target_pid(&make(&boot, Some("1"), &own.to_string())), None);
-        assert_eq!(
-            reload_target_pid(&make("00000000-0000-0000-0000-000000000000", Some("1"), &other.to_string())),
-            None
-        );
+        assert_eq!(reload_target_pid(&make(&boot, &other.to_string())), Some(other));
+        assert_eq!(reload_target_pid(&make(&boot, "1")), None);
+        assert_eq!(reload_target_pid(&make(&boot, &own.to_string())), None);
+        assert_eq!(reload_target_pid(&make("00000000-0000-0000-0000-000000000000", &other.to_string())), None);
         assert!(!target_matches_daemon(own) && !target_matches_daemon(1));
 
         let tmp = TempDir::new("notify");
-        fs::write(tmp.join("status"), make(&boot, Some("1"), &own.to_string()).encode()).unwrap();
+        fs::write(tmp.join("status"), make(&boot, &own.to_string()).encode()).unwrap();
         notify_daemon(&tmp.paths());
     }
 

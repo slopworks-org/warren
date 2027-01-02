@@ -1,4 +1,4 @@
-//! Host private LAN subnet discovery and legacy mesh interface naming.
+//! Host private LAN subnet discovery.
 
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr};
@@ -7,11 +7,6 @@ use warren_wgctl::AllowedIp;
 
 const MAX_ADDRESSES: usize = 8;
 const VIRTUAL_PREFIXES: &[&str] = &["docker", "veth", "virbr", "vnet", "cni", "flannel", "podman", "lxc", "lxd"];
-
-/// Legacy auxiliary mesh interface name from dual-interface agents, kept for upgrade cleanup.
-pub fn interface(hub: &str) -> String {
-    format!("wm{:012x}", warren_proto::fnv64(hub.as_bytes()) & 0xffff_ffff_ffff)
-}
 
 fn is_virtual(name: &str) -> bool {
     // Docker names its user-defined bridges br-<12 hex digits>; OpenWrt's br-lan is real.
