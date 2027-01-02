@@ -126,6 +126,8 @@ pub struct WgConfig {
     pub mtu: u32,
     /// Let agents on the same LAN reach each other directly.
     pub lan_peers: bool,
+    /// Let agents on different networks attempt direct WAN connections.
+    pub wan_peers: bool,
 }
 
 impl Default for WgConfig {
@@ -140,6 +142,7 @@ impl Default for WgConfig {
             control_port: DEFAULT_CTL_PORT,
             mtu: 1420,
             lan_peers: true,
+            wan_peers: true,
         }
     }
 }
@@ -400,6 +403,8 @@ mod tests {
         assert_eq!(c.wg_endpoint(), "w.example.com:51820");
         assert_eq!(server_ip(c.network()), Ipv4Addr::new(10, 77, 0, 1));
         assert_eq!(c.https_origin("x.w.example.com"), "https://x.w.example.com");
+        assert!(c.wireguard.lan_peers);
+        assert!(c.wireguard.wan_peers);
         assert!(c.update.check);
     }
 

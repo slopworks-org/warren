@@ -5,7 +5,7 @@ mod routes;
 
 use crate::db::{DbError, Device, ReceiptSigner, is_gateway_eligible_os};
 use crate::lan::LanReport;
-use crate::state::{AppState, Snapshot};
+use crate::state::{AppState, ClientCaps, Snapshot};
 use crate::util::{fnv64, now, sha256_hex};
 use axum::Router;
 use axum::body::Body;
@@ -16,9 +16,10 @@ use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use warren_proto::{Kv, LONG_POLL_SECS, codec, register};
 
 // Keep the opt-in response within the Android client's read limit.
@@ -197,6 +198,7 @@ struct PollQuery {
     e2ee: u8,
     session: String,
     direct_port: u16,
+    wan: Option<u8>,
     route_peers: u8,
     route_pages: bool,
     gateway: Option<u8>,
@@ -256,9 +258,15 @@ fn config_body(
     device: &Device,
     q: &PollQuery,
     secret: [u8; 32],
+    relay_bindings: &HashMap<Ipv4Addr, SocketAddr>,
 ) -> (u64, String, Option<HeaderValue>) {
-    let mut cfg =
-        state.encrypted_config(snap, device, secret, q.subnets == Some(1), q.dns == Some(1), q.exit_nodes == Some(1));
+    let caps = ClientCaps {
+        subnets: q.subnets == Some(1),
+        dns: q.dns == Some(1),
+        exit_nodes: q.exit_nodes == Some(1),
+        wan: q.wan == Some(1),
+    };
+    let mut cfg = state.encrypted_config(snap, device, secret, caps, relay_bindings);
     if let Some((true, generation)) = q.update_consent() {
         match state.db.agent_update_target(device.id, generation) {
             Ok(Some(target))
@@ -343,23 +351,34 @@ async fn config(
         );
         state.record_lan(id, LanReport::parse(&q.lan, q.direct_port));
     }
+    state.record_wan_capable(id, q.wan == Some(1));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(LONG_POLL_SECS + 5));
     let mut rx = state.subscribe();
     let mut new_poll = true;
     loop {
-        let config = {
+        let (config, binding_cleared) = {
             // Rebuild publishes the snapshot and evicts revoked sessions under this lock.
             let mut relay = state.relay.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let snap = state.snapshot();
             let Some(device) = snap.active_device(id).filter(|d| d.address == ip && d.public_key == key) else {
                 return error(StatusCode::FORBIDDEN, "device disabled or revoked");
             };
-            let Some(secret) = relay.credential(device, client, new_poll) else {
+            let Some((secret, binding_cleared)) = relay.credential(device, client, new_poll) else {
                 return error(StatusCode::CONFLICT, "relay session superseded");
             };
+            let relay_bindings = if q.wan == Some(1) && state.config.wireguard.wan_peers {
+                relay.bound_addresses(Instant::now())
+            } else {
+                HashMap::new()
+            };
             drop(relay);
-            state.policy_installed(&snap).then(|| config_body(&state, &snap, device, &q, secret))
+            let cfg =
+                state.policy_installed(&snap).then(|| config_body(&state, &snap, device, &q, secret, &relay_bindings));
+            (cfg, binding_cleared)
         };
+        if binding_cleared {
+            state.notify_agents();
+        }
         new_poll = false;
         let Some((version, body, page_header)) = config else {
             if tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.is_err() {
@@ -395,10 +414,74 @@ pub fn control_router(state: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::config::{Config, TlsMode};
+    use crate::db::Db;
+    use crate::tls::CertStore;
+    use crate::wg::Backend;
+    use axum::body::to_bytes;
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+    use warren_proto::AgentConfig;
+
     #[test]
     fn names() {
         assert_eq!(super::clean_name("  box\n1 ").as_deref(), Some("box1"));
         assert_eq!(super::clean_name(" \t"), None);
         assert_eq!(super::clean_name(&"x".repeat(100)).unwrap().len(), 64);
+    }
+
+    #[tokio::test]
+    async fn config_poll_gates_wan_endpoints_on_wan_query_param() {
+        let config = Config::from_toml("domain = 'warren.test'\n[tls]\nmode = 'self-signed'").unwrap();
+        let certs =
+            Arc::new(CertStore::new(TlsMode::SelfSigned, PathBuf::new(), config.admin_host(), None, None).unwrap());
+        let state = Arc::new(AppState::new(config, Db::memory().unwrap(), &[2; 32], [3; 32], certs, Backend::None));
+        let user = state.db.create_user("alice", "unused", "user").unwrap();
+        let key = |b: u8| codec::encode_key(&x25519_dalek::x25519([b; 32], x25519_dalek::X25519_BASEPOINT_BYTES));
+        let ip_a = Ipv4Addr::new(10, 77, 0, 2);
+        let ip_b = Ipv4Addr::new(10, 77, 0, 3);
+        state.db.create_device(user.id, "a", &key(4), ip_a).unwrap();
+        state.db.create_device(user.id, "b", &key(5), ip_b).unwrap();
+        state.rebuild().unwrap();
+
+        let router = control_router(Arc::clone(&state));
+        let poll_cfg = |ip: Ipv4Addr, query: &str| {
+            let router = router.clone();
+            let uri = format!("{}?{query}", warren_proto::CONFIG_PATH);
+            async move {
+                let req = Request::get(&uri)
+                    .extension(ConnectInfo(SocketAddr::from((ip, 50505))))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = router.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = to_bytes(resp.into_body(), MAX_CONFIG_BYTES).await.unwrap();
+                AgentConfig::from_kv(&Kv::parse(std::str::from_utf8(&bytes).unwrap()).unwrap()).unwrap()
+            }
+        };
+
+        let base = "e2ee=1&session=0123456789abcdef0123456789abcdef";
+        // Establish relay sessions for both devices.
+        let _ = poll_cfg(ip_a, &format!("{base}&wan=1")).await;
+        let _ = poll_cfg(ip_b, base).await;
+        {
+            let mut relay = state.relay.lock().unwrap();
+            let now = Instant::now();
+            relay.set_bound_for_test(ip_a, "198.51.100.10:41001".parse().unwrap(), now);
+            relay.set_bound_for_test(ip_b, "203.0.113.20:41002".parse().unwrap(), now);
+        }
+
+        // B did not send wan=1 -> neither A nor B gets a WAN endpoint.
+        let cfg_a = poll_cfg(ip_a, &format!("{base}&wan=1")).await;
+        assert_eq!(cfg_a.relay.unwrap().peers[0].endpoint, "");
+        let cfg_b = poll_cfg(ip_b, base).await;
+        assert_eq!(cfg_b.relay.unwrap().peers[0].endpoint, "");
+
+        // Once B sends wan=1, both receive each other's WAN endpoint.
+        let cfg_b = poll_cfg(ip_b, &format!("{base}&wan=1")).await;
+        assert_eq!(cfg_b.relay.unwrap().peers[0].endpoint, "198.51.100.10:41001");
+        let cfg_a = poll_cfg(ip_a, &format!("{base}&wan=1")).await;
+        assert_eq!(cfg_a.relay.unwrap().peers[0].endpoint, "203.0.113.20:41002");
     }
 }

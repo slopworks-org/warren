@@ -270,4 +270,64 @@ class ProtocolTest {
             }
         }
     }
+
+    @Test
+    fun acceptsRoutableWanIpv4AndIpv6PeerEndpointsAndRejectsUnroutableOrMalformed() {
+        val base = BASE_CONFIG_WIRE + "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\n"
+
+        // Accepted WAN IPv4 (including RFC 5737 TEST-NETs), WAN IPv6 (2000::/3), private IPv4, and "-".
+        for (ep in listOf(
+            "-",
+            "192.168.1.3:52000",
+            "10.0.0.5:51820",
+            "172.16.4.2:51820",
+            "1.1.1.1:51820",
+            "100.63.255.254:51820",
+            "100.128.0.1:51820",
+            "192.0.2.1:51820",
+            "198.51.100.10:51820",
+            "203.0.113.42:51820",
+            "[2000::1]:51820",
+            "[2001:db8::1]:51820",
+            "[2606:4700:4700::1111]:51820",
+            "[3fff:ffff::1]:51820",
+        )) {
+            val wire = "${base}e2ee_peer=${base64Key(8)} $ep 10.77.0.7/32 10\n"
+            val peer = requireNotNull(AgentConfig.parse(Pairs.parse(wire)).relay).peers.single()
+            assertEquals(ep.takeUnless { it == "-" }, peer.direct?.toString())
+        }
+
+        // Rejected: loopback, CGNAT, unspecified, link-local, multicast, reserved, IPv6 non-2000::/3, port 0, unbracketed IPv6, hostnames.
+        for (bad in listOf(
+            "0.0.0.0:51820",
+            "0.1.2.3:51820",
+            "100.64.0.1:51820",
+            "100.127.255.254:51820",
+            "127.0.0.1:51820",
+            "169.254.1.1:51820",
+            "224.0.0.1:51820",
+            "240.0.0.1:51820",
+            "255.255.255.255:51820",
+            "[::]:51820",
+            "[::1]:51820",
+            "[fe80::1]:51820",
+            "[fc00::1]:51820",
+            "[fd00::1]:51820",
+            "[ff02::1]:51820",
+            "[::ffff:203.0.113.1]:51820",
+            "[1fff::1]:51820",
+            "[4000::1]:51820",
+            "[2001::db8::1]:51820",
+            "[2001:::1]:51820",
+            "2001:db8::1:51820",
+            "203.0.113.1:0",
+            "203.0.113.1:65536",
+            "[2001:db8::1]:0",
+            "peer.example:51820",
+        )) {
+            assertThrows("Expected rejection for $bad", IllegalArgumentException::class.java) {
+                AgentConfig.parse(Pairs.parse("${base}e2ee_peer=${base64Key(8)} $bad 10.77.0.7/32 10\n"))
+            }
+        }
+    }
 }

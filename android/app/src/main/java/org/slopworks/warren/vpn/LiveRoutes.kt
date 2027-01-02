@@ -12,6 +12,7 @@ import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.Peer
+import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.RoutePeer
 import org.slopworks.warren.diag.DiagnosticsLog
 import java.io.IOException
@@ -23,6 +24,7 @@ internal suspend fun withLiveRoutes(
     proven: () -> Set<String>,
     publish: (VpnStatus) -> Unit,
     disableForwarding: () -> Unit,
+    underlayLan: List<Prefix>? = null,
     poll: suspend LiveRoutes.() -> Unit,
 ) = coroutineScope {
     var lastProven: Set<String>? = null
@@ -38,7 +40,7 @@ internal suspend fun withLiveRoutes(
         }
         current
     }
-    val publication = RoutePublication(wifi, trackedProven, publish)
+    val publication = RoutePublication(wifi, trackedProven, publish, underlayLan)
     val routes = LiveRoutes(this, publication, publish, disableForwarding)
     val ticker = launch {
         while (true) {

@@ -157,6 +157,9 @@ func (e *engine) setForwarding(enabled bool) {
 	e.forwarding = enabled
 	if !enabled {
 		e.lease = 0
+		if e.relay != nil {
+			e.relay.clearRoaming()
+		}
 	}
 	e.mu.Unlock()
 	if prev != enabled {
@@ -688,6 +691,9 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	now := e.elapsed()
 	if deadline != 0 && !beforeDeadline(now, deadline) {
 		e.lease = 0
+		if e.relay != nil {
+			e.relay.clearRoaming()
+		}
 		e.mu.Unlock()
 		diagLogf("W", "engine", "configurePeers skipped: expired deadline (now=%dms deadline=%dms)", now.Milliseconds(), deadline.Milliseconds())
 		return nil
@@ -709,6 +715,9 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 	}
 	if err != nil {
 		e.forwarding, e.lease = false, 0
+		if e.relay != nil {
+			e.relay.clearRoaming()
+		}
 		e.mu.Unlock()
 		diagLogf("E", "engine", "configurePeers failed: %v", err)
 		return err

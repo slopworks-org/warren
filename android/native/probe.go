@@ -22,6 +22,18 @@ type probe struct {
 	provedUntil  time.Duration
 }
 
+func (p *probe) alive(now time.Duration) bool {
+	return beforeDeadline(now, p.provedUntil)
+}
+
+func (p *probe) pending(now time.Duration) bool {
+	return beforeDeadline(now, p.pendingUntil)
+}
+
+func (p *probe) reset() {
+	*p = probe{}
+}
+
 func (p *probe) challenge(now time.Duration) [16]byte {
 	if now >= p.pendingUntil {
 		rand.Read(p.nonce[:])

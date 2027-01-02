@@ -122,9 +122,19 @@ internal class PeerRoutes(
     val dns: DnsSnapshot? = null,
     val exitNodes: List<ExitNode> = config.exitNodes,
     val exitNodeState: ExitNodeState = ExitNodeState.Off,
+    underlayLan: List<Prefix>? = null,
 ) {
     private val eligible = eligibleLan.mapTo(mutableSetOf()) { it.allowed.single().ip }
     private val encrypted = config.relay?.peers.orEmpty().mapTo(mutableSetOf()) { it.address }
+    private val localLanDirect = buildSet {
+        addAll(eligible)
+        config.relay?.peers.orEmpty().forEach { peer ->
+            val ip = peer.direct?.host?.let { runCatching { Ipv4.parse(it) }.getOrNull() }
+            if (ip != null && ip.isPrivate && (underlayLan == null || underlayLan.any { it.contains(ip) && it.ip != ip })) {
+                add(peer.address)
+            }
+        }
+    }
     private val peers = directory ?: (eligibleLan.map { RoutePeer(it.key, it.allowed.single().ip, null) } +
         config.relay?.peers.orEmpty().map { RoutePeer(it.key, it.address, null) })
     private val peerNames = peers.associate { it.address to it.name }
@@ -132,14 +142,30 @@ internal class PeerRoutes(
     fun paths(proven: Set<String>, wifi: Boolean): List<PeerPath> = peers.map { peer ->
         val address = peer.address.toString()
         val direct = (peer.address in eligible || peer.address in encrypted) && address in proven
-        PeerPath(peer.id, address, peer.name, direct, direct && wifi, peer.address in encrypted, dns?.hostnamesByIp?.get(address))
+        PeerPath(
+            peer.id,
+            address,
+            peer.name,
+            direct,
+            direct && wifi && peer.address in localLanDirect,
+            peer.address in encrypted,
+            dns?.hostnamesByIp?.get(address),
+        )
     }
 
     fun externalPaths(proven: Set<String>, wifi: Boolean): List<ExternalRoutePath> = resolvedExternalRoutes.map { resolved ->
         val gw = resolved.route.gatewayIp
         val gwAddress = gw.toString()
         val direct = gw in encrypted && gwAddress in proven
-        ExternalRoutePath(resolved.route.cidr.toString(), resolved.route.label, gwAddress, peerNames[gw], direct, direct && wifi, resolved.status)
+        ExternalRoutePath(
+            resolved.route.cidr.toString(),
+            resolved.route.label,
+            gwAddress,
+            peerNames[gw],
+            direct,
+            direct && wifi && gw in localLanDirect,
+            resolved.status,
+        )
     }
 }
 
@@ -148,6 +174,7 @@ internal class RoutePublication(
     private val wifi: Boolean,
     private val proven: () -> Set<String>,
     private val publish: (VpnStatus) -> Unit,
+    private val underlayLan: List<Prefix>? = null,
 ) {
     private var snapshot: PeerRoutes? = null
     val ready get() = snapshot != null
@@ -174,7 +201,16 @@ internal class RoutePublication(
                 ),
             )
         } else {
-            snapshot = PeerRoutes(config, peers, directory ?: config.routePeers, externalRoutes, dns, config.exitNodes, exitNodeState)
+            snapshot = PeerRoutes(
+                config,
+                peers,
+                directory ?: config.routePeers,
+                externalRoutes,
+                dns,
+                config.exitNodes,
+                exitNodeState,
+                underlayLan,
+            )
             tick()
         }
     }

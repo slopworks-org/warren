@@ -120,6 +120,39 @@ class PeerRoutesTest {
         assertNotEquals(activeWifi, resolvedCellular.activeSubnets())
     }
 
+    @Test
+    fun setsWifiDirectOnlyForLocalLanPeersAndNotWanOrRoamedPeers() {
+        val cfg = parseTestConfig(
+            display +
+                "route_peer=11111111111111111111111111111111 10.77.0.4 Local LAN\n" +
+                "route_peer=22222222222222222222222222222222 10.77.0.5 WAN IPv4\n" +
+                "route_peer=33333333333333333333333333333333 10.77.0.6 WAN IPv6\n" +
+                "route_peer=44444444444444444444444444444444 10.77.0.7 Roamed\n" +
+                "route_peer=55555555555555555555555555555555 10.77.0.8 Other LAN\n" +
+                "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\n" +
+                "e2ee_peer=${base64Key(8)} 192.168.0.3:9999 10.77.0.4/32,10.20.0.0/16 15\n" +
+                "e2ee_peer=${base64Key(9)} 203.0.113.10:51820 10.77.0.5/32,10.30.0.0/16 15\n" +
+                "e2ee_peer=${base64Key(10)} [2001:db8::10]:51820 10.77.0.6/32 15\n" +
+                "e2ee_peer=${base64Key(11)} - 10.77.0.7/32 15\n" +
+                "e2ee_peer=${base64Key(12)} 10.99.0.5:51820 10.77.0.8/32 15\n",
+        )
+        val resolved = cfg.resolveExternalRoutes(acceptExternalRoutes = true, underlayLan = wifiSubnet)
+        val routes = PeerRoutes(cfg, emptyList(), cfg.routePeers, resolved, underlayLan = wifiSubnet)
+        val proven = setOf("10.77.0.4", "10.77.0.5", "10.77.0.6", "10.77.0.7", "10.77.0.8")
+        val paths = routes.paths(proven, wifi = true).associateBy(PeerPath::address)
+
+        // Same-LAN private IPv4 peer on Wi-Fi -> Direct over Wi-Fi.
+        assertTrue(paths.getValue("10.77.0.4").let { it.direct && it.wifi })
+        // WAN IPv4, WAN IPv6, roamed (-), and non-matching LAN private IPv4 on Wi-Fi -> Direct (not Wi-Fi).
+        for (ip in listOf("10.77.0.5", "10.77.0.6", "10.77.0.7", "10.77.0.8")) {
+            assertTrue("Expected direct=true, wifi=false for $ip", paths.getValue(ip).let { it.direct && !it.wifi })
+        }
+
+        val extPaths = routes.externalPaths(proven, wifi = true).associateBy(ExternalRoutePath::gatewayIp)
+        assertTrue(extPaths.getValue("10.77.0.4").let { it.direct && it.wifi })
+        assertTrue(extPaths.getValue("10.77.0.5").let { it.direct && !it.wifi })
+    }
+
     private companion object {
         val wifiSubnet = listOf(Prefix.parse("192.168.0.2/24"))
         const val lanPeer = "lan_peer_v2=CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg= 192.168.0.3:9999 10.77.0.4/32 15\n"

@@ -37,6 +37,7 @@ import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
 import org.slopworks.warren.agent.RelayConfig
+import org.slopworks.warren.agent.isRoutableWanIp
 import org.slopworks.warren.diag.DiagnosticsLog
 import org.slopworks.warren.diag.SystemTelemetry
 import java.io.IOException
@@ -590,16 +591,7 @@ internal class TunnelSession(
                 val relay = cfg.relay
                 val relayConfig = relay?.let { r ->
                     val server = endpoints.select(cfg.hub.endpoint).copy(port = r.port)
-                    buildString {
-                        appendLine("$server ${r.secret}")
-                        r.peers.forEach { p ->
-                            val direct = p.direct?.takeIf { at ->
-                                val host = Ipv4.parse(at.host)
-                                underlay.lan.any { it.contains(host) && it.ip != host }
-                            }
-                            appendLine("${p.address} ${direct ?: "-"} ${p.key}")
-                        }
-                    }
+                    relayPeerSpec(r, server, underlay.lan)
                 }.orEmpty()
                 val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
                 check(WireGuard.setLan(directUapi(emptyLan, peers, relay, activeSubnets, exitGatewayIp), addresses, deadline, relayConfig))
@@ -649,6 +641,7 @@ internal class TunnelSession(
                     { WireGuard.directPaths().lineSequence().toSet() },
                     publish,
                     disableForwarding = { WireGuard.setForwarding(false) },
+                    underlayLan = underlay.lan,
                 ) {
                     var latestConfig: AgentConfig? = null
                     var latestPeers: List<Peer> = emptyList()
@@ -1021,6 +1014,25 @@ internal class TunnelSession(
 
     private fun updatedLabel(reply: AgentConfig?): String =
         if (reply == null) "no(304)" else "yes(v=${reply.version},lan=${reply.lan.size},relayPeers=${reply.relay?.peers?.size ?: 0})"
+}
+
+internal fun selectRelayDirectEndpoint(direct: Endpoint?, underlayLan: List<Prefix>): Endpoint? {
+    if (direct == null) return null
+    val ipv4 = runCatching { Ipv4.parse(direct.host) }.getOrNull()
+    return when {
+        ipv4 != null && ipv4.isPrivate ->
+            direct.takeIf { underlayLan.any { it.contains(ipv4) && it.ip != ipv4 } }
+        isRoutableWanIp(direct.host) -> direct
+        else -> null
+    }
+}
+
+internal fun relayPeerSpec(relay: RelayConfig, server: Endpoint, underlayLan: List<Prefix>): String = buildString {
+    appendLine("$server ${relay.secret}")
+    relay.peers.forEach { p ->
+        val direct = selectRelayDirectEndpoint(p.direct, underlayLan)
+        appendLine("${p.address} ${direct ?: "-"} ${p.key}")
+    }
 }
 
 internal fun directUapi(

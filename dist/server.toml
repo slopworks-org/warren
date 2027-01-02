@@ -22,6 +22,7 @@ acme_email = "admin@example.com"     # Let's Encrypt account contact
 # network = "10.77.0.0/16"
 # endpoint = "warren.example.com:51820"
 # lan_peers = true                   # agents on one LAN connect directly, not through this server
+# wan_peers = true                   # agents on different networks attempt direct WAN connections
 
 # [log]
 # level = "info"                     # or e.g. "warren_server=debug,info"

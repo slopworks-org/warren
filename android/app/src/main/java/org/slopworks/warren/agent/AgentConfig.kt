@@ -12,6 +12,14 @@ internal data class Ipv4(val bits: Int) {
     val isPrivate: Boolean
         get() = bits ushr 24 == 10 || bits ushr 20 == 0xac1 || bits ushr 16 == 0xc0a8
 
+    val isRoutableWan: Boolean
+        get() = !isPrivate &&
+            bits ushr 24 != 0 &&
+            bits ushr 22 != 0x191 && // 100.64.0.0/10 (CGNAT)
+            bits ushr 24 != 127 &&
+            bits ushr 16 != 0xa9fe && // 169.254.0.0/16
+            bits ushr 28 < 0xe // 224.0.0.0/4 and 240.0.0.0/4
+
     companion object {
         fun parse(text: String): Ipv4 {
             val parts = text.split('.')
@@ -60,13 +68,92 @@ internal data class Prefix(val ip: Ipv4, val bits: Int) {
     }
 }
 
+internal fun isPrivateIpv4(host: String): Boolean =
+    runCatching { Ipv4.parse(host).isPrivate }.getOrDefault(false)
+
+internal fun parseIpv6Bytes(text: String): ByteArray? {
+    if (text.isEmpty() || ':' !in text || text.contains(":::")) return null
+    val doubleColon = text.indexOf("::")
+    if (doubleColon >= 0 && text.indexOf("::", doubleColon + 2) >= 0) return null
+
+    fun parseGroups(part: String, allowIpv4Tail: Boolean): List<Int>? {
+        if (part.isEmpty()) return emptyList()
+        val tokens = part.split(':')
+        val groups = ArrayList<Int>(tokens.size + 1)
+        for (i in tokens.indices) {
+            val tok = tokens[i]
+            if (tok.isEmpty()) return null
+            if (allowIpv4Tail && i == tokens.lastIndex && '.' in tok) {
+                val ipv4 = runCatching { Ipv4.parse(tok) }.getOrNull() ?: return null
+                groups.add((ipv4.bits ushr 16) and 0xffff)
+                groups.add(ipv4.bits and 0xffff)
+            } else {
+                if (tok.length > 4) return null
+                var value = 0
+                for (ch in tok) {
+                    val digit = when (ch) {
+                        in '0'..'9' -> ch - '0'
+                        in 'a'..'f' -> ch - 'a' + 10
+                        in 'A'..'F' -> ch - 'A' + 10
+                        else -> return null
+                    }
+                    value = (value shl 4) or digit
+                }
+                groups.add(value)
+            }
+        }
+        return groups
+    }
+
+    val groups = if (doubleColon >= 0) {
+        val left = parseGroups(text.substring(0, doubleColon), allowIpv4Tail = false) ?: return null
+        val right = parseGroups(text.substring(doubleColon + 2), allowIpv4Tail = true) ?: return null
+        val missing = 8 - left.size - right.size
+        if (missing < 1) return null
+        buildList(8) {
+            addAll(left)
+            repeat(missing) { add(0) }
+            addAll(right)
+        }
+    } else {
+        val all = parseGroups(text, allowIpv4Tail = true) ?: return null
+        if (all.size != 8) return null
+        all
+    }
+    return ByteArray(16) { i ->
+        val g = groups[i / 2]
+        (if (i % 2 == 0) g ushr 8 else g and 0xff).toByte()
+    }
+}
+
+internal fun isRoutableWanIp(host: String): Boolean {
+    if (':' in host) {
+        val bytes = parseIpv6Bytes(host) ?: return false
+        return (bytes[0].toInt() and 0xe0) == 0x20
+    }
+    return runCatching { Ipv4.parse(host).isRoutableWan }.getOrDefault(false)
+}
+
 internal data class Endpoint(val host: String, val port: Int) {
     override fun toString(): String = if (':' in host) "[$host]:$port" else "$host:$port"
 
     companion object {
         fun parse(text: String): Endpoint {
-            val host = text.substringBeforeLast(':').removeSurrounding("[", "]")
-            val port = text.substringAfterLast(':').toInt()
+            val (host, portText) = if (text.startsWith('[')) {
+                val close = text.indexOf("]:")
+                require(close > 1)
+                val inner = text.substring(1, close)
+                require(':' in inner && '[' !in inner && ']' !in inner)
+                inner to text.substring(close + 2)
+            } else {
+                val colon = text.indexOf(':')
+                require(colon > 0 && colon == text.lastIndexOf(':'))
+                val inner = text.substring(0, colon)
+                require('[' !in inner && ']' !in inner)
+                inner to text.substring(colon + 1)
+            }
+            require(portText.isNotEmpty() && portText.all { it in '0'..'9' })
+            val port = portText.toInt()
             require(host.isNotEmpty() && host.all { it.isLetterOrDigit() || it in ".:-_" } && port in 1..65535)
             return Endpoint(host, port)
         }
@@ -105,7 +192,7 @@ internal data class EncryptedPeer(
             val cidrs = routes.split(',')
             val host = Prefix.parse(cidrs.first()).also { require(it.bits == 32) }.ip
             val direct = endpoint.takeUnless { it == "-" }?.let(Endpoint::parse)
-            require(direct == null || Ipv4.parse(direct.host).isPrivate)
+            require(direct == null || isPrivateIpv4(direct.host) || isRoutableWanIp(direct.host))
             return EncryptedPeer(peerKey(key), host, direct, interval.toInt().also { require(it in 0..65535) },
                 cidrs.drop(1).map(Prefix::parseSubnet))
         }
