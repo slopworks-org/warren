@@ -15,7 +15,6 @@ import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
 import org.slopworks.warren.agent.Endpoint
-import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.RoutePeer
 import org.slopworks.warren.diag.DiagnosticsLog
@@ -75,7 +74,6 @@ internal class LiveRoutes(
 ) {
     private data class Snapshot(
         val config: AgentConfig,
-        val peers: List<Peer>,
         val externalRoutes: List<ResolvedExternalRoute>,
         val dns: DnsSnapshot?,
         val exitNodeState: ExitNodeState,
@@ -111,7 +109,6 @@ internal class LiveRoutes(
 
     fun update(
         config: AgentConfig,
-        peers: List<Peer>,
         externalRoutes: List<ResolvedExternalRoute> = emptyList(),
         dns: DnsSnapshot? = null,
         exitNodeState: ExitNodeState = ExitNodeState.Off,
@@ -124,8 +121,8 @@ internal class LiveRoutes(
             routeSource = source
             if (page?.next == null) routePeers = page?.peers
         }
-        latest = Snapshot(config, peers, externalRoutes, dns, exitNodeState)
-        publication.update(config, peers, routePeers, externalRoutes, dns, exitNodeState)
+        latest = Snapshot(config, externalRoutes, dns, exitNodeState)
+        publication.update(config, routePeers, externalRoutes, dns, exitNodeState)
         if (!changed || page?.next == null) return
 
         routesJob = scope.launch {
@@ -146,7 +143,7 @@ internal class LiveRoutes(
                 if (result != null) {
                     routePeers = result
                     val current = checkNotNull(latest)
-                    publication.update(current.config, current.peers, result, current.externalRoutes, current.dns, current.exitNodeState)
+                    publication.update(current.config, result, current.externalRoutes, current.dns, current.exitNodeState)
                     return@launch
                 }
                 delay(1000)

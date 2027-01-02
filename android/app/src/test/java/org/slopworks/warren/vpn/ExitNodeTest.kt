@@ -100,10 +100,10 @@ class ExitNodeTest {
         val emptyLan = "private_key=${"f".repeat(64)}\nreplace_peers=true\n"
         val subnets = setOf(Prefix.parse("10.20.0.0/16"))
 
-        val offUapi = directUapi(emptyLan, emptyList(), cfg.relay, subnets, exitGatewayIp = null)
+        val offUapi = directUapi(emptyLan, cfg.relay, subnets, exitGatewayIp = null)
         assertFalse(offUapi.contains("allowed_ip=0.0.0.0/0"))
 
-        val exitUapi = directUapi(emptyLan, emptyList(), cfg.relay, subnets, exitGatewayIp = "10.77.0.11")
+        val exitUapi = directUapi(emptyLan, cfg.relay, subnets, exitGatewayIp = "10.77.0.11")
         assertEquals(1, Regex("allowed_ip=0\\.0\\.0\\.0/0").findAll(exitUapi).count())
         val peerSections = exitUapi.split("public_key=").drop(1)
         assertEquals(2, peerSections.size)

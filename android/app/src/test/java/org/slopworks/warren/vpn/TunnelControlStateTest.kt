@@ -26,7 +26,7 @@ class TunnelControlStateTest {
         control.publishIfCurrent(gen, VpnStatus(Phase.CONNECTED, routesLoading = true))
         assertEquals(2, tileUpdates)
 
-        val peer = PeerPath("1", "10.0.0.2", "Laptop", direct = true, wifi = true, encrypted = true)
+        val peer = PeerPath("1", "10.0.0.2", "Laptop", direct = true, wifi = true)
         control.publishIfCurrent(gen, VpnStatus(Phase.CONNECTED, peers = listOf(peer), routesLoading = false))
         control.publishIfCurrent(gen, VpnStatus(Phase.CONNECTED, peers = emptyList(), routesLoading = false))
         assertEquals(2, tileUpdates)

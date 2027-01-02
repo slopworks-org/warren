@@ -30,7 +30,6 @@ internal class ProfileStore(
     private val readBytes: () -> ByteArray,
     private val writeBytes: (ByteArray) -> Unit,
     private val key: (create: Boolean) -> SecretKey,
-    private val legacyWantsVpn: () -> Boolean,
     private val fileExists: () -> Boolean = { true },
     private val readReadyHint: () -> Boolean? = { null },
     private val writeReadyHint: (Boolean) -> Unit = {},
@@ -44,7 +43,6 @@ internal class ProfileStore(
         readBytes = atomic::readFully,
         writeBytes = atomic::writeVerified,
         key = ::androidKey,
-        legacyWantsVpn = { prefs.getBoolean("connected", false) },
         fileExists = { file.exists() || File(file.parentFile, "${file.name}.bak").exists() },
         readReadyHint = { if (prefs.contains("ready")) prefs.getBoolean("ready", false) else null },
         writeReadyHint = { ready -> prefs.edit { putBoolean("ready", ready) } },
@@ -128,7 +126,7 @@ internal class ProfileStore(
 
     private fun JSONObject.retiring() = optJSONObject("pending")?.optBoolean("retiring") == true
     private fun JSONObject.ready() = has("key") && !retiring()
-    private fun JSONObject.wantsVpn() = ready() && optBoolean("connected", legacyWantsVpn())
+    private fun JSONObject.wantsVpn() = ready() && optBoolean("connected", false)
     private fun JSONObject.privateKey() = getString("key").also { require(Regex("[0-9a-f]{64}").matches(it)) }
     private fun JSONObject.profile(): Profile? =
         if (has("key")) Profile(getString("server"), privateKey(), AgentConfig.parse(Pairs.parse(getString("config")))) else null

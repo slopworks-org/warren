@@ -27,7 +27,6 @@ class ProfileStoreTest {
         readBytes = { if (!file.exists()) throw FileNotFoundException() else file.readBytes() },
         writeBytes = onWrite,
         key = { key },
-        legacyWantsVpn = { false },
         fileExists = file::exists,
         readReadyHint = readHint,
         writeReadyHint = writeHint,
@@ -44,7 +43,7 @@ class ProfileStoreTest {
 
         val noIoStore = ProfileStore(
             readBytes = { error("must not read") }, writeBytes = { error("must not write") },
-            key = { error("must not touch keystore") }, legacyWantsVpn = { false },
+            key = { error("must not touch keystore") },
             fileExists = { error("must not stat") }, readReadyHint = { false },
         )
         assertFalse(noIoStore.canConnectFast())

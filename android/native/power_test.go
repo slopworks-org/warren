@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ func newPowerTestEngine(t *testing.T) (*engine, *capturingBind, *atomic.Int64, *
 		lease:       10 * time.Minute,
 		wake:        make(chan struct{}, 1),
 		shutdown:    make(chan struct{}),
-		peers:       make(map[uint32]*lanPeer),
+		peers:       make(map[uint32]netip.Addr),
 		pinned:      make(map[uint32]bool),
 	}
 	e.hubPort = newPort(tunDev)
@@ -37,7 +38,6 @@ func newPowerTestEngine(t *testing.T) (*engine, *capturingBind, *atomic.Int64, *
 	e.hubPort.toPeer = e.transmitHub
 	e.lanPort.fromPeer = e.receiveLAN
 	e.lanPort.toPeer = e.transmitLAN
-	e.lanPort.toPeerPacket = e.transmitLANPacket
 	capBind := &capturingBind{Bind: conn.NewStdNetBind()}
 	e.relay = &relayBind{
 		Bind:        capBind,
@@ -67,28 +67,23 @@ func drainWake(ch <-chan struct{}) bool {
 	}
 }
 
-func drainLANProbes(port *packetPort) int {
-	count := 0
-	for {
-		select {
-		case qp := <-port.incoming:
-			if len(qp.data) == probeSize {
-				count++
-			}
-			releasePacketBuf(qp.buf)
-		default:
-			return count
-		}
+func parsePowerEP(t *testing.T, b *relayBind, s string) conn.Endpoint {
+	t.Helper()
+	if strings.HasPrefix(s, "e2ee/") {
+		p, err := b.ParseEndpoint(s)
+		requireOK(t, err)
+		return p
 	}
+	p, err := b.Bind.ParseEndpoint(s)
+	requireOK(t, err)
+	return p
 }
 
-func countDatagrams(sent []sentDatagram) (regs, probesV1, probesV2, other int) {
+func countDatagrams(sent []sentDatagram) (regs, probesV2, other int) {
 	for _, s := range sent {
 		switch {
 		case len(s.pkt) == relayHeader && binary.BigEndian.Uint32(s.pkt[4:]) == 0:
 			regs++
-		case len(s.pkt) == probeV1Len && s.pkt[0] == probeV1ReqKind:
-			probesV1++
 		case len(s.pkt) == probeV2ReqLen && s.pkt[0] == probeV2ReqKind:
 			probesV2++
 		default:
@@ -116,12 +111,7 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	lanEP := ep("192.168.1.50:51820")
 	wanEP := ep("203.0.113.50:51820")
@@ -142,15 +132,9 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 	pins, err := b.configure(spec, uapiCfg)
 	requireOK(t, err)
 	e.pinned = pins
-	e.peers[testGW1IP] = &lanPeer{address: netip.MustParseAddr("10.77.0.3")}
-	e.peers[testGW2IP] = &lanPeer{address: netip.MustParseAddr("10.77.0.4")}
-	e.peers[0x0a4d0005] = &lanPeer{address: netip.MustParseAddr("10.77.0.5")}
-	// Legacy non-pinned LAN peer.
-	const legacyIP = 0x0a4d0009 // 10.77.0.9
-	e.peers[legacyIP] = &lanPeer{
-		address:       netip.MustParseAddr("10.77.0.9"),
-		discoverUntil: now() + peerDiscoveryTTL,
-	}
+	e.peers[testGW1IP] = netip.MustParseAddr("10.77.0.3")
+	e.peers[testGW2IP] = netip.MustParseAddr("10.77.0.4")
+	e.peers[0x0a4d0005] = netip.MustParseAddr("10.77.0.5")
 
 	// Step 1: initial register + discovery probes at t=1s.
 	delay, ok := e.stepProbes()
@@ -189,18 +173,6 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 			b.proved(testGW1IP, now()), b.proved(testGW2IP, now()), b.proved(0x0a4d0005, now()))
 	}
 
-	// Prove legacy LAN peer.
-	e.mu.Lock()
-	legacyNonce := e.peers[legacyIP].probe.nonce
-	e.mu.Unlock()
-	if e.receiveLAN(probePacket(legacyIP, testClientIP, 2, legacyNonce[:])) {
-		t.Fatal("probe reply should not be passed up to TUN")
-	}
-	if !e.direct(legacyIP, now()) {
-		t.Fatal("legacy LAN peer was not proved during discovery")
-	}
-	drainLANProbes(e.lanPort)
-
 	// Run through the end of discovery (20s), advancing by exact stepProbes delays.
 	discoveryEnd := now() + peerDiscoveryTTL
 	for now() <= discoveryEnd {
@@ -217,12 +189,11 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 		t.Fatal("expected relay timer after discovery")
 	}
 	capBind.drain()
-	drainLANProbes(e.lanPort)
 
 	// Advance strictly through 60s of idle via stepProbes() + returned delays.
 	idleStart := now()
 	idleEnd := idleStart + 60*time.Second
-	var wakes, totalRegs, totalV1, totalV2, totalLegacy int
+	var wakes, totalRegs, totalV2 int
 	for {
 		next := now() + delay
 		if next > idleEnd {
@@ -237,17 +208,12 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 		if delay != relayRegisterInterval {
 			t.Fatalf("expected steady idle delay=%v, got %v", relayRegisterInterval, delay)
 		}
-		r, v1, v2, _ := countDatagrams(capBind.drain())
+		r, v2, _ := countDatagrams(capBind.drain())
 		totalRegs += r
-		totalV1 += v1
 		totalV2 += v2
-		totalLegacy += drainLANProbes(e.lanPort)
 	}
-	if totalV1 != 0 || totalV2 != 0 {
-		t.Fatalf("expected 0 direct probes during 60s idle, got v1=%d v2=%d", totalV1, totalV2)
-	}
-	if totalLegacy != 0 {
-		t.Fatalf("expected 0 legacy IPv6 LAN probes during 60s idle, got %d", totalLegacy)
+	if totalV2 != 0 {
+		t.Fatalf("expected 0 direct probes during 60s idle, got v2=%d", totalV2)
 	}
 	if totalRegs != 2 {
 		t.Fatalf("expected exactly 2 relay registrations in 60s idle (25s interval), got %d", totalRegs)
@@ -255,14 +221,14 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 	if wakes > 3 {
 		t.Fatalf("expected <= 3 probeLAN wakeups in 60s idle, got %d", wakes)
 	}
-	t.Logf("IDLE 60s (3 direct peers + 1 legacy LAN): BEFORE wakeups=30 relayReg=12 directProbes=90 legacyProbes=30 | AFTER wakeups=%d relayReg=%d directProbes=%d legacyProbes=%d",
-		wakes, totalRegs, totalV1+totalV2, totalLegacy)
+	t.Logf("IDLE 60s (3 direct peers): BEFORE wakeups=30 relayReg=12 directProbes=90 | AFTER wakeups=%d relayReg=%d directProbes=%d",
+		wakes, totalRegs, totalV2)
 
 	// Zero-peer confirmed relay backs off to 45s interval (~1 registration in 60s).
 	b.mu.Lock()
 	_, err = b.configure(fmt.Sprintf("%s %x", serverEP.DstToString(), relayKey), uapiCfg)
 	requireOK(t, err)
-	e.peers = make(map[uint32]*lanPeer)
+	e.peers = make(map[uint32]netip.Addr)
 	e.pinned = make(map[uint32]bool)
 	b.confirmed = true
 	b.rebindRetries = 0
@@ -291,7 +257,7 @@ func TestIdlePowerBenchmark60sAfterDiscovery(t *testing.T) {
 		if delay != relayRegisterIdleInterval {
 			t.Fatalf("expected 0-peer delay=%v, got %v", relayRegisterIdleInterval, delay)
 		}
-		r, _, _, _ := countDatagrams(capBind.drain())
+		r, _, _ := countDatagrams(capBind.drain())
 		zeroRegs += r
 	}
 	if zeroRegs != 1 {
@@ -306,9 +272,9 @@ func TestAdaptiveRelayRegistrationLifecycle(t *testing.T) {
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	serverEP, err := b.ParseEndpoint("198.51.100.1:51821")
+	serverEP, err := b.Bind.ParseEndpoint("198.51.100.1:51821")
 	requireOK(t, err)
-	server2EP, err := b.ParseEndpoint("198.51.100.2:51821")
+	server2EP, err := b.Bind.ParseEndpoint("198.51.100.2:51821")
 	requireOK(t, err)
 	key1 := bytes.Repeat([]byte{0x21}, 32)
 	key2 := bytes.Repeat([]byte{0x22}, 32)
@@ -328,7 +294,7 @@ func TestAdaptiveRelayRegistrationLifecycle(t *testing.T) {
 	capBind.drain()
 	elapsed.Add(int64(relayRegisterRetryInterval))
 	b.registerIfDue(now())
-	if r, _, _, _ := countDatagrams(capBind.drain()); r != 1 {
+	if r, _, _ := countDatagrams(capBind.drain()); r != 1 {
 		t.Fatalf("expected unconfirmed retry at +5s, got %d", r)
 	}
 
@@ -353,7 +319,7 @@ func TestAdaptiveRelayRegistrationLifecycle(t *testing.T) {
 			b.confirmed, b.rebindRetries, b.nextRegister)
 	}
 	b.registerIfDue(now())
-	if r, _, _, _ := countDatagrams(capBind.drain()); r != 1 {
+	if r, _, _ := countDatagrams(capBind.drain()); r != 1 {
 		t.Fatalf("expected immediate re-register after clearRoaming, got %d", r)
 	}
 	if b.nextRegister != now()+relayRegisterRetryInterval {
@@ -361,7 +327,7 @@ func TestAdaptiveRelayRegistrationLifecycle(t *testing.T) {
 	}
 	elapsed.Add(int64(relayRegisterRetryInterval))
 	b.registerIfDue(now())
-	if r, _, _, _ := countDatagrams(capBind.drain()); r != 1 {
+	if r, _, _ := countDatagrams(capBind.drain()); r != 1 {
 		t.Fatalf("expected fast retry at +5s, got %d", r)
 	}
 	// Even with NO challenge from server (silent same-NAT refresh), back off to steady 25s.
@@ -450,12 +416,7 @@ func TestIdleWakeupStaleCleanupKeepaliveFilterAndRoamingCandidate(t *testing.T) 
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	directEP := ep("203.0.113.50:51820")
 	roamEP := ep("203.0.113.77:54321")
@@ -469,9 +430,7 @@ func TestIdleWakeupStaleCleanupKeepaliveFilterAndRoamingCandidate(t *testing.T) 
 	pins, err := b.configure(spec, uapiCfg)
 	requireOK(t, err)
 	e.pinned = pins
-	e.peers[testGW1IP] = &lanPeer{address: netip.MustParseAddr("10.77.0.3")}
-	const legacyIP = 0x0a4d0009
-	e.peers[legacyIP] = &lanPeer{address: netip.MustParseAddr("10.77.0.9"), discoverUntil: now() + peerDiscoveryTTL}
+	e.peers[testGW1IP] = netip.MustParseAddr("10.77.0.3")
 
 	// Establish confirmed relay, proved configured direct, and proved roamed path.
 	b.receive(sealRelay(relayKey, true, 0, testClientIP, 1, nil), serverEP)
@@ -497,7 +456,6 @@ func TestIdleWakeupStaleCleanupKeepaliveFilterAndRoamingCandidate(t *testing.T) 
 	// Advance past discovery (20s) + probeTTL (8s) + roamedGrace (8s) -> idle with expired state.
 	elapsed.Add(int64(peerDiscoveryTTL + probeTTL + roamedGrace))
 	drainWake(e.wake)
-	drainLANProbes(e.lanPort)
 	e.stepProbes()
 	if p.roamed != nil {
 		t.Fatal("expired roamed endpoint was not cleaned up during idle")
@@ -505,8 +463,8 @@ func TestIdleWakeupStaleCleanupKeepaliveFilterAndRoamingCandidate(t *testing.T) 
 	if p.configuredProbe.provedUntil != 0 {
 		t.Fatal("expired configuredProbe was not reset during idle")
 	}
-	if _, v1, v2, _ := countDatagrams(capBind.drain()); v1 != 0 || v2 != 0 {
-		t.Fatalf("expected 0 probes while idle, got v1=%d v2=%d", v1, v2)
+	if _, v2, _ := countDatagrams(capBind.drain()); v2 != 0 {
+		t.Fatalf("expected 0 probes while idle, got v2=%d", v2)
 	}
 
 	// 1. 32-byte WG keepalive and incoming Probe v2 from known configured addr must NOT wake probing.
@@ -554,27 +512,7 @@ func TestIdleWakeupStaleCleanupKeepaliveFilterAndRoamingCandidate(t *testing.T) 
 		t.Fatal("extended active window should still include nextProbe")
 	}
 
-	// 4. Legacy non-pinned LAN peer fallback via hub wakes probing.
-	elapsed.Add(int64(peerActiveTTL + time.Second))
-	drainWake(e.wake)
-	if e.peers[legacyIP].wantsProbing(now(), peerActiveTTL) {
-		t.Fatal("legacy LAN peer should be idle")
-	}
-	e.receiveHub(ipPacket(legacyIP, testClientIP, 1))
-	if !drainWake(e.wake) || !e.peers[legacyIP].wantsProbing(now(), peerActiveTTL) {
-		t.Fatal("hub packet from idle legacy LAN peer did not wake probing")
-	}
-	// Also verify outbound sendTunnelDNS fallback to hub wakes an idle legacy LAN peer.
-	elapsed.Add(int64(peerActiveTTL + time.Second))
-	drainWake(e.wake)
-	if !e.sendTunnelDNS(nil, legacyIP, ipPacket(testClientIP, legacyIP, 2)) {
-		t.Fatal("sendTunnelDNS to legacy LAN peer failed")
-	}
-	if !drainWake(e.wake) || !e.peers[legacyIP].wantsProbing(now(), peerActiveTTL) {
-		t.Fatal("sendTunnelDNS to idle legacy LAN peer did not wake probing")
-	}
-
-	// 5. Incoming Probe v2 Request from unknown roaming candidate opens discovery without setting lastTraffic.
+	// 4. Incoming Probe v2 Request from unknown roaming candidate opens discovery without setting lastTraffic.
 	elapsed.Add(int64(peerActiveTTL + time.Second))
 	prevLastTraffic := p.lastTraffic
 	drainWake(e.wake)
@@ -678,12 +616,7 @@ func TestCandidateRefreshDoesNotStarveConfiguredProbesOrWakeSpuriously(t *testin
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	configuredEP := ep("203.0.113.50:51820")
 	candEP := ep("203.0.113.88:54321")
@@ -754,12 +687,7 @@ func TestExpiredRoamedSlotAcceptsReturningProbeV2Request(t *testing.T) {
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	roamEP := ep("203.0.113.77:54321")
 	relayKey := bytes.Repeat([]byte{0x45}, 32)
@@ -870,12 +798,7 @@ func TestScreenOffFastUnprovedAndCandidateThenBackoff(t *testing.T) {
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	wanEP := ep("203.0.113.50:51820")
 	roamEP := ep("203.0.113.66:54321")
@@ -886,8 +809,6 @@ func TestScreenOffFastUnprovedAndCandidateThenBackoff(t *testing.T) {
 	spec := fmt.Sprintf("%s %x\n10.77.0.3 %s %s", serverEP.DstToString(), relayKey, wanEP.DstToString(), peerPK)
 	_, err := b.configure(spec, fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK))
 	requireOK(t, err)
-	const legacyIP = 0x0a4d0009
-	e.peers[legacyIP] = &lanPeer{address: netip.MustParseAddr("10.77.0.9")}
 	p := b.peers[testGW1IP]
 
 	// Confirm relay and advance past initial discovery so peer starts idle.
@@ -896,7 +817,6 @@ func TestScreenOffFastUnprovedAndCandidateThenBackoff(t *testing.T) {
 	e.setInteractive(false)
 	drainWake(e.wake)
 	capBind.drain()
-	drainLANProbes(e.lanPort)
 
 	// 1. Real data packet while screen-off wakes probing immediately; unproved path probes at fast 2s cadence.
 	requireOK(t, b.Send([][]byte{makeWGRealData(1)}, meshEP))
@@ -956,7 +876,7 @@ func TestScreenOffFastUnprovedAndCandidateThenBackoff(t *testing.T) {
 	if !ok || delay != screenOffProbeInterval {
 		t.Fatalf("expected steady screen-off probe delay=%v, got delay=%v ok=%t", screenOffProbeInterval, delay, ok)
 	}
-	if _, _, v2, _ := countDatagrams(capBind.drain()); v2 != 1 {
+	if _, v2, _ := countDatagrams(capBind.drain()); v2 != 1 {
 		t.Fatalf("expected 1 keepalive probe at 10s mark, got v2=%d", v2)
 	}
 	p.discoverUntil = 0
@@ -992,29 +912,6 @@ func TestScreenOffFastUnprovedAndCandidateThenBackoff(t *testing.T) {
 	if got := p.probeInterval(roamAt, false); got != screenOffProbeInterval {
 		t.Fatalf("expected probeInterval to return to 10s after promotion, got %v", got)
 	}
-
-	// 4. Legacy non-pinned LAN peer also gets 25s TTL and 10s backoff while screen-off.
-	legacy := e.peers[legacyIP]
-	legacy.lastTraffic = now()
-	legacy.nextProbe = 0
-	e.stepProbes()
-	legacyNonce := legacy.probe.nonce
-	drainLANProbes(e.lanPort)
-	drainWake(e.wake)
-	elapsed.Add(int64(30 * time.Millisecond))
-	legacyAt := now()
-	if e.receiveLAN(probePacket(legacyIP, testClientIP, 2, legacyNonce[:])) {
-		t.Fatal("legacy probe reply should not be passed to TUN")
-	}
-	if got := legacy.probe.provedUntil - legacyAt; got != screenOffProbeTTL {
-		t.Fatalf("expected legacy screen-off TTL=%v, got %v", screenOffProbeTTL, got)
-	}
-	if got := legacy.nextProbe - legacyAt; got != screenOffProbeInterval {
-		t.Fatalf("expected legacy screen-off nextProbe=%v, got %v", screenOffProbeInterval, got)
-	}
-	if !drainWake(e.wake) {
-		t.Fatal("legacy proof backoff while screen-off did not signal wake")
-	}
 }
 
 func TestSetInteractiveTransitions(t *testing.T) {
@@ -1022,12 +919,7 @@ func TestSetInteractiveTransitions(t *testing.T) {
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	wanEP := ep("203.0.113.50:51820")
 	roamEP := ep("203.0.113.66:54321")
@@ -1038,9 +930,6 @@ func TestSetInteractiveTransitions(t *testing.T) {
 	spec := fmt.Sprintf("%s %x\n10.77.0.3 %s %s", serverEP.DstToString(), relayKey, wanEP.DstToString(), peerPK)
 	_, err := b.configure(spec, fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK))
 	requireOK(t, err)
-	const legacyIP = 0x0a4d0009
-	legacy := &lanPeer{address: netip.MustParseAddr("10.77.0.9")}
-	e.peers[legacyIP] = legacy
 	p := b.peers[testGW1IP]
 
 	b.receive(sealRelay(relayKey, true, 0, testClientIP, 1, nil), serverEP)
@@ -1057,9 +946,6 @@ func TestSetInteractiveTransitions(t *testing.T) {
 	p.configuredProbe.provedUntil = now() + probeTTL
 	p.nextProbe = now() + probeInterval
 	p.lastTraffic = now() - 15*time.Second // Active under 30s, idle under 10s.
-	legacy.probe.provedUntil = now() + probeTTL
-	legacy.nextProbe = now() + probeInterval
-	legacy.lastTraffic = now() - 15*time.Second
 
 	savedConfiguredProved := p.configuredProbe.provedUntil
 	savedNextProbe := p.nextProbe
@@ -1075,7 +961,6 @@ func TestSetInteractiveTransitions(t *testing.T) {
 		t.Fatal("no-op setInteractive(false) emitted spurious wake")
 	}
 	capBind.drain()
-	drainLANProbes(e.lanPort)
 	delay, ok := e.stepProbes()
 	if !ok {
 		t.Fatal("expected relay timer")
@@ -1084,14 +969,11 @@ func TestSetInteractiveTransitions(t *testing.T) {
 		t.Fatalf("expected peer aged 15s to be skipped under 10s screen-off tail (delay=%v), got %v",
 			b.nextRegister-now(), delay)
 	}
-	if _, v1, v2, _ := countDatagrams(capBind.drain()); v1 != 0 || v2 != 0 {
-		t.Fatalf("expected 0 direct probes for peer aged 15s in screen-off mode, got v1=%d v2=%d", v1, v2)
-	}
-	if n := drainLANProbes(e.lanPort); n != 0 {
-		t.Fatalf("expected 0 legacy probes for peer aged 15s in screen-off mode, got %d", n)
+	if _, v2, _ := countDatagrams(capBind.drain()); v2 != 0 {
+		t.Fatalf("expected 0 direct probes for peer aged 15s in screen-off mode, got v2=%d", v2)
 	}
 
-	// 3. false -> true clamps 25s provedUntil down to now+8s across legacy, configured, roamed, and candidate probes,
+	// 3. false -> true clamps 25s provedUntil down to now+8s across configured, roamed, and candidate probes,
 	// resets nextProbe=0 for active peers, wakes probeLAN, and resumes 2s/8s/30s cadence.
 	p.configuredProbe.provedUntil = now() + screenOffProbeTTL
 	p.setRoamed(roamEP, mustAddrPort(t, roamEP))
@@ -1103,8 +985,6 @@ func TestSetInteractiveTransitions(t *testing.T) {
 		probe: probe{provedUntil: now() + screenOffProbeTTL},
 	}}
 	p.nextProbe = now() + screenOffProbeInterval
-	legacy.probe.provedUntil = now() + screenOffProbeTTL
-	legacy.nextProbe = now() + screenOffProbeInterval
 
 	expectedMax := now() + probeTTL
 	e.setInteractive(true)
@@ -1120,21 +1000,15 @@ func TestSetInteractiveTransitions(t *testing.T) {
 	if p.candidates[0].probe.provedUntil != expectedMax {
 		t.Fatalf("candidate probe not clamped: got %v want %v", p.candidates[0].probe.provedUntil, expectedMax)
 	}
-	if legacy.probe.provedUntil != expectedMax {
-		t.Fatalf("legacy probe not clamped: got %v want %v", legacy.probe.provedUntil, expectedMax)
-	}
-	if p.nextProbe != 0 || legacy.nextProbe != 0 {
-		t.Fatalf("expected nextProbe reset to 0 on screen-on, got relay=%v legacy=%v", p.nextProbe, legacy.nextProbe)
+	if p.nextProbe != 0 {
+		t.Fatalf("expected nextProbe reset to 0 on screen-on, got relay=%v", p.nextProbe)
 	}
 	delay, ok = e.stepProbes()
 	if !ok || delay != probeInterval {
 		t.Fatalf("expected immediate 2s cadence after screen-on, got delay=%v ok=%t", delay, ok)
 	}
-	if _, _, v2, _ := countDatagrams(capBind.drain()); v2 == 0 {
+	if _, v2, _ := countDatagrams(capBind.drain()); v2 == 0 {
 		t.Fatal("expected immediate direct re-probe after screen-on")
-	}
-	if n := drainLANProbes(e.lanPort); n != 1 {
-		t.Fatalf("expected immediate legacy re-probe after screen-on, got %d", n)
 	}
 }
 
@@ -1153,12 +1027,7 @@ func runExitNodeSim23Min(t *testing.T, interactive bool, withAppData bool) (time
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	wanEP := ep("203.0.113.50:51820")
 	meshEP := ep("e2ee/10.77.0.3")
@@ -1211,8 +1080,6 @@ func runExitNodeSim23Min(t *testing.T, interactive bool, withAppData bool) (time
 				directProbes++
 				pendingNonce = append([]byte(nil), s.pkt[5:21]...)
 				pendingReplyAt = cur + probeRTT
-			case len(s.pkt) == probeV1Len && s.pkt[0] == probeV1ReqKind:
-				directProbes++
 			}
 		}
 	}
@@ -1313,12 +1180,7 @@ func TestScreenOffNewRoamingCandidateClampsNextProbeAndWakes(t *testing.T) {
 	now := func() time.Duration { return time.Duration(elapsed.Load()) }
 	b := e.relay
 
-	ep := func(s string) conn.Endpoint {
-		t.Helper()
-		p, err := b.ParseEndpoint(s)
-		requireOK(t, err)
-		return p
-	}
+	ep := func(s string) conn.Endpoint { return parsePowerEP(t, b, s) }
 	serverEP := ep("198.51.100.1:51821")
 	wanEP := ep("203.0.113.50:51820")
 	roamEP := ep("203.0.113.66:54321")
@@ -1385,89 +1247,5 @@ func TestScreenOffNewRoamingCandidateClampsNextProbeAndWakes(t *testing.T) {
 	e.mu.Unlock()
 	if !ok || delay != probeInterval {
 		t.Fatalf("expected nextWakeLocked=%v after candidate clamp, got delay=%v ok=%t", probeInterval, delay, ok)
-	}
-}
-
-func TestScreenOffLegacyLANUnmatchedReplyDoesNotBackOff(t *testing.T) {
-	e, _, elapsed, _ := newPowerTestEngine(t)
-	now := func() time.Duration { return time.Duration(elapsed.Load()) }
-	const legacyIP = 0x0a4d0009
-	legacy := &lanPeer{address: netip.MustParseAddr("10.77.0.9")}
-	e.peers[legacyIP] = legacy
-	e.setInteractive(false)
-
-	// Send initial challenge and prove legacy peer in screen-off mode.
-	legacy.lastTraffic = now()
-	legacy.nextProbe = 0
-	e.stepProbes()
-	firstNonce := legacy.probe.nonce
-	drainLANProbes(e.lanPort)
-	drainWake(e.wake)
-
-	if e.receiveLAN(probePacket(legacyIP, testClientIP, 2, firstNonce[:])) {
-		t.Fatal("probe reply should not be passed up to TUN")
-	}
-	if got := legacy.probe.provedUntil - now(); got != screenOffProbeTTL {
-		t.Fatalf("expected provedUntil TTL=%v, got %v", screenOffProbeTTL, got)
-	}
-	if got := legacy.nextProbe - now(); got != screenOffProbeInterval {
-		t.Fatalf("expected nextProbe backoff=%v, got %v", screenOffProbeInterval, got)
-	}
-	if !drainWake(e.wake) {
-		t.Fatal("expected wake after matched legacy probe reply")
-	}
-
-	// Advance 8s so nextProbe is 2s away while provedUntil is still 17s away.
-	elapsed.Add(int64(8 * time.Second))
-	savedProvedUntil := legacy.probe.provedUntil
-	savedNextProbe := legacy.nextProbe
-	drainWake(e.wake)
-
-	// 1. Duplicate replay of consumed nonce must not extend provedUntil or push nextProbe.
-	if e.receiveLAN(probePacket(legacyIP, testClientIP, 2, firstNonce[:])) {
-		t.Fatal("duplicate probe reply should not be passed up to TUN")
-	}
-	if legacy.probe.provedUntil != savedProvedUntil {
-		t.Fatalf("duplicate reply modified provedUntil: got %v want %v", legacy.probe.provedUntil, savedProvedUntil)
-	}
-	if legacy.nextProbe != savedNextProbe {
-		t.Fatalf("duplicate reply pushed nextProbe forward: got %v want %v", legacy.nextProbe, savedNextProbe)
-	}
-	if drainWake(e.wake) {
-		t.Fatal("duplicate reply emitted spurious wake")
-	}
-
-	// 2. Wrong-nonce reply while a new challenge is pending must not back off or clear pending challenge.
-	secondNonce := legacy.probe.challenge(now())
-	wrongNonce := secondNonce
-	wrongNonce[0] ^= 0xff
-	if e.receiveLAN(probePacket(legacyIP, testClientIP, 2, wrongNonce[:])) {
-		t.Fatal("wrong-nonce probe reply should not be passed up to TUN")
-	}
-	if legacy.probe.provedUntil != savedProvedUntil {
-		t.Fatalf("wrong-nonce reply modified provedUntil: got %v want %v", legacy.probe.provedUntil, savedProvedUntil)
-	}
-	if legacy.nextProbe != savedNextProbe {
-		t.Fatalf("wrong-nonce reply pushed nextProbe forward: got %v want %v", legacy.nextProbe, savedNextProbe)
-	}
-	if !legacy.probe.pending(now()) {
-		t.Fatal("wrong-nonce reply cleared pending challenge")
-	}
-	if drainWake(e.wake) {
-		t.Fatal("wrong-nonce reply emitted spurious wake")
-	}
-
-	// 3. Matching reply for the pending challenge extends provedUntil, backs off nextProbe, and wakes.
-	if e.receiveLAN(probePacket(legacyIP, testClientIP, 2, secondNonce[:])) {
-		t.Fatal("matched probe reply should not be passed up to TUN")
-	}
-	if got := legacy.probe.provedUntil - now(); got != screenOffProbeTTL {
-		t.Fatalf("expected matched reply provedUntil TTL=%v, got %v", screenOffProbeTTL, got)
-	}
-	if got := legacy.nextProbe - now(); got != screenOffProbeInterval {
-		t.Fatalf("expected matched reply nextProbe backoff=%v, got %v", screenOffProbeInterval, got)
-	}
-	if !drainWake(e.wake) {
-		t.Fatal("expected wake after matched reply")
 	}
 }

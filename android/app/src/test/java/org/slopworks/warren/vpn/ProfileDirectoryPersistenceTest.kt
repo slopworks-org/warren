@@ -42,12 +42,12 @@ class ProfileDirectoryPersistenceTest {
     @Test
     fun enrolledBootstrapRejectsAFirstPollWithoutEncryption() = runBlocking {
         loopbackServer(1).use { server ->
-            val plain = config(server.localPort, 42, oldRevision, "Peer")
-            val bootstrap = AgentConfig.parse(Pairs.parse(AgentConfig.bootstrapWire(plain + "e2ee=1\n")))
+            val plain = config(server.localPort, 42, oldRevision, "Peer", withRelay = false)
+            val bootstrap = AgentConfig.parse(Pairs.parse(AgentConfig.bootstrapWire(plain)))
             val reply = async(Dispatchers.IO) { server.replyOnce(bootstrapPoll, "200 OK", plain) }
             try {
                 AgentClient.poll(bootstrap.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION) {}
-                fail("Signed enrollment requires encryption on the first poll")
+                fail("Control poll must require encryption unconditionally")
             } catch (e: AgentException) {
                 assertEquals(AgentFailure.PROTOCOL, e.failure)
             }
@@ -59,15 +59,15 @@ class ProfileDirectoryPersistenceTest {
         loopbackServer().use { server ->
             val file = folder.newFile("agent")
             val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-            fun store() = ProfileStore(file::readBytes, file::writeBytes, { key }, { false })
+            fun store() = ProfileStore(file::readBytes, file::writeBytes, { key })
             val oldConfig = config(server.localPort, 42, oldRevision, "Old private device")
-            val legacy = JSONObject().put("server", "https://hub.example").put("key", "a".repeat(64))
-                .put("connected", true).put("config", oldConfig)
+            val persisted = JSONObject().put("server", "https://hub.example").put("key", "a".repeat(64))
+                .put("connected", true).put("config", oldConfig + "e2ee_required=1\n")
                 .put("pending", JSONObject().put("server", "https://next.example").put("key", "b".repeat(64))
                     .put("token", Base64.getEncoder().encodeToString(ByteArray(24)))
                     .put("nonce", "pending-nonce").put("request", "pending-request"))
             val encrypt = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
-            file.writeBytes(encrypt.iv + encrypt.doFinal(legacy.toString().toByteArray()))
+            file.writeBytes(encrypt.iv + encrypt.doFinal(persisted.toString().toByteArray()))
 
             val initial = checkNotNull(store().activeProfile())
             assertTrue(initial.config.isBootstrap)
@@ -91,7 +91,7 @@ class ProfileDirectoryPersistenceTest {
                     stale = initial.withConfig(current)
                     store().saveConfig(stale)
                     if (directory) {
-                        update(current.onHostLoopback(), emptyList())
+                        update(current.onHostLoopback())
                         withTimeout(5000) { awaitCancellation() }
                     } else {
                         AgentClient.poll(current.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke)
@@ -114,7 +114,6 @@ class ProfileDirectoryPersistenceTest {
             assertEquals("pending-request", store().pendingEnrollment().request.body)
             assertTrue(retry.config.isBootstrap)
             assertNull(retry.config.routePage)
-            assertNull(retry.config.routePeers)
 
             val loaded = CompletableDeferred<List<PeerPath>>()
             withLiveRoutes(false, { emptySet() }, publish = { statuses.add(it); it.peers?.let(loaded::complete) },
@@ -124,7 +123,7 @@ class ProfileDirectoryPersistenceTest {
                 assertFalse(ready)
                 val fresh = checkNotNull(AgentClient.poll(bootstrap, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                 store().saveConfig(retry.withConfig(fresh))
-                update(fresh.onHostLoopback(), emptyList())
+                update(fresh.onHostLoopback())
                 assertEquals(listOf("Fresh private device", "Fresh continuation"), withTimeout(5000) { loaded.await() }.map(PeerPath::name))
                 assertNull(AgentClient.poll(fresh.onHostLoopback(), 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
             }
@@ -149,15 +148,16 @@ class ProfileDirectoryPersistenceTest {
         }
     }
 
-    private fun config(port: Int, version: Int, revision: String, name: String) =
+    private fun config(port: Int, version: Int, revision: String, name: String, withRelay: Boolean = true) =
         "version=$version\ndevice_id=7\nname=Android\naddress=127.0.0.1/8\n" +
             "control=127.0.0.2:$port\npeer=$hubKey hub.example:51820 127.0.0.0/8 25\n" +
+            (if (withRelay) "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\n" else "") +
             "route_peers=2\nroute_revision=$revision\nroute_next=127.0.0.3\nroute_peer=${"1".repeat(32)} 127.0.0.3 $name\n"
 
     private fun continuation(revision: String) = "/agent/v1/routes?revision=$revision&after=127.0.0.3"
 
     private fun AgentConfig.onHostLoopback() = AgentConfig(
-        wire, version, deviceId, name, address, control.copy(host = address.ip.toString()), hub, lan, routePeers, routePage,
+        wire, version, deviceId, name, address, control.copy(host = address.ip.toString()), hub, routePage, relay,
     )
 
     private companion object {

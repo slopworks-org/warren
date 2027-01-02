@@ -34,7 +34,6 @@ import org.slopworks.warren.agent.DnsConfig
 import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.ExitNode
 import org.slopworks.warren.agent.Ipv4
-import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
 import org.slopworks.warren.agent.ProfileStore
@@ -88,7 +87,6 @@ internal enum class PeerPoll(
 
 internal fun selectPeerPoll(config: AgentConfig?, underlayLan: List<Prefix>): PeerPoll {
     if (underlayLan.isEmpty() || config == null) return PeerPoll.NO_LAN
-    if (config.eligibleLan(underlayLan).isNotEmpty()) return PeerPoll.LAN
     val hasRelayLanPeer = config.relay?.peers.orEmpty().any { peer ->
         val direct = peer.direct ?: return@any false
         val ipv4 = runCatching { Ipv4.parse(direct.host) }.getOrNull() ?: return@any false
@@ -106,8 +104,8 @@ internal const val SCREEN_OFF_HUB_KEEPALIVE_SECS = 45
 internal val TRANSIENT_SETUP_BACKOFFS_MS = longArrayOf(50L, 100L, 150L, 250L, 400L)
 internal const val INTERFACE_SETTLE_WINDOW_NANOS = 2_000_000_000L
 private const val VPN_READY_TIMEOUT_MS = 200L
-// Dummy ULA address outside probePrefix (fd77:6172:7265:6e00::/96) in probe.go
-// so all IPv6 traffic enters TUN and is rejected cleanly when exit mode is active.
+// Synthetic ULA address so all IPv6 traffic enters TUN and is rejected cleanly
+// when exit mode is active.
 private const val EXIT_IPV6_DUMMY_ADDRESS = "fd77:6172:7265:6e00:1::2"
 
 internal data class HubPeerSpec(
@@ -138,13 +136,8 @@ internal fun hubPeerSpec(
     interactive: Boolean = true,
 ): HubPeerSpec {
     val peer = profile.config.hub
-    val relay = profile.config.relay
     val controlIp = Ipv4.parse(profile.config.control.host)
-    val allowed = when {
-        relay != null -> (listOf(controlIp) + relay.hubIps).map { Prefix(it, 32) }
-        profile.config.isBootstrap && profile.config.requiresEncryption -> listOf(Prefix(controlIp, 32))
-        else -> peer.allowed
-    }
+    val allowed = listOf(Prefix(controlIp, 32))
     val keepalive = when {
         peer.keepalive <= 0 -> 0
         !interactive -> maxOf(peer.keepalive, SCREEN_OFF_HUB_KEEPALIVE_SECS)
@@ -675,14 +668,14 @@ internal class TunnelSession(
             DiagnosticsLog.i("Tunnel") { "lan listen_port=$port" }
             val emptyLan = "private_key=${profile.privateKey}\nreplace_peers=true\n"
             fun clearLan() = check(WireGuard.setLan(emptyLan, "", 0, ""))
-            fun applyLan(cfg: AgentConfig, peers: List<Peer>, activeSubnets: Set<Prefix>, exitGatewayIp: String?, deadline: Long) {
+            fun applyLan(cfg: AgentConfig, activeSubnets: Set<Prefix>, exitGatewayIp: String?, deadline: Long) {
                 val relay = cfg.relay
                 val relayConfig = relay?.let { r ->
                     val server = endpoints.select(cfg.hub.endpoint).copy(port = r.port)
                     relayPeerSpec(r, server, underlay.lan)
                 }.orEmpty()
-                val addresses = (peers.map { it.allowed.single().ip } + relay?.peers.orEmpty().map { it.address }).joinToString("\n")
-                check(WireGuard.setLan(directUapi(emptyLan, peers, relay, activeSubnets, exitGatewayIp), addresses, deadline, relayConfig))
+                val addresses = relay?.peers.orEmpty().map { it.address }.joinToString("\n")
+                check(WireGuard.setLan(directUapi(emptyLan, relay, activeSubnets, exitGatewayIp), addresses, deadline, relayConfig))
             }
             fun scheduleRebuild(tunConfig: TunRouteConfig, cfg: AgentConfig? = null) {
                 clearLan()
@@ -733,7 +726,6 @@ internal class TunnelSession(
                     observePaths = observePaths,
                 ) {
                     var latestConfig: AgentConfig? = null
-                    var latestPeers: List<Peer> = emptyList()
                     var latestResolved: List<ResolvedExternalRoute> = emptyList()
                     var latestDns: DnsSnapshot? = null
                     var latestExitState: ExitNodeState = ExitNodeState.Off
@@ -885,9 +877,8 @@ internal class TunnelSession(
                                     scheduleRebuild(nextTunConfig, profile.config)
                                     return@launch
                                 }
-                                val peers = profile.config.eligibleLan(underlay.lan)
                                 nativeControl.applyExit(nativeExit.gatewayIp.orEmpty(), nativeExit.selected)
-                                applyLan(profile.config, peers, activeSubnets, nativeExit.gatewayIp, lanDeadline)
+                                applyLan(profile.config, activeSubnets, nativeExit.gatewayIp, lanDeadline)
                                 nativeControl.applyDns(
                                     buildDnsWire(
                                         cfg = profile.config,
@@ -910,7 +901,6 @@ internal class TunnelSession(
                                     dnsSnapshot != latestDns ||
                                     exitState != latestExitState
                                 latestConfig = profile.config
-                                latestPeers = peers
                                 latestResolved = resolvedExternalRoutes
                                 latestDns = dnsSnapshot
                                 latestExitState = exitState
@@ -931,7 +921,7 @@ internal class TunnelSession(
                                 }
                                 if (!ready || updated != null || stateChanged) {
                                     reachedConnected = true
-                                    update(profile.config, peers, resolvedExternalRoutes, dnsSnapshot, exitState)
+                                    update(profile.config, resolvedExternalRoutes, dnsSnapshot, exitState)
                                 }
                                 WireGuard.setForwarding(true)
                                 val elapsed = SystemClock.elapsedRealtime() - before
@@ -1010,13 +1000,13 @@ internal class TunnelSession(
                                     }
                                     nativeControl.applyExit("", false)
                                     if (lanDeadline > 0L) {
-                                        applyLan(cfg, latestPeers, nextActive, null, lanDeadline)
+                                        applyLan(cfg, nextActive, null, lanDeadline)
                                     }
                                     nativeControl.applyDns(dnsWire)
                                 } else {
                                     nativeControl.applyExit(nativeExit.gatewayIp.orEmpty(), nativeExit.selected)
                                     if (lanDeadline > 0L) {
-                                        applyLan(cfg, latestPeers, nextActive, nativeExit.gatewayIp, lanDeadline)
+                                        applyLan(cfg, nextActive, nativeExit.gatewayIp, lanDeadline)
                                     }
                                     nativeControl.applyDns(dnsWire)
                                     if (currentTunConfig != nextTun) {
@@ -1034,7 +1024,7 @@ internal class TunnelSession(
                                 latestDns = dnsSnapshot
                                 latestExitState = exitState
                                 if (changed && lanDeadline > 0L) {
-                                    update(cfg, latestPeers, resolved, dnsSnapshot, exitState)
+                                    update(cfg, resolved, dnsSnapshot, exitState)
                                 }
                             }
                         }
@@ -1131,7 +1121,7 @@ internal class TunnelSession(
     }
 
     private fun updatedLabel(reply: AgentConfig?): String =
-        if (reply == null) "no(304)" else "yes(v=${reply.version},lan=${reply.lan.size},relayPeers=${reply.relay?.peers?.size ?: 0})"
+        if (reply == null) "no(304)" else "yes(v=${reply.version},relayPeers=${reply.relay?.peers?.size ?: 0})"
 }
 
 internal fun selectRelayDirectEndpoint(direct: Endpoint?, underlayLan: List<Prefix>): Endpoint? {
@@ -1155,19 +1145,11 @@ internal fun relayPeerSpec(relay: RelayConfig, server: Endpoint, underlayLan: Li
 
 internal fun directUapi(
     emptyLan: String,
-    peers: List<Peer>,
     relay: RelayConfig?,
     activeSubnets: Set<Prefix>,
     exitGatewayIp: String? = null,
 ): String = buildString {
     append(emptyLan)
-    peers.forEach { peer ->
-        appendLine("public_key=${peer.key}")
-        appendLine("endpoint=${peer.endpoint}")
-        appendLine("persistent_keepalive_interval=${peer.keepalive}")
-        peer.allowed.forEach { appendLine("allowed_ip=$it") }
-        appendLine("allowed_ip=${peer.allowed.single().ip.probeAddress()}/128")
-    }
     relay?.peers?.forEach { p ->
         appendLine("public_key=${p.key}")
         appendLine("endpoint=e2ee/${p.address}")

@@ -35,25 +35,16 @@ type queuedPacket struct {
 	buf  *[packetBufSize]byte // non-nil only when borrowed from packetBufPool
 }
 
-type txVerdict uint8
-
-const (
-	txDrop txVerdict = iota
-	txSend
-	txRequeued
-)
-
 type packetPort struct {
-	write        func([][]byte, int) (int, error)
-	incoming     chan queuedPacket
-	done         chan struct{}
-	events       chan tun.Event
-	once         sync.Once
-	fromPeer     func([]byte) bool
-	toPeer       func([]byte) bool
-	toPeerPacket func(queuedPacket) txVerdict
-	onDrop       func()
-	onTxErr      func(error)
+	write    func([][]byte, int) (int, error)
+	incoming chan queuedPacket
+	done     chan struct{}
+	events   chan tun.Event
+	once     sync.Once
+	fromPeer func([]byte) bool
+	toPeer   func([]byte) bool
+	onDrop   func()
+	onTxErr  func(error)
 }
 
 func newPort(input tun.Device) *packetPort {
@@ -96,16 +87,7 @@ func (p *packetPort) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		case <-p.done:
 			return 0, net.ErrClosed
 		case qp := <-p.incoming:
-			if p.toPeerPacket != nil {
-				switch p.toPeerPacket(qp) {
-				case txSend:
-				case txRequeued:
-					continue
-				default:
-					releasePacketBuf(qp.buf)
-					continue
-				}
-			} else if p.toPeer != nil && !p.toPeer(qp.data) {
+			if p.toPeer != nil && !p.toPeer(qp.data) {
 				releasePacketBuf(qp.buf)
 				continue
 			}

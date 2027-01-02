@@ -28,10 +28,9 @@ class TunnelSessionPolicyTest {
     private val hubPubKeyHex = "b".repeat(64)
     private val resolved = Endpoint("198.51.100.10", 51820)
 
-    private fun bootstrapProfile(requiresEncryption: Boolean = true, keepalive: Int = 25): Profile {
+    private fun bootstrapProfile(keepalive: Int = 25): Profile {
         val wire = "version=42\ndevice_id=7\nname=Pixel\naddress=10.77.0.2/16\ncontrol=10.77.0.1:7180\n" +
-            "peer=${base64Key(0xbb)} hub.example:51820 10.77.0.0/16 $keepalive\n" +
-            if (requiresEncryption) "e2ee=1\n" else ""
+            "peer=${base64Key(0xbb)} hub.example:51820 10.77.0.0/16 $keepalive\n"
         return Profile("https://hub.example", privKey, AgentConfig.parse(Pairs.parse(AgentConfig.bootstrapWire(wire))))
     }
 
@@ -39,13 +38,12 @@ class TunnelSessionPolicyTest {
         hubKey: String = hubPubKeyHex,
         endpoint: Endpoint = Endpoint("hub.example", 51820),
         keepalive: Int = 25,
-        hubIps: List<Ipv4> = emptyList(),
     ) = Profile(
         "https://hub.example", privKey,
         AgentConfig(
             "", 42u, 7u, "Pixel", Prefix.parse("10.77.0.2/16"), Endpoint("10.77.0.1", 7180),
-            Peer(hubKey, endpoint, listOf(Prefix.parse("10.77.0.0/16")), keepalive), emptyList(), null, null,
-            RelayConfig(51821, "d".repeat(64), emptyList(), hubIps),
+            Peer(hubKey, endpoint, listOf(Prefix.parse("10.77.0.0/16")), keepalive), null,
+            RelayConfig(51821, "d".repeat(64), emptyList()),
         ),
     )
 
@@ -59,23 +57,11 @@ class TunnelSessionPolicyTest {
     ) = decidePollFailure(first, failures, alt, protocolError, nowNanos, deadlineNanos)
 
     @Test
-    fun bootstrapEncryptedProfileMatchesPostPollHubSpecWhenHubIpsAreEmpty() {
-        val before = hubPeerSpec(bootstrapProfile(requiresEncryption = true), resolved, Transport.OTHER)
+    fun bootstrapProfileMatchesPostPollHubSpec() {
+        val before = hubPeerSpec(bootstrapProfile(), resolved, Transport.OTHER)
         val after = hubPeerSpec(liveProfile(), resolved, Transport.OTHER)
         assertEquals(listOf(Prefix.parse("10.77.0.1/32")), before.allowed)
         assertEquals(before, after)
-    }
-
-    @Test
-    fun hubAllowedIpsUpdateInPlaceWithoutReplacingPeerOrResettingReachability() {
-        val before = hubPeerSpec(bootstrapProfile(requiresEncryption = false), resolved, Transport.WIFI)
-        val after = hubPeerSpec(liveProfile(hubIps = listOf(Ipv4.parse("10.77.0.99"))), resolved, Transport.WIFI)
-        assertFalse(after.needsPeerReplacement(before))
-        val uapi = after.toUapi(replacePeers = false)
-        assertFalse(uapi.contains("replace_peers=true"))
-        assertTrue(uapi.contains("replace_allowed_ips=true\n"))
-        assertTrue(uapi.contains("allowed_ip=10.77.0.1/32\n"))
-        assertTrue(uapi.contains("allowed_ip=10.77.0.99/32\n"))
     }
 
     @Test
@@ -223,9 +209,9 @@ class TunnelSessionPolicyTest {
             AgentConfig(
                 "", 42u, 7u, "Pixel", Prefix.parse("10.77.0.2/16"), Endpoint("10.77.0.1", 7180),
                 Peer(hubPubKeyHex, Endpoint("hub.example", 51820), listOf(Prefix.parse("10.77.0.0/16")), 25),
-                emptyList(), null, null,
+                null,
                 RelayConfig(
-                    51821, "d".repeat(64), emptyList(), emptyList(),
+                    51821, "d".repeat(64), emptyList(),
                     listOf(
                         ExternalRoute(Ipv4.parse("10.77.0.3"), routeLan, "Home"),
                         ExternalRoute(Ipv4.parse("10.77.0.3"), routeLab, "Lab"),
@@ -309,7 +295,6 @@ class TunnelSessionPolicyTest {
                 EncryptedPeer("4".repeat(64), Ipv4.parse("10.77.0.6"), Endpoint("2001:db8::10", 51820), 15),
                 EncryptedPeer("5".repeat(64), Ipv4.parse("10.77.0.7"), null, 15),
             ),
-            hubIps = emptyList(),
         )
         val server = Endpoint("198.51.100.1", 51821)
 
@@ -343,13 +328,12 @@ class TunnelSessionPolicyTest {
     }
 
     private fun configWithPeers(
-        lan: List<Peer> = emptyList(),
         relayPeers: List<EncryptedPeer> = emptyList(),
     ) = AgentConfig(
         "", 42u, 7u, "Pixel", Prefix.parse("10.77.0.2/16"), Endpoint("10.77.0.1", 7180),
         Peer(hubPubKeyHex, Endpoint("hub.example", 51820), listOf(Prefix.parse("10.77.0.0/16")), 25),
-        lan, null, null,
-        RelayConfig(51821, "d".repeat(64), relayPeers, emptyList()),
+        null,
+        RelayConfig(51821, "d".repeat(64), relayPeers),
     )
 
     @Test
@@ -373,25 +357,11 @@ class TunnelSessionPolicyTest {
                 wifiLan,
             ),
         )
-        assertEquals(
-            PeerPoll.NO_LAN,
-            selectPeerPoll(
-                configWithPeers(
-                    lan = listOf(
-                        Peer("6".repeat(64), Endpoint("192.168.1.2", 51820), listOf(Prefix.parse("10.77.0.8/32")), 15),
-                    ),
-                ),
-                wifiLan,
-            ),
-        )
     }
 
     @Test
     fun selectPeerPollUsesNoLanOnCellularEvenWithPrivateLanPeers() {
         val cfg = configWithPeers(
-            lan = listOf(
-                Peer("1".repeat(64), Endpoint("192.168.1.20", 51820), listOf(Prefix.parse("10.77.0.3/32")), 15),
-            ),
             relayPeers = listOf(
                 EncryptedPeer("2".repeat(64), Ipv4.parse("10.77.0.4"), Endpoint("192.168.1.21", 51820), 15),
             ),
@@ -400,15 +370,8 @@ class TunnelSessionPolicyTest {
     }
 
     @Test
-    fun selectPeerPollUsesLanOnWifiForLegacyAndRelaySameLanPeers() {
+    fun selectPeerPollUsesLanOnWifiForRelaySameLanPeers() {
         val wifiLan = listOf(Prefix.parse("192.168.1.2/24"))
-        val legacyCfg = configWithPeers(
-            lan = listOf(
-                Peer("1".repeat(64), Endpoint("192.168.1.20", 51820), listOf(Prefix.parse("10.77.0.3/32")), 15),
-            ),
-        )
-        assertEquals(PeerPoll.LAN, selectPeerPoll(legacyCfg, wifiLan))
-
         val relayCfg = configWithPeers(
             relayPeers = listOf(
                 EncryptedPeer("2".repeat(64), Ipv4.parse("10.77.0.4"), Endpoint("203.0.113.10", 51820), 15),

@@ -18,26 +18,6 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-// A LAN entry is installed exclusively from the hub's live control config.
-type lanPeer struct {
-	address       netip.Addr
-	probe         probe
-	discoverUntil time.Duration
-	lastTraffic   time.Duration
-	nextProbe     time.Duration
-}
-
-func (p *lanPeer) wantsProbing(now, activeTTL time.Duration) bool {
-	return beforeDeadline(now, p.discoverUntil) || (p.lastTraffic > 0 && beforeDeadline(now, p.lastTraffic+activeTTL))
-}
-
-func (p *lanPeer) probeInterval(now time.Duration, interactive bool) time.Duration {
-	if !interactive && p.probe.alive(now) {
-		return screenOffProbeInterval
-	}
-	return probeInterval
-}
-
 type subnetRoute struct {
 	net, mask, gw uint32
 	bits          uint8
@@ -66,7 +46,7 @@ type engine struct {
 	mu               sync.Mutex
 	forwarding       bool
 	screenOff        bool
-	peers            map[uint32]*lanPeer
+	peers            map[uint32]netip.Addr
 	lease            time.Duration
 	lanConfig        string
 	hubCIDRs         []netip.Prefix
@@ -90,7 +70,6 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 	e.dns = newDNSResolver(e)
 	e.hubPort.fromPeer, e.hubPort.toPeer = e.receiveHub, e.transmitHub
 	e.lanPort.fromPeer, e.lanPort.toPeer = e.receiveLAN, e.transmitLAN
-	e.lanPort.toPeerPacket = e.transmitLANPacket
 	e.hubPort.onDrop = func() {
 		e.metrics.hubQueueDrop.Add(1)
 		if e.metrics.rlHubQueue.allow(time.Second) {
@@ -192,6 +171,11 @@ func (e *engine) activeTTLLocked() time.Duration {
 	return peerActiveTTL
 }
 
+func (e *engine) hasPeerLocked(ip uint32) bool {
+	_, ok := e.peers[ip]
+	return ok
+}
+
 func (e *engine) setInteractive(interactive bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -202,12 +186,6 @@ func (e *engine) setInteractive(interactive bool) {
 	now := e.elapsed()
 	if interactive {
 		maxProved := now + probeTTL
-		for ip, p := range e.peers {
-			p.probe.clampProvedUntil(maxProved)
-			if !e.pinned[ip] && p.wantsProbing(now, peerActiveTTL) {
-				p.nextProbe = 0
-			}
-		}
 		if e.relay != nil {
 			for _, p := range e.relay.peers {
 				p.configuredProbe.clampProvedUntil(maxProved)
@@ -224,25 +202,6 @@ func (e *engine) setInteractive(interactive bool) {
 	e.signalWake()
 }
 
-func (e *engine) noteLanPeerTraffic(p *lanPeer, now time.Duration) {
-	if p == nil || now <= 0 {
-		return
-	}
-	activeTTL := e.activeTTLLocked()
-	wasActive := p.wantsProbing(now, activeTTL)
-	hadNextWake := p.nextProbe > now && p.wantsProbing(p.nextProbe, activeTTL)
-	p.lastTraffic = now
-	if !wasActive {
-		if p.probe.provedUntil > 0 && !p.probe.alive(now) && !p.probe.pending(now) {
-			p.probe.reset()
-		}
-		p.nextProbe = 0
-		e.signalWake()
-	} else if !hadNextWake {
-		e.signalWake()
-	}
-}
-
 func (e *engine) setForwarding(enabled bool) {
 	shouldWake := false
 	e.mu.Lock()
@@ -254,16 +213,10 @@ func (e *engine) setForwarding(enabled bool) {
 			e.relay.clearRoaming()
 		}
 	} else if now := e.elapsed(); e.authorized(now) {
-		if !prev {
-			for _, p := range e.peers {
+		if !prev && e.relay != nil {
+			for _, p := range e.relay.peers {
 				p.discoverUntil = now + peerDiscoveryTTL
 				p.nextProbe = 0
-			}
-			if e.relay != nil {
-				for _, p := range e.relay.peers {
-					p.discoverUntil = now + peerDiscoveryTTL
-					p.nextProbe = 0
-				}
 			}
 		}
 		if e.relay != nil {
@@ -421,13 +374,6 @@ func (e *engine) receiveHub(packet []byte) bool {
 	overlayOK := !e.exitSelected || e.isHubOverlay(src)
 	allowed := !isPinned && overlayOK && ipv4(packet, 16) == e.local &&
 		(e.forwarding || controlTCP(packet, 12, 0, e.control, e.controlPort))
-	if allowed && e.forwarding {
-		if now := e.elapsed(); e.authorized(now) {
-			if p := e.peers[src]; p != nil && !e.pinned[src] {
-				e.noteLanPeerTraffic(p, now)
-			}
-		}
-	}
 	e.mu.Unlock()
 	if !allowed {
 		e.metrics.hubRxDrop.Add(1)
@@ -501,7 +447,7 @@ func (e *engine) isTunnelDest(hubCIDRs, externalCIDRs []netip.Prefix, dstIP uint
 	}
 	e.mu.Lock()
 	_, isPinned := e.pinnedGateway(dstIP)
-	tunnel := isPinned || e.peers[dstIP] != nil
+	tunnel := isPinned || e.hasPeerLocked(dstIP)
 	e.mu.Unlock()
 	return tunnel || containsIPv4Prefix(hubCIDRs, dstIP) || containsIPv4Prefix(externalCIDRs, dstIP)
 }
@@ -511,7 +457,7 @@ func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packe
 	defer e.mu.Unlock()
 	now := e.elapsed()
 	if gw, ok := e.pinnedGateway(dstIP); ok {
-		if !e.authorized(now) || e.peers[gw] == nil {
+		if !e.authorized(now) || !e.hasPeerLocked(gw) {
 			return false
 		}
 		e.lanPort.enqueue(packet)
@@ -521,22 +467,15 @@ func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packe
 	if containsIPv4Prefix(externalCIDRs, dstIP) {
 		return false
 	}
-	if e.direct(dstIP, now) {
-		e.lanPort.enqueue(packet)
-		return true
-	}
 	if e.isHubOverlay(dstIP) {
 		if !e.forwarding {
 			return false
-		}
-		if p := e.peers[dstIP]; p != nil && !e.pinned[dstIP] {
-			e.noteLanPeerTraffic(p, now)
 		}
 		e.hubPort.enqueue(packet)
 		return true
 	}
 	if e.exitSelected {
-		if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
+		if e.exitGW != 0 && e.hasPeerLocked(e.exitGW) && e.authorized(now) {
 			e.lanPort.enqueue(packet)
 			return true
 		}
@@ -546,15 +485,12 @@ func (e *engine) sendTunnelDNS(externalCIDRs []netip.Prefix, dstIP uint32, packe
 	if !e.forwarding {
 		return false
 	}
-	if p := e.peers[dstIP]; p != nil && !e.pinned[dstIP] {
-		e.noteLanPeerTraffic(p, now)
-	}
 	e.hubPort.enqueue(packet)
 	return true
 }
 
-// Synthetic router address outside probePrefix (fd77:6172:7265:6e00::/96) used
-// as source when rejecting IPv6 packets in IPv4-only exit-node mode.
+// Synthetic ULA router address used as source when rejecting IPv6 packets
+// in IPv4-only exit-node mode.
 var exitIPv6RouterAddr = [16]byte{0xfd, 0x77, 0x61, 0x72, 0x72, 0x65, 0x6e, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 1}
 
 func isZero16(b []byte) bool {
@@ -646,29 +582,19 @@ func (e *engine) dispatch(slot *tunSlot) {
 		e.mu.Lock()
 		dst := ipv4(raw, 16)
 		now := e.elapsed()
-		if _, isPinned := e.pinnedGateway(dst); isPinned || e.direct(dst, now) {
+		if _, isPinned := e.pinnedGateway(dst); isPinned {
 			e.lanPort.enqueueCopy(raw)
 		} else if e.isHubOverlay(dst) {
 			if e.forwarding || controlTCP(raw, 16, 2, e.control, e.controlPort) {
-				if e.forwarding {
-					if p := e.peers[dst]; p != nil && !e.pinned[dst] {
-						e.noteLanPeerTraffic(p, now)
-					}
-				}
 				e.hubPort.enqueueCopy(raw)
 			}
 		} else if e.exitSelected {
-			if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
+			if e.exitGW != 0 && e.hasPeerLocked(e.exitGW) && e.authorized(now) {
 				e.lanPort.enqueueCopy(raw)
 			} else {
 				e.metrics.exitDrop.Add(1)
 			}
 		} else if e.forwarding || controlTCP(raw, 16, 2, e.control, e.controlPort) {
-			if e.forwarding {
-				if p := e.peers[dst]; p != nil && !e.pinned[dst] {
-					e.noteLanPeerTraffic(p, now)
-				}
-			}
 			e.hubPort.enqueueCopy(raw)
 		}
 		e.mu.Unlock()
@@ -682,86 +608,39 @@ func (e *engine) authorized(now time.Duration) bool {
 func beforeDeadline(now, deadline time.Duration) bool { return now > 0 && now < deadline }
 
 func (e *engine) direct(ip uint32, now time.Duration) bool {
-	if e.pinned[ip] {
-		return e.authorized(now) && e.relay.proved(ip, now)
-	}
-	p := e.peers[ip]
-	return p != nil && e.authorized(now) && now < p.probe.provedUntil
+	return e.pinned[ip] && e.authorized(now) && e.relay != nil && e.relay.proved(ip, now)
 }
 
 func (e *engine) transmitLAN(packet []byte) bool {
-	return e.transmitLANCore(queuedPacket{data: packet}, true) == txSend
-}
-
-func (e *engine) transmitLANPacket(qp queuedPacket) txVerdict {
-	return e.transmitLANCore(qp, false)
-}
-
-func (e *engine) transmitLANCore(qp queuedPacket, cloneOnFallback bool) txVerdict {
-	packet := qp.data
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.elapsed()
 	if dst := ipv4(packet, 16); dst != 0 {
 		if gw, ok := e.pinnedGateway(dst); ok {
-			if e.authorized(now) && e.peers[gw] != nil {
+			if e.authorized(now) && e.hasPeerLocked(gw) {
 				e.relay.notePeerTrafficByIP(gw, now)
 				e.metrics.lanTxPkts.Add(1)
 				e.metrics.lanTxBytes.Add(uint64(len(packet)))
-				return txSend
+				return true
 			}
 			e.metrics.lanTxDrop.Add(1)
-			return txDrop
-		}
-		if e.direct(dst, now) {
-			e.noteLanPeerTraffic(e.peers[dst], now)
-			e.metrics.lanTxPkts.Add(1)
-			e.metrics.lanTxBytes.Add(uint64(len(packet)))
-			return txSend
+			return false
 		}
 		if e.exitSelected && !e.isHubOverlay(dst) {
-			if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
-				if e.pinned[e.exitGW] {
-					e.relay.notePeerTrafficByIP(e.exitGW, now)
-				} else {
-					e.noteLanPeerTraffic(e.peers[e.exitGW], now)
-				}
+			if e.exitGW != 0 && e.hasPeerLocked(e.exitGW) && e.authorized(now) {
+				e.relay.notePeerTrafficByIP(e.exitGW, now)
 				e.metrics.lanTxPkts.Add(1)
 				e.metrics.lanTxBytes.Add(uint64(len(packet)))
 				e.metrics.exitTxPkts.Add(1)
-				return txSend
+				return true
 			}
 			e.metrics.lanTxDrop.Add(1)
 			e.metrics.exitDrop.Add(1)
-			return txDrop
+			return false
 		}
-		if len(e.hubCIDRs) > 0 && !e.isHubOverlay(dst) {
-			e.metrics.lanTxDrop.Add(1)
-			return txDrop
-		}
-		// The packet may have waited in the queue across suspend or revocation.
-		if e.forwarding {
-			if e.authorized(now) {
-				if p := e.peers[dst]; p != nil && !e.pinned[dst] {
-					e.noteLanPeerTraffic(p, now)
-				}
-			}
-			e.metrics.lanTxFallback.Add(1)
-			if cloneOnFallback {
-				e.hubPort.enqueueCopy(packet)
-				return txDrop
-			}
-			e.hubPort.enqueuePacket(qp)
-			return txRequeued
-		}
-		e.metrics.lanTxDrop.Add(1)
-		return txDrop
 	}
-	// The only IPv6 packets enqueued on this port are internal probes.
-	if len(packet) == probeSize && e.authorized(now) && e.peers[binary.BigEndian.Uint32(packet[36:])] != nil {
-		return txSend
-	}
-	return txDrop
+	e.metrics.lanTxDrop.Add(1)
+	return false
 }
 
 func (e *engine) receiveLAN(packet []byte) bool {
@@ -776,26 +655,17 @@ func (e *engine) receiveLAN(packet []byte) bool {
 	// Our own round-trip proof only controls where we send traffic.
 	if ipv4(packet, 16) == e.local {
 		src := ipv4(packet, 12)
-		gw, isPinned := e.pinnedGateway(src)
-		if e.peers[src] != nil || (isPinned && e.peers[gw] != nil) {
-			if isPinned {
-				e.relay.notePeerTrafficByIP(gw, now)
-			} else {
-				e.noteLanPeerTraffic(e.peers[src], now)
-			}
+		if gw, isPinned := e.pinnedGateway(src); isPinned && e.hasPeerLocked(gw) {
+			e.relay.notePeerTrafficByIP(gw, now)
 			e.mu.Unlock()
 			e.metrics.lanRxPkts.Add(1)
 			e.metrics.lanRxBytes.Add(uint64(len(packet)))
 			return !e.dns.consumeTunnelReply(packet)
 		}
 		_, inSubnet := e.lookupSubnet(src)
-		if e.exitSelected && e.exitGW != 0 && e.peers[e.exitGW] != nil &&
+		if e.exitSelected && e.exitGW != 0 && e.hasPeerLocked(e.exitGW) &&
 			!e.isHubOverlay(src) && src != e.local && src != e.control && !inSubnet && !e.pinned[src] {
-			if e.pinned[e.exitGW] {
-				e.relay.notePeerTrafficByIP(e.exitGW, now)
-			} else {
-				e.noteLanPeerTraffic(e.peers[e.exitGW], now)
-			}
+			e.relay.notePeerTrafficByIP(e.exitGW, now)
 			e.mu.Unlock()
 			e.metrics.lanRxPkts.Add(1)
 			e.metrics.lanRxBytes.Add(uint64(len(packet)))
@@ -803,31 +673,7 @@ func (e *engine) receiveLAN(packet []byte) bool {
 			return !e.dns.consumeTunnelReply(packet)
 		}
 	}
-	if validProbe(packet, e.local) {
-		if src := binary.BigEndian.Uint32(packet[20:]); e.peers[src] != nil {
-			switch packet[48] {
-			case 1:
-				e.lanPort.enqueue(probePacket(e.local, src, 2, packet[49:]))
-			case 2:
-				ttl := probeTTL
-				if e.screenOff {
-					ttl = screenOffProbeTTL
-				}
-				wasProved := now < e.peers[src].probe.provedUntil
-				matched := e.peers[src].probe.responseWithTTL(now, ttl, packet[49:])
-				e.metrics.probeResp.Add(1)
-				if !wasProved && now < e.peers[src].probe.provedUntil {
-					diagLogf("I", "probe", "lan peer %s direct proved", formatIPv4(src))
-				}
-				if matched && e.screenOff && e.peers[src].nextProbe < now+screenOffProbeInterval {
-					e.peers[src].nextProbe = now + screenOffProbeInterval
-					e.signalWake()
-				}
-			}
-		}
-	} else {
-		e.metrics.lanRxDrop.Add(1)
-	}
+	e.metrics.lanRxDrop.Add(1)
 	e.mu.Unlock()
 	return false
 }
@@ -874,25 +720,6 @@ func (e *engine) nextWakeLocked(now time.Duration, afterStep bool) (time.Duratio
 			consider(d)
 		}
 	}
-	for ip, p := range e.peers {
-		if e.pinned[ip] || !p.wantsProbing(now, activeTTL) {
-			continue
-		}
-		var d time.Duration
-		if p.nextProbe <= now {
-			if afterStep {
-				d = now + p.probeInterval(now, interactive)
-			} else {
-				d = now
-			}
-		} else {
-			if !p.wantsProbing(p.nextProbe, activeTTL) {
-				continue
-			}
-			d = p.nextProbe
-		}
-		consider(d)
-	}
 	if !hasEarliest {
 		return 0, false
 	}
@@ -914,26 +741,6 @@ func (e *engine) stepProbes() (time.Duration, bool) {
 	}
 	if e.relay != nil {
 		e.relay.tickScheduled(now)
-	}
-	interactive := e.isInteractiveLocked()
-	activeTTL := e.activeTTLLocked()
-	for ip, p := range e.peers {
-		if e.pinned[ip] {
-			continue
-		}
-		if !p.wantsProbing(now, activeTTL) {
-			if p.probe.provedUntil > 0 && !p.probe.alive(now) && !p.probe.pending(now) {
-				p.probe.reset()
-			}
-			continue
-		}
-		if now < p.nextProbe {
-			continue
-		}
-		nonce := p.probe.challenge(now)
-		e.metrics.probeSent.Add(1)
-		e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
-		p.nextProbe = now + p.probeInterval(now, interactive)
 	}
 	return e.nextWakeLocked(now, true)
 }
@@ -980,23 +787,6 @@ func (e *engine) sendProbes() {
 	}
 	if e.relay != nil {
 		e.relay.tick(now)
-	}
-	interactive := e.isInteractiveLocked()
-	activeTTL := e.activeTTLLocked()
-	for ip, p := range e.peers {
-		if e.pinned[ip] {
-			continue
-		}
-		if !p.wantsProbing(now, activeTTL) {
-			if p.probe.provedUntil > 0 && !p.probe.alive(now) && !p.probe.pending(now) {
-				p.probe.reset()
-			}
-			continue
-		}
-		nonce := p.probe.challenge(now)
-		e.metrics.probeSent.Add(1)
-		e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
-		p.nextProbe = now + p.probeInterval(now, interactive)
 	}
 }
 
@@ -1048,8 +838,6 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		e.pinned[ip] = true
 	}
 	e.subnets = mergeSubnets(e.subnets, subnets)
-	wasAuthorized := e.authorized(now)
-	oldPeers := e.peers
 	e.peers, e.lease, e.lanConfig = nil, 0, ""
 	e.relay.beginConfigure()
 	e.mu.Unlock()
@@ -1061,27 +849,20 @@ func (e *engine) configurePeers(config, addresses, relay string, deadline time.D
 		diagLogf("E", "engine", "configurePeers lan IpcSet failed: %v", err)
 		return err
 	}
-	peers := make(map[uint32]*lanPeer)
+	peers := make(map[uint32]netip.Addr)
 	for _, text := range strings.Fields(addresses) {
 		if ip, err := netip.ParseAddr(text); err == nil && ip.Is4() {
 			raw := ip.As4()
 			id := binary.BigEndian.Uint32(raw[:])
-			lp := &lanPeer{address: ip}
-			if wasAuthorized {
-				if old := oldPeers[id]; old != nil {
-					lp.lastTraffic = old.lastTraffic
-				}
+			if pins[id] {
+				peers[id] = ip
 			}
-			peers[id] = lp
 		}
 	}
 	e.mu.Lock()
 	leaseSet := false
 	elapsedAfter := e.elapsed()
 	if beforeDeadline(elapsedAfter, deadline) {
-		for _, lp := range peers {
-			lp.discoverUntil = elapsedAfter + peerDiscoveryTTL
-		}
 		e.peers, e.pinned, e.subnets, e.lease = peers, pins, subnets, deadline
 		leaseSet = true
 	}
@@ -1102,9 +883,9 @@ func (e *engine) paths() string {
 	defer e.mu.Unlock()
 	var list []string
 	now := e.elapsed()
-	for ip, p := range e.peers {
+	for ip, addr := range e.peers {
 		if e.direct(ip, now) {
-			list = append(list, p.address.String())
+			list = append(list, addr.String())
 		}
 	}
 	return strings.Join(list, "\n")

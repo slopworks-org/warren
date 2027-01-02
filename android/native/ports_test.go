@@ -17,18 +17,18 @@ func TestPacketPortPoolLifecycle(t *testing.T) {
 	t.Run("NonPooledEnqueueNeverEntersPool", func(t *testing.T) {
 		port := newPortWriter(func([][]byte, int) (int, error) { return 1, nil })
 		defer port.Close()
-		var gotBuf *[packetBufSize]byte
-		port.toPeerPacket = func(qp queuedPacket) txVerdict {
-			gotBuf = qp.buf
-			return txSend
-		}
 		raw := []byte("non-pooled-payload")
 		port.enqueue(raw)
+		qp := <-port.incoming
+		if qp.buf != nil || !bytes.Equal(qp.data, raw) {
+			t.Fatalf("unexpected non-pooled enqueue: buf=%p data=%q", qp.buf, qp.data)
+		}
+		port.enqueuePacket(qp)
 		bufs, sizes := [][]byte{make([]byte, mtu)}, []int{0}
 		n, err := port.Read(bufs, sizes, 0)
 		requireOK(t, err)
-		if n != 1 || gotBuf != nil || !bytes.Equal(bufs[0][:sizes[0]], raw) {
-			t.Fatalf("unexpected non-pooled read: n=%d buf=%p data=%q", n, gotBuf, bufs[0][:sizes[0]])
+		if n != 1 || !bytes.Equal(bufs[0][:sizes[0]], raw) {
+			t.Fatalf("unexpected non-pooled read: n=%d data=%q", n, bufs[0][:sizes[0]])
 		}
 	})
 
@@ -86,7 +86,7 @@ func TestPacketPortPoolLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("ToPeerAndTxDropReleaseBuffers", func(t *testing.T) {
+	t.Run("ToPeerDropReleasesBuffers", func(t *testing.T) {
 		port := newPortWriter(func([][]byte, int) (int, error) { return 1, nil })
 		defer port.Close()
 
@@ -104,163 +104,6 @@ func TestPacketPortPoolLifecycle(t *testing.T) {
 		if n != 1 || bufs[0][0] != 2 {
 			t.Fatalf("toPeer drop failed: n=%d first=%d", n, bufs[0][0])
 		}
-
-		port.toPeer = nil
-		var seenBuf *[packetBufSize]byte
-		port.toPeerPacket = func(qp queuedPacket) txVerdict {
-			seenBuf = qp.buf
-			if qp.data[0] == 1 {
-				return txDrop
-			}
-			return txSend
-		}
-		port.enqueueCopy(raw)
-		port.enqueueCopy(keep)
-		n, err = port.Read(bufs, sizes, 0)
-		requireOK(t, err)
-		if n != 1 || bufs[0][0] != 2 || seenBuf == nil {
-			t.Fatalf("txDrop failed: n=%d first=%d buf=%p", n, bufs[0][0], seenBuf)
-		}
-	})
-}
-
-func TestTransmitLANPacketOwnershipTransfer(t *testing.T) {
-	newTestEngine := func() (*engine, *atomic.Int64) {
-		var elapsed atomic.Int64
-		elapsed.Store(int64(time.Second))
-		e := &engine{
-			local:       testClientIP,
-			control:     testControlIP,
-			controlPort: 7180,
-			elapsed:     func() time.Duration { return time.Duration(elapsed.Load()) },
-			forwarding:  true,
-			lease:       10 * time.Minute,
-			peers:       map[uint32]*lanPeer{testGW1IP: {}},
-			pinned:      make(map[uint32]bool),
-			wake:        make(chan struct{}, 1),
-			shutdown:    make(chan struct{}),
-		}
-		e.hubPort = newPortWriter(func([][]byte, int) (int, error) { return 1, nil })
-		e.lanPort = newPortWriter(func([][]byte, int) (int, error) { return 1, nil })
-		e.lanPort.toPeer = e.transmitLAN
-		e.lanPort.toPeerPacket = e.transmitLANPacket
-		return e, &elapsed
-	}
-
-	t.Run("RequeuedTransfersExactPooledBuffer", func(t *testing.T) {
-		e, _ := newTestEngine()
-		defer func() {
-			_ = e.lanPort.Close()
-			_ = e.hubPort.Close()
-		}()
-
-		raw := ipPacket(testClientIP, testGW1IP, 42)
-		pooled := borrowPacketBuf()
-		n := copy(pooled[:], raw)
-		e.lanPort.enqueuePacket(queuedPacket{data: pooled[:n], buf: pooled})
-		e.lanPort.enqueue(probePacket(testClientIP, testGW1IP, 1, make([]byte, 16)))
-
-		bufs, sizes := [][]byte{make([]byte, mtu)}, []int{0}
-		readN, err := e.lanPort.Read(bufs, sizes, 0)
-		requireOK(t, err)
-		if readN != 1 || sizes[0] != probeSize {
-			t.Fatalf("expected trailing probe, got n=%d size=%d", readN, sizes[0])
-		}
-
-		hubQP := <-e.hubPort.incoming
-		if hubQP.buf != pooled {
-			t.Fatalf("expected ownership transfer of buffer %p, got %p", pooled, hubQP.buf)
-		}
-		if !bytes.Equal(hubQP.data, raw) {
-			t.Fatalf("requeued payload corrupted")
-		}
-		releasePacketBuf(hubQP.buf)
-	})
-
-	t.Run("LegacyToPeerClonesOnFallback", func(t *testing.T) {
-		e, _ := newTestEngine()
-		defer func() {
-			_ = e.lanPort.Close()
-			_ = e.hubPort.Close()
-		}()
-		e.lanPort.toPeerPacket = nil
-
-		raw := ipPacket(testClientIP, testGW1IP, 77)
-		pooled := borrowPacketBuf()
-		n := copy(pooled[:], raw)
-		e.lanPort.enqueuePacket(queuedPacket{data: pooled[:n], buf: pooled})
-		e.lanPort.enqueue(probePacket(testClientIP, testGW1IP, 1, make([]byte, 16)))
-
-		bufs, sizes := [][]byte{make([]byte, mtu)}, []int{0}
-		readN, err := e.lanPort.Read(bufs, sizes, 0)
-		requireOK(t, err)
-		if readN != 1 || sizes[0] != probeSize {
-			t.Fatalf("expected trailing probe, got n=%d size=%d", readN, sizes[0])
-		}
-
-		hubQP := <-e.hubPort.incoming
-		if hubQP.buf == pooled {
-			t.Fatalf("legacy toPeer fallback must clone instead of aliasing %p", pooled)
-		}
-		if !bytes.Equal(hubQP.data, raw) {
-			t.Fatalf("cloned fallback payload corrupted")
-		}
-		releasePacketBuf(hubQP.buf)
-	})
-
-	t.Run("ConcurrentFallbackRaceFree", func(t *testing.T) {
-		e, elapsed := newTestEngine()
-		done := make(chan struct{})
-		var wg sync.WaitGroup
-
-		readLoop := func(port *packetPort) {
-			defer wg.Done()
-			bufs, sizes := [][]byte{make([]byte, mtu+64)}, []int{0}
-			for {
-				_, err := port.Read(bufs, sizes, 16)
-				if err != nil {
-					return
-				}
-			}
-		}
-		wg.Add(2)
-		go readLoop(e.lanPort)
-		go readLoop(e.hubPort)
-
-		for range 3 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				raw := ipPacket(testClientIP, testGW1IP, 99)
-				for i := range 2000 {
-					select {
-					case <-done:
-						return
-					default:
-					}
-					raw[20] = byte(i)
-					e.lanPort.enqueueCopy(raw)
-				}
-			}()
-		}
-
-		// Flip proof expiry and forwarding concurrently with reads/writes.
-		for i := range 200 {
-			e.mu.Lock()
-			if i%2 == 0 {
-				e.peers[testGW1IP].probe.provedUntil = time.Duration(elapsed.Load()) + time.Minute
-			} else {
-				e.peers[testGW1IP].probe.provedUntil = 0
-			}
-			e.forwarding = i%5 != 0
-			e.mu.Unlock()
-			time.Sleep(10 * time.Microsecond)
-		}
-
-		close(done)
-		_ = e.lanPort.Close()
-		_ = e.hubPort.Close()
-		wg.Wait()
 	})
 }
 
@@ -490,8 +333,7 @@ func TestEndpointAddrPortRejectsInvalidAndTypedNilEndpoints(t *testing.T) {
 	mu.Unlock()
 	requireOK(t, err)
 
-	// Poison zero key in legacy/direct maps to prove invalid endpoints never match.
-	rb.legacy[netip.AddrPort{}] = true
+	// Poison zero key in direct map to prove invalid endpoints never match.
 	rb.direct[netip.AddrPort{}] = rb.peers[testGW1IP]
 	rb.serverAP = netip.AddrPort{}
 	rb.peers[testGW1IP].configuredAP = netip.AddrPort{}
@@ -519,7 +361,7 @@ func TestEndpointAddrPortRejectsInvalidAndTypedNilEndpoints(t *testing.T) {
 				t.Fatalf("Send(%s) returned err: %v", tc.name, err)
 			}
 			if got := capBind.drain(); len(got) != 0 {
-				t.Fatalf("Send(%s) unexpectedly matched legacy and transmitted %d packets", tc.name, len(got))
+				t.Fatalf("Send(%s) unexpectedly transmitted %d packets", tc.name, len(got))
 			}
 		})
 	}

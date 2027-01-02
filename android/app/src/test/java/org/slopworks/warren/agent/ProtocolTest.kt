@@ -36,7 +36,6 @@ class ProtocolTest {
         assertFalse(Registration.verify(key, nonce, Pairs.parse(wire.replace("hub.example", "other.example"))))
         val profile = AgentConfig.parse(Pairs.parse(wire))
         assertEquals(42uL, profile.version)
-        assertEquals("fd77:6172:7265:6e00::a4d:3", profile.address.ip.probeAddress())
         assertFalse(profile.hub.allowed.single().contains(Ipv4.parse("1.1.1.1")))
         assertThrows(IllegalArgumentException::class.java) {
             AgentConfig.parse(Pairs.parse(BASE_CONFIG_WIRE.replace("10.77.0.0/16", "0.0.0.0/0")))
@@ -44,28 +43,28 @@ class ProtocolTest {
     }
 
     @Test
-    fun enrollmentNegotiatesEncryptionBeforeTheFirstPoll() {
+    fun enrollmentRequestsEncryptionAndBootstrapStripsLegacyFlags() {
         val request = Registration.request(ByteArray(24), ByteArray(32) { 7 }, "phone", "android", "1")
         val fields = Pairs.parse(request.body)
         assertEquals("1", fields.one("e2ee"))
         assertEquals(fields.one("mac"), hmacZero("warren-register-resumable-request-v1\n" + fields.encode("mac")))
         val bootstrap = AgentConfig.bootstrapWire(BASE_CONFIG_WIRE + "e2ee=1\n")
-        assertEquals("1", Pairs.parse(bootstrap).one("e2ee_required"))
-        assertTrue(AgentConfig.parse(Pairs.parse(bootstrap)).requiresEncryption)
+        assertFalse(bootstrap.contains("e2ee_required"))
         assertEquals(bootstrap, AgentConfig.bootstrapWire(bootstrap))
+        // Existing persisted profiles containing a stale e2ee_required=1 line still parse and migrate cleanly.
+        val persistedWithLegacyFlag = bootstrap + "e2ee_required=1\n"
+        assertEquals(42uL, AgentConfig.parse(Pairs.parse(BASE_CONFIG_WIRE + "e2ee_required=1\n")).version)
+        assertEquals(bootstrap, AgentConfig.bootstrapWire(persistedWithLegacyFlag))
     }
 
     @Test
-    fun recoveryEnforcesTheOriginalRequestsEncryptionOptIn() {
+    fun verifyReceiptRequiresEncryptionAckUnconditionally() {
         val token = ByteArray(24)
         val current = Registration.request(token, ByteArray(32) { 7 }, "phone", "android", "1")
-        val oldFields = Pairs.parse(current.body).encode("mac").replace("e2ee=1\n", "")
-        val legacy = SignedRequest(current.nonce, "${oldFields}mac=${hmacZero("warren-register-resumable-request-v1\n$oldFields")}\n")
         fun receipt(acks: String): Pairs {
             val body = BASE_CONFIG_WIRE + "resume=1\n" + acks
             return Pairs.parse(body + "mac=${hmacZero("warren-register-reply-v1\n${current.nonce}\n$body")}\n")
         }
-        assertTrue(Registration.verifyReceipt(token, legacy, receipt("")))
         assertTrue(Registration.verifyReceipt(token, current, receipt("e2ee=1\n")))
         for (fields in listOf("", "e2ee=0\n", "e2ee=1\ne2ee=1\n", "e2ee=0\ne2ee=1\n")) {
             assertFalse(Registration.verifyReceipt(token, current, receipt(fields)))
@@ -75,7 +74,7 @@ class ProtocolTest {
     @Test
     fun parsesPinnedPeersWithOrWithoutLanAndKeepsCredentialsOutOfBootstrap() {
         val key = base64Key(8)
-        val base = BASE_CONFIG_WIRE + "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\nhub_ip=10.77.0.4\n"
+        val base = BASE_CONFIG_WIRE + "relay_port=51821\nrelay_secret=${"ab".repeat(32)}\n"
         for (endpoint in listOf("-", "192.168.1.3:52000")) {
             val wire = base + "e2ee_peer=$key $endpoint 10.77.0.7/32 10\n"
             val relay = requireNotNull(AgentConfig.parse(Pairs.parse(wire)).relay)
@@ -83,9 +82,9 @@ class ProtocolTest {
             assertEquals("10.77.0.7", relay.peers.single().address.toString())
             assertEquals(endpoint.takeUnless { it == "-" }, relay.peers.single().direct?.toString())
             assertFalse(AgentConfig.bootstrapWire(wire).contains("relay_secret"))
-            assertThrows(IllegalArgumentException::class.java) { AgentConfig.parse(Pairs.parse(wire + "hub_ip=10.77.0.7\n")) }
         }
         assertEquals(null, parseTestConfig().relay)
+        assertThrows(IllegalArgumentException::class.java) { parseTestConfig("route_peers=1\n") }
     }
 
     @Test

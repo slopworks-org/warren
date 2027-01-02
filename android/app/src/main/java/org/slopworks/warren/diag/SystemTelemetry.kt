@@ -23,7 +23,6 @@ internal data class ProfileMetadata(
     val hubKa: Int,
     val version: ULong,
     val isBootstrap: Boolean,
-    val requiresEncryption: Boolean,
     val relayPeers: Int,
     val relayRoutes: Int,
     val dnsDomain: String?,
@@ -41,7 +40,6 @@ internal data class ProfileMetadata(
                 hubKa = cfg.hub.keepalive,
                 version = cfg.version,
                 isBootstrap = cfg.isBootstrap,
-                requiresEncryption = cfg.requiresEncryption,
                 relayPeers = cfg.relay?.peers?.size ?: 0,
                 relayRoutes = cfg.relay?.routes?.size ?: 0,
                 dnsDomain = cfg.dns.domain,
@@ -133,7 +131,7 @@ internal object SystemTelemetry {
                 appendLine(
                     "profile server=${profileMeta.server} deviceId=${profileMeta.deviceId} addr=${profileMeta.address} " +
                         "control=${profileMeta.control} hubEp=${profileMeta.hubEp} hubKa=${profileMeta.hubKa} " +
-                        "v=${profileMeta.version} bootstrap=${profileMeta.isBootstrap} e2ee=${profileMeta.requiresEncryption} " +
+                        "v=${profileMeta.version} bootstrap=${profileMeta.isBootstrap} " +
                         "relayPeers=${profileMeta.relayPeers} relayRoutes=${profileMeta.relayRoutes} " +
                         "dnsDomain=${profileMeta.dnsDomain ?: "-"} dnsRules=${profileMeta.dnsRules}",
                 )

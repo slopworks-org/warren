@@ -7,6 +7,7 @@ import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.Pairs
 import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
+import org.slopworks.warren.agent.RelayConfig
 import org.slopworks.warren.agent.RoutePage
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -53,11 +54,11 @@ internal fun ServerSocket.replyOnce(expectedPathPrefix: String, status: String, 
 internal fun loopbackConfig(
     port: Int,
     version: ULong = 42u,
-    lan: List<Peer> = emptyList(),
     routePage: RoutePage? = null,
+    relay: RelayConfig? = null,
 ) = AgentConfig(
     wire = "", version = version, deviceId = 7u, name = "Android",
     address = Prefix.parse("127.0.0.1/8"), control = Endpoint("127.0.0.1", port),
     hub = Peer("hub-key", Endpoint("hub.example", 51820), listOf(Prefix.parse("127.0.0.0/8")), 25),
-    lan = lan, routePeers = null, routePage = routePage,
+    routePage = routePage, relay = relay,
 )
