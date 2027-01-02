@@ -1,11 +1,12 @@
 //! Installs official releases independently of the device's control server.
 
 use crate::error::{Error, Result};
+use crate::openwrt_luci::{self, UpdatePrerequisites};
 use crate::state::{self, Paths, Saved};
 use crate::update_files::{
     check_root_dir, check_root_file, lock, open_dir, protected_dir, protected_file, runtime_dir, try_lock,
 };
-use crate::update_service::{self, Binary, Installation, Request};
+use crate::update_service::{self, ActivationStatus, Binary, Installation, Request};
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -111,7 +112,48 @@ fn asset(tag: &str, file: &str, max_bytes: &str) -> Result<Vec<u8>> {
     )
 }
 
-fn verified_binary(tag: &str) -> Result<Vec<u8>> {
+pub(crate) struct StagedLuci {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+struct VerifiedRelease {
+    binary: Vec<u8>,
+    luci: Option<StagedLuci>,
+    luci_warning: Option<String>,
+}
+
+fn resolve_luci_release(
+    sums: &str,
+    tag: &str,
+    fetch_ipk: impl FnOnce(&str) -> Result<Vec<u8>>,
+) -> (Option<StagedLuci>, Option<String>) {
+    match openwrt_luci::find_luci_ipk(sums) {
+        Ok(Some((filename, expected_sha256))) => {
+            match fetch_ipk(&filename).and_then(|bytes| {
+                openwrt_luci::verify_luci_ipk(&bytes, &expected_sha256)?;
+                Ok(StagedLuci { filename, bytes, sha256: expected_sha256 })
+            }) {
+                Ok(staged) => (Some(staged), None),
+                Err(e) => {
+                    crate::log!(Warn, "skipping LuCI UI update", error = e);
+                    (None, Some(e.to_string()))
+                }
+            }
+        }
+        Ok(None) => {
+            crate::log!(Info, "release does not include luci-app-warren; skipping LuCI UI update", tag = tag);
+            (None, None)
+        }
+        Err(e) => {
+            crate::log!(Warn, "skipping LuCI UI update", error = e);
+            (None, Some(e.to_string()))
+        }
+    }
+}
+
+fn verified_release(tag: &str) -> Result<VerifiedRelease> {
     let file = warren_proto::agent_asset().ok_or_else(|| err("finding an agent build", "unsupported platform"))?;
     // Both verification inputs come from trusted system curl running as the
     // updater. A sudo caller's account cannot trace these downloads.
@@ -123,7 +165,12 @@ fn verified_binary(tag: &str) -> Result<Vec<u8>> {
     {
         return Err(err("verifying the download", "agent checksum mismatch"));
     }
-    Ok(binary)
+    let (luci, luci_warning) = if state::is_openwrt() && openwrt_luci::is_luci_installed() {
+        resolve_luci_release(&sums, tag, |filename| asset(tag, filename, "1048576"))
+    } else {
+        (None, None)
+    };
+    Ok(VerifiedRelease { binary, luci, luci_warning })
 }
 
 pub struct Policy {
@@ -362,8 +409,18 @@ impl<'a> Forget<'a> {
 
 enum Install {
     Unchanged,
-    Staged(String),
-    Live(String, Binary),
+    Staged { current: String, luci_warning: Option<String> },
+    Live { current: String, candidate: Binary, luci_warning: Option<String> },
+}
+
+fn stage_luci_candidate(path: &Path, luci: &StagedLuci) -> Result<()> {
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(Error::io("creating the staged LuCI package"))?;
+    staged.write_all(&luci.bytes).and_then(|()| staged.sync_all()).map_err(Error::io("writing the staged LuCI package"))
 }
 
 /// Publish a handoff for a tunnel trial by the supervisor, on its next start
@@ -374,7 +431,7 @@ fn install(
     channel: UpdateChannel,
     version: &str,
     consent: Option<&str>,
-    download: impl FnOnce() -> Result<Vec<u8>>,
+    download: impl FnOnce() -> Result<VerifiedRelease>,
 ) -> Result<Install> {
     install.require_registration(&paths.config_dir)?;
     let Some(_guard) = try_lock(&install.update_lock)? else {
@@ -394,7 +451,7 @@ fn install(
         return Ok(Install::Unchanged);
     }
     let installed = Binary::record(&install.exe, None)?;
-    let data = download()?;
+    let release = download()?;
     let policy = consent.map(|_| Policy::lock(paths, false)).transpose()?;
     if crate::stopping() || policy.as_ref().is_some_and(|policy| !policy.authorizes(consent)) {
         return Ok(Install::Unchanged);
@@ -413,15 +470,23 @@ fn install(
             .open(&install.candidate)
             .map_err(Error::io("creating the staged agent"))?;
         staged
-            .write_all(&data)
+            .write_all(&release.binary)
             .and_then(|()| staged.set_permissions(fs::Permissions::from_mode(0o755)))
             .and_then(|()| staged.sync_all())
             .map_err(Error::io("writing the staged agent"))?;
         drop(staged);
-        let candidate = Binary::record(&install.candidate, Some(&data))?;
-        let request = Request::new(installed, candidate, version, consent.map(str::to_string));
+        let candidate = Binary::record(&install.candidate, Some(&release.binary))?;
+        let mut request = Request::new(installed, candidate, version, consent.map(str::to_string));
+        if let Some(luci) = &release.luci {
+            stage_luci_candidate(&install.luci_candidate, luci)?;
+            request = request.with_luci(luci.filename.clone(), luci.sha256.clone());
+        }
         request.stage(install)?;
-        Ok(if service { Install::Live(current, request.candidate) } else { Install::Staged(current) })
+        Ok(if service {
+            Install::Live { current, candidate: request.candidate, luci_warning: release.luci_warning }
+        } else {
+            Install::Staged { current, luci_warning: release.luci_warning }
+        })
     };
     let result = stage();
     if result.is_err() {
@@ -469,7 +534,30 @@ pub fn check_version(bin: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run(paths: &Paths, check: bool, remote: Option<bool>, channel: Option<UpdateChannel>) -> Result<()> {
+fn render_check_json(
+    channel: UpdateChannel,
+    current_version: &str,
+    release: &Release,
+    update_available: bool,
+    prereqs: UpdatePrerequisites,
+) -> String {
+    let mut j = crate::status::Json::new(256);
+    j.obj(|j| {
+        j.kv("channel", channel.as_str());
+        j.kv("current_version", current_version);
+        j.kv("latest_version", release.version.as_str());
+        j.kv("latest_tag", release.tag.as_str());
+        j.kv("update_available", update_available);
+        j.obj_field("prerequisites", |j| {
+            j.kv("curl", prereqs.curl);
+            j.kv("ca_bundle", prereqs.ca_bundle);
+            j.kv("ready", prereqs.ready());
+        });
+    });
+    j.into_string()
+}
+
+pub fn run(paths: &Paths, check: bool, json: bool, remote: Option<bool>, channel: Option<UpdateChannel>) -> Result<()> {
     if !check && let Some(channel) = channel {
         set_channel(paths, channel)?;
         println!("Update channel: {channel}");
@@ -483,36 +571,64 @@ pub fn run(paths: &Paths, check: bool, remote: Option<bool>, channel: Option<Upd
         return Ok(());
     }
     let channel = channel.unwrap_or_else(|| update_channel(paths));
+    if check {
+        let prereqs = UpdatePrerequisites::detect();
+        if !json {
+            println!("Checking for Warren updates (channel: {channel})...");
+        }
+        let release = latest(channel, CHECK_TIMEOUT).map_err(|e| {
+            if prereqs.ready() {
+                e
+            } else {
+                Error::io("checking for Warren updates")(io::Error::other(format!("{e}; {HTTPS_HELP}")))
+            }
+        })?;
+        let available = is_update_available(channel, &release.version, VERSION);
+        if json {
+            println!("{}", render_check_json(channel, VERSION, &release, available, prereqs));
+        } else if available {
+            println!("v{VERSION} (v{} available)", release.version);
+        } else {
+            println!("v{VERSION}, already up to date");
+        }
+        return Ok(());
+    }
+
     println!("Checking for Warren updates (channel: {channel})...");
-    let Release { version, tag } = if check { latest(channel, CHECK_TIMEOUT)? } else { trusted_latest(channel)? };
-    if !is_update_available(channel, &version, VERSION) {
-        println!("v{VERSION}, already up to date");
-    } else if check {
-        println!("v{VERSION} (v{version} available)");
-    } else {
+    let Release { version, tag } = trusted_latest(channel)?;
+    if is_update_available(channel, &version, VERSION) {
         let config_dir = protected_dir(&paths.config_dir, true)?;
         let installation = Installation::current(&config_dir)?;
         println!("Downloading and verifying Warren v{version}...");
-        match install(&installation, paths, channel, &version, None, || verified_binary(&tag))? {
+        match install(&installation, paths, channel, &version, None, || verified_release(&tag))? {
             Install::Unchanged => {
                 println!("v{}, already up to date", reported_version(&installation.exe)?);
                 return Ok(());
             }
-            Install::Staged(current) => {
+            Install::Staged { current, luci_warning } => {
                 println!("{current} -> {version}, staged (will activate on next service start)");
+                if let Some(reason) = luci_warning {
+                    println!("Warning: LuCI UI update skipped ({reason})");
+                }
             }
-            Install::Live(current, candidate) => {
+            Install::Live { current, candidate, luci_warning } => {
                 println!("Restarting the Warren service and checking the tunnel...");
-                match update_service::wait_for_install(&installation, &candidate)? {
-                    update_service::ActivationOutcome::Updated => {
-                        println!("{current} -> {version}, updated");
-                    }
-                    update_service::ActivationOutcome::UpdatedWithWarning(reason) => {
+                let outcome = update_service::wait_for_install(&installation, &candidate)?;
+                match outcome.status {
+                    ActivationStatus::Updated => println!("{current} -> {version}, updated"),
+                    ActivationStatus::UpdatedWithWarning(reason) => {
                         println!("{current} -> {version}, updated (tunnel not ready: {reason})");
                     }
                 }
+                if let Some(filename) = outcome.luci_updated {
+                    println!("LuCI UI updated ({filename})");
+                } else if let Some(reason) = outcome.luci_warning.or(luci_warning) {
+                    println!("Warning: LuCI UI update skipped ({reason})");
+                }
             }
         }
+    } else {
+        println!("v{VERSION}, already up to date");
     }
     Ok(())
 }
@@ -528,7 +644,7 @@ pub fn auto_update(installation: &Installation, paths: &Paths, generation: &str)
     let Release { version, tag } = trusted_latest(channel)?;
     if is_update_available(channel, &version, VERSION) {
         crate::log!(Info, "downloading the official agent release", version = version);
-        install(installation, paths, channel, &version, Some(generation), || verified_binary(&tag))?;
+        install(installation, paths, channel, &version, Some(generation), || verified_release(&tag))?;
     }
     Ok(())
 }
@@ -545,6 +661,82 @@ mod tests {
         assert_eq!(release_tag(&format!("{base}v9.8.7?other")), None);
         assert_eq!(release_tag("https://example.com/releases/tag/v9.8.7"), None);
     }
+
+    #[test]
+    fn renders_check_json_schema() {
+        let release = Release { version: "0.5.0".into(), tag: "v0.5.0".into() };
+        let rendered = render_check_json(
+            UpdateChannel::Release,
+            "0.4.0",
+            &release,
+            true,
+            UpdatePrerequisites { curl: true, ca_bundle: true },
+        );
+        assert_eq!(
+            rendered,
+            "{\"channel\":\"release\",\"current_version\":\"0.4.0\",\"latest_version\":\"0.5.0\",\"latest_tag\":\"v0.5.0\",\"update_available\":true,\"prerequisites\":{\"curl\":true,\"ca_bundle\":true,\"ready\":true}}"
+        );
+
+        let main_release = Release { version: "0.4.0-main.12.gabcdef1".into(), tag: "main-12-gabcdef1".into() };
+        let main_rendered = render_check_json(
+            UpdateChannel::Main,
+            "0.4.0-main.12.gabcdef1",
+            &main_release,
+            false,
+            UpdatePrerequisites { curl: true, ca_bundle: false },
+        );
+        assert_eq!(
+            main_rendered,
+            "{\"channel\":\"main\",\"current_version\":\"0.4.0-main.12.gabcdef1\",\"latest_version\":\"0.4.0-main.12.gabcdef1\",\"latest_tag\":\"main-12-gabcdef1\",\"update_available\":false,\"prerequisites\":{\"curl\":true,\"ca_bundle\":false,\"ready\":false}}"
+        );
+    }
+
+    #[test]
+    fn resolves_and_stages_luci_candidate_with_graceful_degradation() {
+        let dir = crate::test_util::TempDir::new("luci-stage");
+        let payload = b"verified-luci-ipk-bytes";
+        let sha = warren_proto::asset_sha256(payload);
+        let sums = format!("{sha}  luci-app-warren_0.5.0_all.ipk\n");
+
+        // Valid discovery + download + verify
+        let (staged, warn) = resolve_luci_release(&sums, "v0.5.0", |name| {
+            assert_eq!(name, "luci-app-warren_0.5.0_all.ipk");
+            Ok(payload.to_vec())
+        });
+        assert!(warn.is_none());
+        let staged = staged.unwrap();
+        assert_eq!(staged.filename, "luci-app-warren_0.5.0_all.ipk");
+        assert_eq!(staged.sha256, sha);
+
+        // Staging writes mode 0600 and rejects pre-existing file
+        let candidate_path = dir.join(".reg.update-luci.ipk");
+        stage_luci_candidate(&candidate_path, &staged).unwrap();
+        assert_eq!(fs::read(&candidate_path).unwrap(), payload);
+        assert_eq!(fs::metadata(&candidate_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(stage_luci_candidate(&candidate_path, &staged).is_err());
+
+        // Checksum mismatch degrades cleanly with warning and never stages
+        let (staged_bad, warn_bad) = resolve_luci_release(&sums, "v0.5.0", |_| Ok(b"tampered".to_vec()));
+        assert!(staged_bad.is_none());
+        assert!(warn_bad.unwrap().contains("checksum mismatch"));
+
+        // Download failure degrades cleanly with warning
+        let (staged_dl, warn_dl) = resolve_luci_release(&sums, "v0.5.0", |_| Err(err("downloading", "timeout")));
+        assert!(staged_dl.is_none());
+        assert!(warn_dl.unwrap().contains("timeout"));
+
+        // Missing LuCI asset in SHA256SUMS skips silently with no warning
+        let (staged_none, warn_none) =
+            resolve_luci_release(&format!("{sha}  warren-linux-x86_64\n"), "v0.5.0", |_| panic!("should not fetch"));
+        assert!(staged_none.is_none() && warn_none.is_none());
+
+        // Duplicate LuCI assets degrade cleanly with warning
+        let dup_sums = format!("{sha}  luci-app-warren_0.5.0_all.ipk\n{sha}  luci-app-warren_0.5.1_all.ipk\n");
+        let (staged_dup, warn_dup) = resolve_luci_release(&dup_sums, "v0.5.0", |_| panic!("should not fetch"));
+        assert!(staged_dup.is_none());
+        assert!(warn_dup.unwrap().contains("multiple luci-app-warren"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root-owned update fixtures"]
@@ -561,13 +753,18 @@ mod tests {
         let res = install(inst, &paths, UpdateChannel::Release, "9.0.0", Some(&generation), || {
             set_remote(&paths, false)?;
             Policy::lock(&paths, false)?.set_enabled(true)?;
-            Ok(b"#!/bin/sh\n: > \"$0.invoked\"\necho warren 9.0.0\n".to_vec())
+            Ok(VerifiedRelease {
+                binary: b"#!/bin/sh\n: > \"$0.invoked\"\necho warren 9.0.0\n".to_vec(),
+                luci: None,
+                luci_warning: None,
+            })
         });
         assert!(matches!(res, Ok(Install::Unchanged)));
         assert!(
             !inst.candidate.with_extension("update-candidate.invoked").exists()
                 && !inst.request.exists()
                 && !inst.candidate.exists()
+                && !inst.luci_candidate.exists()
         );
         assert!(matches!(
             install(inst, &paths, UpdateChannel::Release, "9.0.0", Some(&generation), || panic!("revoked generation")),
@@ -601,19 +798,33 @@ mod tests {
     fn stopped_service_key_revalidation_and_registration_isolation() {
         use update_service::tests::Fixture;
 
-        // Stopped service keeps installed exe until startup trial.
+        // Stopped service keeps installed exe until startup trial and stages luci_candidate.
         let fixture = Fixture::new();
         let (paths, inst) = (fixture.paths(), &fixture.install);
         let previous = Binary::record(&inst.exe, None).unwrap();
+        let luci_bytes = b"staged-luci-ipk".to_vec();
+        let luci_sha = warren_proto::asset_sha256(&luci_bytes);
         let res = install(inst, &paths, UpdateChannel::Release, "9.0.0", None, || {
-            Ok(b"#!/bin/sh\ncase \"$1\" in version) : > \"$0.checked\"; echo warren 9.0.0;; run) exit 1;; esac\n"
-                .to_vec())
+            Ok(VerifiedRelease {
+                binary:
+                    b"#!/bin/sh\ncase \"$1\" in version) : > \"$0.checked\"; echo warren 9.0.0;; run) exit 1;; esac\n"
+                        .to_vec(),
+                luci: Some(StagedLuci {
+                    filename: "luci-app-warren_9.0.0_all.ipk".into(),
+                    bytes: luci_bytes.clone(),
+                    sha256: luci_sha,
+                }),
+                luci_warning: None,
+            })
         });
-        assert!(matches!(res, Ok(Install::Staged(c)) if c == "1.0.0"));
+        assert!(matches!(res, Ok(Install::Staged { current, luci_warning: None }) if current == "1.0.0"));
         assert!(Binary::record(&inst.exe, None).unwrap() == previous && inst.request.exists());
         assert!(!inst.candidate.with_extension("update-candidate.checked").exists());
         assert_eq!(fs::metadata(&inst.candidate).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&inst.luci_candidate).unwrap(), luci_bytes);
+        assert_eq!(fs::metadata(&inst.luci_candidate).unwrap().permissions().mode() & 0o777, 0o600);
         inst.clear_request().unwrap();
+        assert!(!inst.luci_candidate.exists());
 
         // A second registration cannot stage an update for a running executable.
         let config_dir = fixture.dir.join("second");
@@ -626,16 +837,19 @@ mod tests {
             .unwrap();
         assert!(err.to_string().contains("in use by another Warren registration"));
         assert!(
-            !second.request.exists() && !second.candidate.exists() && reported_version(&inst.exe).unwrap() == "1.0.0"
+            !second.request.exists()
+                && !second.candidate.exists()
+                && !second.luci_candidate.exists()
+                && reported_version(&inst.exe).unwrap() == "1.0.0"
         );
         drop(service);
 
         // Staging revalidates the key if it changes during download.
         let res = install(inst, &paths, UpdateChannel::Release, "9.0.0", None, || {
             state::store_key(&paths.key(), &[0; 32])?;
-            Ok(b"candidate".to_vec())
+            Ok(VerifiedRelease { binary: b"candidate".to_vec(), luci: None, luci_warning: None })
         });
-        assert!(res.is_err() && !inst.request.exists() && !inst.candidate.exists());
+        assert!(res.is_err() && !inst.request.exists() && !inst.candidate.exists() && !inst.luci_candidate.exists());
         assert!(install(inst, &paths, UpdateChannel::Release, "9.0.0", None, || panic!("invalid key")).is_err());
     }
 

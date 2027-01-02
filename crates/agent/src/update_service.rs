@@ -109,6 +109,7 @@ impl Binary {
 pub struct Installation {
     pub exe: PathBuf,
     pub candidate: PathBuf,
+    pub luci_candidate: PathBuf,
     pub request: PathBuf,
     pub update_lock: PathBuf,
     update_result: PathBuf,
@@ -186,6 +187,7 @@ impl Installation {
         let adj = |suffix: &str| adjacent(&exe, suffix);
         Ok(Self {
             candidate: adj(&format!(".{registration}.update-candidate")),
+            luci_candidate: adj(&format!(".{registration}.update-luci.ipk")),
             request: adj(&format!(".{registration}.update-request")),
             legacy_request: adj(&format!(".{legacy_registration}.update-request")),
             activation: adj(".update-activation"),
@@ -207,6 +209,7 @@ impl Installation {
     fn handoff_for(&self, registration: &str) -> Self {
         let mut install = self.clone();
         install.candidate = adjacent(&self.exe, &format!(".{registration}.update-candidate"));
+        install.luci_candidate = adjacent(&self.exe, &format!(".{registration}.update-luci.ipk"));
         install.request = adjacent(&self.exe, &format!(".{registration}.update-request"));
         registration.clone_into(&mut install.registration);
         install
@@ -268,7 +271,7 @@ impl Installation {
     }
 
     pub fn clear_request(&self) -> Result<()> {
-        for path in [&self.candidate, &self.request] {
+        for path in [&self.candidate, &self.luci_candidate, &self.request] {
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(Error::io(format!("removing {}", path.display()))(e));
@@ -331,6 +334,8 @@ pub struct Request {
     pub installed: Binary,
     pub candidate: Binary,
     pub version: String,
+    pub luci_filename: Option<String>,
+    pub luci_sha256: Option<String>,
     remote: bool,
     consent: Option<String>,
     confirmed: bool,
@@ -343,11 +348,19 @@ impl Request {
             installed,
             candidate,
             version: version.into(),
+            luci_filename: None,
+            luci_sha256: None,
             remote: consent.is_some(),
             consent,
             confirmed: false,
             registration: None,
         }
+    }
+
+    pub fn with_luci(mut self, filename: String, sha256: String) -> Self {
+        self.luci_filename = Some(filename);
+        self.luci_sha256 = Some(sha256);
+        self
     }
 
     pub fn stage(&self, install: &Installation) -> Result<()> {
@@ -358,7 +371,7 @@ impl Request {
         install.handoff_for(self.registration.as_deref().unwrap_or(&install.legacy_registration))
     }
 
-    fn store(&self, path: &Path, registration: &str) -> Result<()> {
+    fn encode_kv(&self, registration: &str) -> Kv {
         let mut kv = Kv::new();
         self.installed.store(&mut kv, "installed");
         self.candidate.store(&mut kv, "candidate");
@@ -371,20 +384,40 @@ impl Request {
         if self.confirmed {
             kv.push("confirmed", "on");
         }
-        state::write_private(path, kv.encode().as_bytes())
+        if let (Some(filename), Some(sha256)) = (&self.luci_filename, &self.luci_sha256) {
+            kv.push("luci_filename", filename);
+            kv.push("luci_sha256", sha256);
+        }
+        kv
     }
 
-    fn load(path: &Path) -> Option<Self> {
-        let path = protected_file(path).ok()?;
-        let kv = Kv::parse(&fs::read_to_string(path).ok()?).ok()?;
+    fn store(&self, path: &Path, registration: &str) -> Result<()> {
+        state::write_private(path, self.encode_kv(registration).encode().as_bytes())
+    }
+
+    fn from_kv(kv: &Kv) -> Option<Self> {
         let registration = kv.get("registration");
-        if registration.is_some_and(|tag| tag.len() != 64 || !tag.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+        if registration.is_some_and(|tag| !crate::openwrt_luci::is_valid_sha256(tag)) {
             return None;
         }
+        if kv.get_all("luci_filename").nth(1).is_some() || kv.get_all("luci_sha256").nth(1).is_some() {
+            return None;
+        }
+        let (luci_filename, luci_sha256) = match (kv.get("luci_filename"), kv.get("luci_sha256")) {
+            (None, None) => (None, None),
+            (Some(name), Some(sha))
+                if crate::openwrt_luci::is_valid_luci_ipk_name(name) && crate::openwrt_luci::is_valid_sha256(sha) =>
+            {
+                (Some(name.to_string()), Some(sha.to_string()))
+            }
+            _ => return None,
+        };
         Some(Self {
-            installed: Binary::load(&kv, "installed")?,
-            candidate: Binary::load(&kv, "candidate")?,
+            installed: Binary::load(kv, "installed")?,
+            candidate: Binary::load(kv, "candidate")?,
             version: kv.get("version")?.to_string(),
+            luci_filename,
+            luci_sha256,
             remote: match kv.get("remote")? {
                 "on" => true,
                 "off" => false,
@@ -394,6 +427,12 @@ impl Request {
             confirmed: kv.get("confirmed") == Some("on"),
             registration: registration.map(str::to_string),
         })
+    }
+
+    fn load(path: &Path) -> Option<Self> {
+        let path = protected_file(path).ok()?;
+        let kv = Kv::parse(&fs::read_to_string(path).ok()?).ok()?;
+        Self::from_kv(&kv)
     }
 
     fn validate(&self, install: &Installation) -> Result<()> {
@@ -525,30 +564,57 @@ fn await_child(worker: &mut ServiceChild, expected: u8, phase: &str) -> Result<(
     Err(failed(io::Error::new(io::ErrorKind::TimedOut, format!("the candidate did not {phase}"))))
 }
 
-fn format_update_result(candidate: Option<&Binary>, message: &str) -> String {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UpdateResult {
+    error: Option<String>,
+    luci_updated: Option<String>,
+    luci_warning: Option<String>,
+}
+
+fn format_update_result(candidate: Option<&Binary>, result: &UpdateResult) -> String {
     let mut kv = Kv::new();
     if let Some(sha256) = candidate.and_then(|b| b.sha256.as_deref()) {
         kv.push("candidate", sha256);
     }
-    kv.push("error", message);
+    if let Some(error) = &result.error
+        && !error.is_empty()
+    {
+        kv.push("error", error);
+    }
+    if let Some(luci_updated) = &result.luci_updated
+        && !luci_updated.is_empty()
+    {
+        kv.push("luci_updated", luci_updated);
+    }
+    if let Some(luci_warning) = &result.luci_warning
+        && !luci_warning.is_empty()
+    {
+        kv.push("luci_warning", luci_warning);
+    }
     kv.encode()
 }
 
-fn parse_update_result(text: &str, candidate: Option<&Binary>) -> Option<String> {
+fn parse_update_result(text: &str, candidate: Option<&Binary>) -> Option<UpdateResult> {
     let kv = Kv::parse(text).ok()?;
     if let Some(expected) = candidate.and_then(|b| b.sha256.as_deref())
         && kv.get("candidate") != Some(expected)
     {
         return None;
     }
-    kv.get("error").filter(|m| !m.is_empty()).map(str::to_owned)
+    let non_empty = |key| kv.get(key).filter(|m| !m.is_empty()).map(str::to_owned);
+    let result = UpdateResult {
+        error: non_empty("error"),
+        luci_updated: non_empty("luci_updated"),
+        luci_warning: non_empty("luci_warning"),
+    };
+    (result.error.is_some() || result.luci_updated.is_some() || result.luci_warning.is_some()).then_some(result)
 }
 
-fn store_update_result(install: &Installation, candidate: Option<&Binary>, message: &str) {
-    let _ = state::write_private(&install.update_result, format_update_result(candidate, message).as_bytes());
+fn store_update_result(install: &Installation, candidate: Option<&Binary>, result: &UpdateResult) {
+    let _ = state::write_private(&install.update_result, format_update_result(candidate, result).as_bytes());
 }
 
-fn read_update_result(install: &Installation, candidate: Option<&Binary>) -> Option<String> {
+fn read_update_result(install: &Installation, candidate: Option<&Binary>) -> Option<UpdateResult> {
     let text = fs::read_to_string(protected_file(&install.update_result).ok()?).ok()?;
     parse_update_result(&text, candidate)
 }
@@ -586,8 +652,13 @@ fn activate(
         }
         send_commit(&mut guard)?;
         if let Err(trial_err) = await_child(&mut guard, ACTIVE, "confirm supervisor activation") {
-            let reason = read_update_result(install, None).unwrap_or_else(|| trial_err.to_string());
-            store_update_result(install, Some(&request.candidate), &reason);
+            let reason =
+                read_update_result(install, None).and_then(|r| r.error).unwrap_or_else(|| trial_err.to_string());
+            store_update_result(
+                install,
+                Some(&request.candidate),
+                &UpdateResult { error: Some(reason.clone()), ..Default::default() },
+            );
             if stopping() || request.remote || !previous_broken {
                 return Err(trial_err);
             }
@@ -610,14 +681,37 @@ fn activate(
         Ok(())
     })();
     if let Err(e) = &result
-        && read_update_result(install, Some(&request.candidate)).is_none()
+        && read_update_result(install, Some(&request.candidate)).and_then(|r| r.error).is_none()
     {
-        store_update_result(install, Some(&request.candidate), &e.to_string());
+        store_update_result(
+            install,
+            Some(&request.candidate),
+            &UpdateResult { error: Some(e.to_string()), ..Default::default() },
+        );
     }
     let stop = guard.stop().map_err(Error::io("stopping the trial service"));
     if result.is_ok() {
         if let Err(e) = stop {
             log!(Warn, "cannot finish stopping the trial service", error = e);
+        }
+        if let (Some(filename), Some(sha256)) = (&request.luci_filename, &request.luci_sha256) {
+            let mut update_res = read_update_result(install, Some(&request.candidate)).unwrap_or_default();
+            match crate::openwrt_luci::install_verified_ipk(&install.luci_candidate, filename, sha256) {
+                Ok(()) => {
+                    log!(Info, "LuCI UI updated", package = filename);
+                    update_res.luci_updated = Some(filename.clone());
+                }
+                Err(e) => {
+                    log!(Warn, "LuCI UI update skipped after agent update", package = filename, error = e);
+                    update_res.luci_warning = Some(e.to_string());
+                }
+            }
+            if let Err(e) = fs::remove_file(&install.luci_candidate)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                log!(Warn, "cannot remove staged LuCI package", path = install.luci_candidate.display(), error = e);
+            }
+            store_update_result(install, Some(&request.candidate), &update_res);
         }
         log!(Info, "agent update activated", version = request.version);
     } else {
@@ -722,11 +816,13 @@ fn recover(install: &Installation) -> Result<Recovery> {
             return Err(failed()(io::Error::other("the previous agent backup is missing")));
         }
         if (installed && !committed) || recovery.restored {
-            let cleared = discard_abandoned_candidate(&handoff, &request.candidate)?;
+            let cleared = discard_abandoned_candidate(&handoff, &request.candidate, request.luci_sha256.as_deref())?;
             recovery.interrupted = Some(request.version);
             if !cleared {
                 return Ok(recovery);
             }
+        } else if let Some(luci_sha256) = request.luci_sha256.as_deref() {
+            let _ = discard_abandoned_luci(&handoff, luci_sha256);
         }
         clear_activation(install)?;
     }
@@ -740,8 +836,43 @@ fn recover(install: &Installation) -> Result<Recovery> {
     Ok(recovery)
 }
 
+fn discard_abandoned_luci(install: &Installation, expected_sha256: &str) -> Result<bool> {
+    let failed = Error::io("removing the abandoned LuCI package");
+    let metadata = match fs::symlink_metadata(&install.luci_candidate) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) if cleanup_denied(&e) => return Ok(false),
+        Err(e) => return Err(failed(e)),
+    };
+    if !metadata.is_file() || install.request.exists() {
+        return Ok(true);
+    }
+    let verified = protected_file(&install.luci_candidate)
+        .and_then(|path| fs::read(path).map_err(Error::io("reading the abandoned LuCI package")))
+        .map(|bytes| crate::openwrt_luci::verify_luci_ipk(&bytes, expected_sha256).is_ok());
+    match verified {
+        Ok(true) => {}
+        Ok(false) => return Ok(true),
+        Err(e) => {
+            log!(Warn, "cannot verify the abandoned LuCI package; will retry cleanup", error = e);
+            return Ok(false);
+        }
+    }
+    match fs::remove_file(&install.luci_candidate) {
+        Ok(()) => sync_executable_dir(install).map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) if cleanup_denied(&e) => Ok(false),
+        Err(e) => Err(failed(e)),
+    }
+}
+
 // Keep the activation marker if verified candidate cleanup needs to be retried.
-fn discard_abandoned_candidate(install: &Installation, candidate: &Binary) -> Result<bool> {
+fn discard_abandoned_candidate(install: &Installation, candidate: &Binary, luci_sha256: Option<&str>) -> Result<bool> {
+    if let Some(expected) = luci_sha256
+        && !discard_abandoned_luci(install, expected)?
+    {
+        return Ok(false);
+    }
     let failed = Error::io("removing the abandoned agent candidate");
     let metadata = match fs::symlink_metadata(&install.candidate) {
         Ok(metadata) => metadata,
@@ -988,7 +1119,7 @@ fn run_worker(
         && !stopping()
         && let Err(e) = &result
     {
-        store_update_result(install, None, &e.to_string());
+        store_update_result(install, None, &UpdateResult { error: Some(e.to_string()), ..Default::default() });
     }
     result
 }
@@ -1151,13 +1282,25 @@ pub fn acknowledge_ready() -> Result<()> {
     Ok(())
 }
 
-/// Result of activating a live agent update.
-pub enum ActivationOutcome {
+/// Tunnel readiness status after activating a live agent update.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActivationStatus {
     /// The updated daemon confirmed a working tunnel.
     Updated,
     /// A manual update was applied while the previous tunnel was already broken,
     /// and the updated daemon still reported a tunnel error.
     UpdatedWithWarning(String),
+}
+
+/// Result of activating a live agent update.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ActivationOutcome {
+    /// Tunnel status after activation.
+    pub status: ActivationStatus,
+    /// Installed `luci-app-warren` package filename, when updated alongside the agent.
+    pub luci_updated: Option<String>,
+    /// Warning if the `LuCI` UI update was skipped or failed after committing the agent.
+    pub luci_warning: Option<String>,
 }
 
 pub fn wait_for_install(install: &Installation, candidate: &Binary) -> Result<ActivationOutcome> {
@@ -1187,16 +1330,18 @@ fn finish_wait(install: &Installation, candidate: &Binary) -> Result<ActivationO
             )));
         }
         let _ = fs::remove_file(&install.update_result);
-        return Ok(match detail {
-            Some(reason) => ActivationOutcome::UpdatedWithWarning(reason),
-            None => ActivationOutcome::Updated,
-        });
+        let detail = detail.unwrap_or_default();
+        let status = match detail.error {
+            Some(reason) => ActivationStatus::UpdatedWithWarning(reason),
+            None => ActivationStatus::Updated,
+        };
+        return Ok(ActivationOutcome { status, luci_updated: detail.luci_updated, luci_warning: detail.luci_warning });
     }
     if ours && candidate.matches(&install.candidate).unwrap_or(false) {
         install.clear_request()?;
     }
     let _ = fs::remove_file(&install.update_result);
-    Err(activation_failed(detail.as_deref()))
+    Err(activation_failed(detail.and_then(|d| d.error).as_deref()))
 }
 
 fn activation_failed(detail: Option<&str>) -> Error {
@@ -1234,10 +1379,41 @@ mod unit_tests {
 
         let c1 = Binary { id: FileId(1, 2), sha256: Some("abc123".into()) };
         let c2 = Binary { id: FileId(1, 3), sha256: Some("def456".into()) };
-        let encoded = format_update_result(Some(&c1), "line 1\nline 2");
-        assert_eq!(parse_update_result(&encoded, Some(&c1)).as_deref(), Some("line 1 line 2"));
-        assert_eq!(parse_update_result(&encoded, None).as_deref(), Some("line 1 line 2"));
+        let encoded = format_update_result(
+            Some(&c1),
+            &UpdateResult { error: Some("line 1\nline 2".into()), luci_updated: None, luci_warning: None },
+        );
+        assert_eq!(
+            parse_update_result(&encoded, Some(&c1)),
+            Some(UpdateResult { error: Some("line 1 line 2".into()), luci_updated: None, luci_warning: None })
+        );
+        assert_eq!(
+            parse_update_result(&encoded, None),
+            Some(UpdateResult { error: Some("line 1 line 2".into()), luci_updated: None, luci_warning: None })
+        );
         assert_eq!(parse_update_result(&encoded, Some(&c2)), None);
+
+        let with_luci = UpdateResult {
+            error: Some("tunnel degraded".into()),
+            luci_updated: Some("luci-app-warren_0.5.0_all.ipk".into()),
+            luci_warning: None,
+        };
+        let encoded_luci = format_update_result(Some(&c1), &with_luci);
+        assert_eq!(parse_update_result(&encoded_luci, Some(&c1)), Some(with_luci));
+
+        let with_warn = UpdateResult {
+            error: Some("tunnel degraded".into()),
+            luci_updated: None,
+            luci_warning: Some("opkg failed".into()),
+        };
+        assert_eq!(parse_update_result(&format_update_result(Some(&c1), &with_warn), Some(&c1)), Some(with_warn));
+
+        let luci_only = UpdateResult {
+            error: None,
+            luci_updated: Some("luci-app-warren_0.5.0_all.ipk".into()),
+            luci_warning: None,
+        };
+        assert_eq!(parse_update_result(&format_update_result(Some(&c1), &luci_only), Some(&c1)), Some(luci_only));
 
         let detailed = activation_failed(Some("pfctl failed")).to_string();
         assert!(detailed.contains("pfctl failed") && detailed.contains("the previous binary was kept"));
@@ -1245,6 +1421,59 @@ mod unit_tests {
         for pid in [-1, 0, 1] {
             assert!(send_reload_signal(pid).is_ok());
         }
+    }
+
+    #[test]
+    fn request_luci_metadata_serialization_and_validation() {
+        let reg: String = std::iter::repeat_n('a', 64).collect();
+        let sha: String = std::iter::repeat_n('f', 64).collect();
+        let make_req = || {
+            Request::new(
+                Binary { id: FileId(1, 2), sha256: Some(reg.clone()) },
+                Binary { id: FileId(1, 3), sha256: Some(sha.clone()) },
+                "0.5.0",
+                None,
+            )
+        };
+
+        // Absent LuCI metadata round-trips cleanly.
+        let plain_kv = make_req().encode_kv(&reg);
+        let plain = Request::from_kv(&plain_kv).unwrap();
+        assert_eq!(plain.luci_filename, None);
+        assert_eq!(plain.luci_sha256, None);
+
+        // Valid LuCI metadata round-trips cleanly.
+        let with_luci = make_req().with_luci("luci-app-warren_0.5.0_all.ipk".into(), sha.clone());
+        let encoded = with_luci.encode_kv(&reg).encode();
+        let parsed = Request::from_kv(&Kv::parse(&encoded).unwrap()).unwrap();
+        assert_eq!(parsed.luci_filename.as_deref(), Some("luci-app-warren_0.5.0_all.ipk"));
+        assert_eq!(parsed.luci_sha256.as_deref(), Some(sha.as_str()));
+
+        // Partial LuCI metadata is rejected.
+        let mut only_name = plain_kv.clone();
+        only_name.push("luci_filename", "luci-app-warren_0.5.0_all.ipk");
+        assert!(Request::from_kv(&only_name).is_none());
+
+        let mut only_sha = plain_kv.clone();
+        only_sha.push("luci_sha256", &sha);
+        assert!(Request::from_kv(&only_sha).is_none());
+
+        // Bad filename is rejected.
+        let mut bad_name = plain_kv.clone();
+        bad_name.push("luci_filename", "luci-app-warren_../evil_all.ipk");
+        bad_name.push("luci_sha256", &sha);
+        assert!(Request::from_kv(&bad_name).is_none());
+
+        // Bad hash is rejected.
+        let mut bad_hash = plain_kv.clone();
+        bad_hash.push("luci_filename", "luci-app-warren_0.5.0_all.ipk");
+        bad_hash.push("luci_sha256", "not-a-sha256");
+        assert!(Request::from_kv(&bad_hash).is_none());
+
+        // Duplicate keys are rejected.
+        let mut dup = with_luci.encode_kv(&reg);
+        dup.push("luci_filename", "luci-app-warren_0.5.1_all.ipk");
+        assert!(Request::from_kv(&dup).is_none());
     }
 
     #[test]

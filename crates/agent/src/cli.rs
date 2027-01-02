@@ -31,7 +31,7 @@ USAGE:
                [--listen <127.x.x.x:port|auto>]
                                show or update local split-DNS settings
     warren update              install the latest build on the configured channel
-    warren update --check [--channel <release|main>]
+    warren update --check [--json] [--channel <release|main>]
                                check a channel without changing settings
     warren update --channel <release|main> [--remote <on|off>]
                                select the update channel (default release)
@@ -105,7 +105,7 @@ pub enum Command {
     Routes { gateway: Option<bool>, accept: Option<bool>, manage_firewall: Option<bool>, fwmark: Option<u32> },
     Exit(ExitCommand),
     Dns { accept: Option<bool>, manage_os: Option<bool>, listen: Option<DnsListen> },
-    Update { check: bool, remote: Option<bool>, channel: Option<UpdateChannel> },
+    Update { check: bool, json: bool, remote: Option<bool>, channel: Option<UpdateChannel> },
     Down,
     Version,
     Help,
@@ -173,7 +173,7 @@ fn parse_command(it: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> 
         Some("routes") => Ok(Command::Routes { gateway: None, accept: None, manage_firewall: None, fwmark: None }),
         Some("exit") => parse_exit_command(it),
         Some("dns") => Ok(Command::Dns { accept: None, manage_os: None, listen: None }),
-        Some("update") => Ok(Command::Update { check: false, remote: None, channel: None }),
+        Some("update") => Ok(Command::Update { check: false, json: false, remote: None, channel: None }),
         Some("down") => Ok(Command::Down),
         Some("version" | "--version" | "-V") => Ok(Command::Version),
         Some("help" | "--help" | "-h") | None => Ok(Command::Help),
@@ -210,6 +210,9 @@ impl Args {
             if args.server.is_none() || (args.token.is_none() && !opts.token_stdin) {
                 return Err(Error::Usage("`warren up` needs --server and --token (or --token-stdin)".into()));
             }
+        }
+        if let Command::Update { check: false, json: true, .. } = args.command {
+            return Err(Error::Usage("`warren update --json` requires --check".into()));
         }
         if args.interface.is_empty() || args.interface.len() > 15 {
             return Err(Error::Usage("interface names are 1 to 15 characters".into()));
@@ -257,7 +260,7 @@ impl Args {
     ) -> Result<()> {
         match (&mut self.command, flag) {
             (Command::Up(o), "--token-stdin") => o.token_stdin = true,
-            (Command::Status { json }, "--json") => *json = true,
+            (Command::Status { json } | Command::Update { json, remote: None, .. }, "--json") => *json = true,
             (Command::Up(o), "--gateway") if !has_inline => o.gateway = Some(true),
             (Command::Up(o), "--advertise-exit-node") if !has_inline => o.advertise_exit_node = Some(true),
             (Command::Routes { gateway, .. }, "--gateway") => *gateway = Some(parse_on_off(flag, &value()?)?),
@@ -291,7 +294,7 @@ impl Args {
                         .ok_or_else(|| Error::Usage("--channel needs release or main".into()))?,
                 );
             }
-            (Command::Update { check: false, remote, .. }, "--remote") => {
+            (Command::Update { check: false, json: false, remote, .. }, "--remote") => {
                 *remote = Some(parse_on_off(flag, &value()?)?);
             }
             _ => return Err(Error::Usage(format!("option {flag:?} is unknown or invalid for this command"))),
@@ -354,11 +357,19 @@ mod tests {
     fn parses_update_channels() {
         assert_eq!(
             parse("update --check --channel main").unwrap().command,
-            Command::Update { check: true, remote: None, channel: Some(UpdateChannel::Main) }
+            Command::Update { check: true, json: false, remote: None, channel: Some(UpdateChannel::Main) }
+        );
+        assert_eq!(
+            parse("update --check --json").unwrap().command,
+            Command::Update { check: true, json: true, remote: None, channel: None }
+        );
+        assert_eq!(
+            parse("update --json --check --channel main").unwrap().command,
+            Command::Update { check: true, json: true, remote: None, channel: Some(UpdateChannel::Main) }
         );
         assert_eq!(
             parse("update --remote off --channel=release").unwrap().command,
-            Command::Update { check: false, remote: Some(false), channel: Some(UpdateChannel::Release) }
+            Command::Update { check: false, json: false, remote: Some(false), channel: Some(UpdateChannel::Release) }
         );
         for invalid in [
             "update --channel",
@@ -366,8 +377,13 @@ mod tests {
             "status --channel main",
             "update --check --remote on",
             "update --remote off --check",
+            "update --json",
+            "update --json --channel main",
+            "update --remote on --json",
+            "update --json --remote on",
+            "update --check --json=1",
         ] {
-            assert!(parse(invalid).is_err());
+            assert!(parse(invalid).is_err(), "expected error for {invalid:?}");
         }
     }
 

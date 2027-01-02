@@ -3,6 +3,7 @@
 use crate::cli::Args;
 use crate::dns::{DnsPolicy, DnsRuleState};
 use crate::error::{Error, Result};
+use crate::openwrt_luci::UpdatePrerequisites;
 use crate::routing::{ExternalRouteState, RoutingPolicy};
 use crate::state::Saved;
 use crate::{log, tunnel};
@@ -64,6 +65,7 @@ pub fn status(args: &Args, json: bool) -> Result<()> {
                 dns_policy,
                 update_channel: channel,
                 remote_updates,
+                update_prerequisites: UpdatePrerequisites::detect(),
                 platform_openwrt: crate::state::is_openwrt(),
                 now: SystemTime::now(),
             })
@@ -116,14 +118,15 @@ struct StatusSnapshot<'a> {
     dns_policy: DnsPolicy,
     update_channel: UpdateChannel,
     remote_updates: bool,
+    update_prerequisites: UpdatePrerequisites,
     platform_openwrt: bool,
     now: SystemTime,
 }
 
 /// Compact RFC 8259 JSON builder with automatic comma insertion.
-struct Json(String);
+pub(crate) struct Json(String);
 
-trait JsonVal {
+pub(crate) trait JsonVal {
     fn write_to(self, j: &mut Json);
 }
 
@@ -144,6 +147,14 @@ impl<T: JsonVal> JsonVal for Option<T> {
 }
 
 impl Json {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self(String::with_capacity(capacity))
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        self.0
+    }
+
     fn sep(&mut self) {
         if !matches!(self.0.as_bytes().last(), None | Some(b'{' | b'[')) {
             self.0.push(',');
@@ -176,19 +187,19 @@ impl Json {
         self.0.push(':');
     }
 
-    fn kv(&mut self, k: &str, v: impl JsonVal) -> &mut Self {
+    pub(crate) fn kv(&mut self, k: &str, v: impl JsonVal) -> &mut Self {
         self.key(k);
         v.write_to(self);
         self
     }
 
-    fn obj(&mut self, f: impl FnOnce(&mut Self)) {
+    pub(crate) fn obj(&mut self, f: impl FnOnce(&mut Self)) {
         self.0.push('{');
         f(self);
         self.0.push('}');
     }
 
-    fn obj_field(&mut self, k: &str, f: impl FnOnce(&mut Self)) {
+    pub(crate) fn obj_field(&mut self, k: &str, f: impl FnOnce(&mut Self)) {
         self.key(k);
         self.obj(f);
     }
@@ -326,6 +337,11 @@ fn render_json(snap: &StatusSnapshot<'_>) -> String {
             j.kv("dns_listen", snap.dns_policy.listen.map(|a| a.to_string()));
             j.kv("update_channel", snap.update_channel.to_string());
             j.kv("remote_updates", snap.remote_updates);
+        });
+        j.obj_field("update_prerequisites", |j| {
+            j.kv("curl", snap.update_prerequisites.curl);
+            j.kv("ca_bundle", snap.update_prerequisites.ca_bundle);
+            j.kv("ready", snap.update_prerequisites.ready());
         });
         j.kv("exit_node_advertise", snap.routing.exit_node);
         j.kv("exit_node_approved", live_kv.is_some_and(|kv| kv.get("exit_node_approved") == Some("on")));
@@ -782,6 +798,7 @@ mod tests {
             },
             update_channel,
             remote_updates,
+            update_prerequisites: UpdatePrerequisites { curl: true, ca_bundle: true },
             platform_openwrt: true,
             now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_140_100),
         }
@@ -854,6 +871,7 @@ mod tests {
                 "\"handshake_age_secs\":null,\"rx_bytes\":0,\"tx_bytes\":0,\"last_contact\":null,\"last_error\":\"\"",
                 "\"peers\":[]",
                 "\"policy\":{\"gateway\":false,\"accept_routes\":false,\"manage_firewall\":false,\"fwmark\":2097152,\"exit_node\":false,\"use_exit\":null,\"accept_dns\":false,\"dns_manage_os\":false,\"dns_listen\":\"127.0.0.1:5355\",\"update_channel\":\"release\",\"remote_updates\":false}",
+                "\"update_prerequisites\":{\"curl\":true,\"ca_bundle\":true,\"ready\":true}",
                 "\"exit_node_advertise\":false,\"exit_node_approved\":false,\"exit_node_selected\":null,\"exit_node_active\":null,\"exit_node_active_name\":null,\"available_exit_nodes\":[]",
                 "\"gateway_routes\":[],\"external_routes\":[]",
                 "\"dns\":{\"backend\":\"opted_out\",\"listen\":null,\"domain\":null,\"hosts\":[],\"rules\":[]}",
@@ -862,13 +880,16 @@ mod tests {
 
         let (hub_key, peer_key) = ([1u8; 32], [2u8; 32]);
         let saved = sample_saved(hub_key);
+        let mut stopped = openwrt_snapshot(Some(&saved), None, None, UpdateChannel::Main, true);
+        stopped.update_prerequisites = UpdatePrerequisites { curl: true, ca_bundle: false };
         check(
-            &render_json(&openwrt_snapshot(Some(&saved), None, None, UpdateChannel::Main, true)),
+            &render_json(&stopped),
             &[
                 "\"registered\":true,\"running\":false,\"state\":\"stopped\"",
                 "\"server\":\"https://warren.example.com\",\"device_name\":\"router \\\"main\\\"\"",
                 "\"mtu\":1420,\"listen_port\":null,\"live_fwmark\":null",
                 "\"update_channel\":\"main\",\"remote_updates\":true",
+                "\"update_prerequisites\":{\"curl\":true,\"ca_bundle\":false,\"ready\":false}",
             ],
         );
 

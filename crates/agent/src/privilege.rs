@@ -60,7 +60,12 @@ mod tests {
             Command::Dns { accept: Some(false), manage_os: None, listen: None },
             Command::Dns { accept: None, manage_os: Some(false), listen: None },
             Command::Dns { accept: None, manage_os: None, listen: Some(crate::dns::DnsListen::Auto) },
-            Command::Update { check: false, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
+            Command::Update {
+                check: false,
+                json: false,
+                remote: None,
+                channel: Some(warren_proto::UpdateChannel::Main),
+            },
         ] {
             assert!(needs_root(&command));
         }
@@ -72,7 +77,13 @@ mod tests {
             Command::Exit(ExitCommand::Status),
             Command::Exit(ExitCommand::List),
             Command::Dns { accept: None, manage_os: None, listen: None },
-            Command::Update { check: true, remote: None, channel: Some(warren_proto::UpdateChannel::Main) },
+            Command::Update {
+                check: true,
+                json: false,
+                remote: None,
+                channel: Some(warren_proto::UpdateChannel::Main),
+            },
+            Command::Update { check: true, json: true, remote: None, channel: None },
         ] {
             assert!(!needs_root(&command));
         }

@@ -14,6 +14,7 @@ mod http;
 mod lan;
 mod log;
 mod mesh_probe;
+mod openwrt_luci;
 mod privilege;
 mod relay;
 mod routing;
@@ -121,7 +122,7 @@ fn main() -> ExitCode {
         }
         Command::Exit(cmd) => routing::run_exit(&args.paths, cmd),
         Command::Dns { accept, manage_os, listen } => dns::run(&args.paths, accept, manage_os, listen),
-        Command::Update { check, remote, channel } => selfupdate::run(&args.paths, check, remote, channel),
+        Command::Update { check, json, remote, channel } => selfupdate::run(&args.paths, check, json, remote, channel),
         Command::Down => status::down(&args),
         Command::Version => {
             println!("warren {}", warren_proto::VERSION);
