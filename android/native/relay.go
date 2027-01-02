@@ -38,6 +38,10 @@ const (
 	wgInitiationLen = 148
 	wgResponseLen   = 92
 	pendingInitTTL  = 5 * time.Second
+
+	relayRegisterRetryInterval = 5 * time.Second
+	relayRegisterInterval      = 25 * time.Second
+	relayRegisterIdleInterval  = 45 * time.Second
 )
 
 func isWireGuardInitiation(p []byte) bool {
@@ -46,6 +50,14 @@ func isWireGuardInitiation(p []byte) bool {
 
 func isWireGuardResponse(p []byte) bool {
 	return len(p) == wgResponseLen && binary.LittleEndian.Uint32(p) == 2
+}
+
+func isWireGuardKeepalive(p []byte) bool {
+	return len(p) == 32 && binary.LittleEndian.Uint32(p) == 4
+}
+
+func isWireGuardTraffic(p []byte) bool {
+	return wireguardPacket(p) && !isWireGuardKeepalive(p)
 }
 
 func wireguardPacket(p []byte) bool {
@@ -145,6 +157,35 @@ type transportPeer struct {
 	roamedProbe probe
 
 	candidates []candidateEntry
+
+	discoverUntil time.Duration
+	lastTraffic   time.Duration
+	nextProbe     time.Duration
+}
+
+func (p *transportPeer) inDiscovery(now time.Duration) bool {
+	return beforeDeadline(now, p.discoverUntil)
+}
+
+func (p *transportPeer) trafficActive(now time.Duration) bool {
+	return p.lastTraffic > 0 && beforeDeadline(now, p.lastTraffic+peerActiveTTL)
+}
+
+func (p *transportPeer) hasFreshCandidates(now time.Duration) bool {
+	for i := range p.candidates {
+		if p.candidates[i].fresh(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *transportPeer) hasProbeTarget(now time.Duration) bool {
+	return p.configured != nil || p.roamed != nil || p.hasFreshCandidates(now)
+}
+
+func (p *transportPeer) wantsProbing(now time.Duration) bool {
+	return p.hasProbeTarget(now) && (p.inDiscovery(now) || p.trafficActive(now) || p.hasFreshCandidates(now))
 }
 
 func (p *transportPeer) activeDirect(now time.Duration) conn.Endpoint {
@@ -182,6 +223,7 @@ func (p *transportPeer) clearRoaming() {
 	p.roamed = nil
 	p.roamedProbe.reset()
 	p.candidates = nil
+	p.nextProbe = 0
 }
 
 func endpointKey(ep conn.Endpoint) string {
@@ -216,18 +258,73 @@ type relayBind struct {
 	ip           uint32
 	elapsed      func() time.Duration
 	authorized   func(time.Duration) bool
-	server       conn.Endpoint
-	key          [32]byte
-	seq          uint64
-	window       replayWindow
-	nextRegister time.Duration
-	pendingInit  map[uint32]pendingInitiation
-	configuring  bool
-	stagedInit   map[uint32][wgInitiationLen]byte
-	peers        map[uint32]*transportPeer
-	direct       map[string]*transportPeer
-	legacy       map[string]bool
-	metrics      *engineMetrics
+	server        conn.Endpoint
+	key           [32]byte
+	seq           uint64
+	window        replayWindow
+	confirmed     bool
+	rebindRetries int
+	onWake        func()
+	nextRegister  time.Duration
+	pendingInit   map[uint32]pendingInitiation
+	configuring   bool
+	stagedInit    map[uint32][wgInitiationLen]byte
+	peers         map[uint32]*transportPeer
+	direct        map[string]*transportPeer
+	legacy        map[string]bool
+	metrics       *engineMetrics
+}
+
+func (b *relayBind) signalWake() {
+	if b.onWake != nil {
+		b.onWake()
+	}
+}
+
+func (b *relayBind) steadyRegisterInterval() time.Duration {
+	if len(b.peers) == 0 {
+		return relayRegisterIdleInterval
+	}
+	return relayRegisterInterval
+}
+
+func (b *relayBind) currentRegisterInterval() time.Duration {
+	if !b.confirmed || b.rebindRetries > 0 {
+		return relayRegisterRetryInterval
+	}
+	return b.steadyRegisterInterval()
+}
+
+func (b *relayBind) notePeerTraffic(p *transportPeer, now time.Duration) {
+	if p == nil || now <= 0 {
+		return
+	}
+	wasActive := p.wantsProbing(now)
+	hadNextWake := p.nextProbe > now && p.wantsProbing(p.nextProbe)
+	p.lastTraffic = now
+	if !wasActive {
+		if p.roamed != nil && !p.roamedProbe.alive(now) && !p.roamedInGrace(now) {
+			p.roamed = nil
+			p.roamedProbe.reset()
+		}
+		if p.configured != nil && !p.configuredProbe.alive(now) && !p.configuredProbe.pending(now) {
+			p.configuredProbe.reset()
+		}
+		if !p.hasProbeTarget(now) {
+			return
+		}
+		p.nextProbe = 0
+		b.signalWake()
+	} else if !hadNextWake && p.hasProbeTarget(now) {
+		b.signalWake()
+	}
+}
+
+func (b *relayBind) notePeerTrafficByIP(ip uint32, now time.Duration) {
+	if b == nil {
+		return
+	}
+	b.notePeerTraffic(b.peers[ip], now)
 }
 
 func (b *relayBind) clearRoaming() {
@@ -236,6 +333,9 @@ func (b *relayBind) clearRoaming() {
 	}
 	b.pendingInit = nil
 	b.nextRegister = 0
+	if b.confirmed {
+		b.rebindRetries = 2
+	}
 	if !b.configuring {
 		b.stagedInit = nil
 	}
@@ -251,8 +351,15 @@ func (b *relayBind) registerIfDue(now time.Duration) {
 		return
 	}
 	if err := b.sendRelay(0, nil); err == nil {
-		diagLogf("D", "relay", "register sent to %s", b.server.DstToString())
-		b.nextRegister = now + 5*time.Second
+		// Decrement before reading the interval so a rebind budget of 2
+		// sends an immediate register plus one fast 5s retry, then backs off.
+		if b.confirmed && b.rebindRetries > 0 {
+			b.rebindRetries--
+		}
+		interval := b.currentRegisterInterval()
+		diagLogf("D", "relay", "register sent to %s next=%ds confirmed=%t retries=%d",
+			b.server.DstToString(), int(interval/time.Second), b.confirmed, b.rebindRetries)
+		b.nextRegister = now + interval
 	}
 }
 
@@ -350,7 +457,8 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 		}
 	}
 	if spec == "" {
-		b.server, b.peers, b.direct, b.legacy, b.nextRegister, b.pendingInit = nil, peers, direct, legacy, 0, nil
+		b.server, b.peers, b.direct, b.legacy = nil, peers, direct, legacy
+		b.confirmed, b.rebindRetries, b.nextRegister, b.pendingInit = false, 0, 0, nil
 		return pins, nil
 	}
 	lines := strings.Split(strings.TrimSpace(spec), "\n")
@@ -389,11 +497,19 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 			}
 		}
 		if old := b.peers[virt.ip]; old != nil && old.shared == p.shared && authorized {
+			p.lastTraffic = old.lastTraffic
 			newCfgKey := endpointKey(p.configured)
-			if p.configured != nil && old.configured != nil && endpointKey(old.configured) == newCfgKey {
-				p.configuredProbe = old.configuredProbe
-				p.configuredVer = old.configuredVer
-				p.configuredAltV1 = old.configuredAltV1
+			if endpointKey(old.configured) == newCfgKey {
+				p.discoverUntil = old.discoverUntil
+				p.nextProbe = old.nextProbe
+				if p.configured != nil {
+					p.configuredProbe = old.configuredProbe
+					p.configuredVer = old.configuredVer
+					p.configuredAltV1 = old.configuredAltV1
+				}
+			} else {
+				p.discoverUntil = now + peerDiscoveryTTL
+				p.nextProbe = 0
 			}
 			if old.roamed != nil {
 				if p.configured == nil || endpointKey(old.roamed) != newCfgKey {
@@ -416,17 +532,38 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 					p.candidates = append(p.candidates, c)
 				}
 			}
+		} else {
+			p.discoverUntil = now + peerDiscoveryTTL
+			p.nextProbe = 0
 		}
 		if p.configured != nil {
 			direct[endpointKey(p.configured)] = p
 		}
 		pins[virt.ip], peers[virt.ip] = true, p
 	}
+	serverChanged := b.server == nil || endpointKey(b.server) != endpointKey(server)
 	keyChanged := b.key != [32]byte(key)
 	if keyChanged {
 		b.key, b.seq, b.window = [32]byte(key), 0, replayWindow{}
 	}
-	b.server, b.peers, b.direct, b.legacy, b.nextRegister, b.pendingInit = server, peers, direct, legacy, 0, nil
+	b.server, b.peers, b.direct, b.legacy, b.pendingInit = server, peers, direct, legacy, nil
+	if serverChanged || keyChanged {
+		b.confirmed = false
+		b.rebindRetries = 0
+		b.nextRegister = 0
+	} else if !authorized {
+		b.nextRegister = 0
+		if b.confirmed {
+			b.rebindRetries = 2
+		}
+	} else if !b.confirmed {
+		b.nextRegister = 0
+	} else {
+		steady := now + b.steadyRegisterInterval()
+		if b.nextRegister > steady {
+			b.nextRegister = steady
+		}
+	}
 	diagLogf("I", "relay", "configured server=%s peers=%d direct=%d legacy=%d keyRotated=%t",
 		server.DstToString(), len(peers), len(direct), len(legacy), keyChanged)
 	return pins, nil
@@ -623,6 +760,12 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if p == nil {
 		return nil
 	}
+	for _, packet := range bufs {
+		if isWireGuardTraffic(packet) {
+			b.notePeerTraffic(p, now)
+			break
+		}
+	}
 	if target := p.activeDirect(now); target != nil {
 		delete(b.pendingInit, peer.ip)
 		err := b.Bind.Send(bufs, target)
@@ -650,6 +793,14 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 func (b *relayBind) tick(now time.Duration) {
+	b.tickPeers(now, false)
+}
+
+func (b *relayBind) tickScheduled(now time.Duration) {
+	b.tickPeers(now, true)
+}
+
+func (b *relayBind) tickPeers(now time.Duration, scheduled bool) {
 	if b.server == nil {
 		return
 	}
@@ -659,24 +810,35 @@ func (b *relayBind) tick(now time.Duration) {
 	}
 	b.registerIfDue(now)
 	for _, p := range b.peers {
+		p.pruneCandidates(now)
 		roamedAlive := false
 		if p.roamed != nil {
 			roamedAlive = p.roamedProbe.alive(now)
-			if roamedAlive || p.roamedInGrace(now) {
-				b.sendProbeV2(p, &p.roamedProbe, p.roamed, now)
-			} else {
+			if !roamedAlive && !p.roamedInGrace(now) {
 				p.roamed = nil
 				p.roamedProbe.reset()
 			}
 		}
+		if !p.wantsProbing(now) {
+			if p.configured != nil && p.configuredProbe.provedUntil > 0 && !p.configuredProbe.alive(now) && !p.configuredProbe.pending(now) {
+				p.configuredProbe.reset()
+			}
+			continue
+		}
+		if scheduled && now < p.nextProbe {
+			continue
+		}
+		if p.roamed != nil {
+			b.sendProbeV2(p, &p.roamedProbe, p.roamed, now)
+		}
 		if p.configured != nil && (!roamedAlive || isLanEndpoint(p.configured)) {
 			b.probeConfigured(p, now)
 		}
-		p.pruneCandidates(now)
 		for i := range p.candidates {
 			p.candidates[i].lastProbe = now
 			b.sendProbeV2(p, &p.candidates[i].probe, p.candidates[i].ep, now)
 		}
+		p.nextProbe = now + probeInterval
 	}
 }
 
@@ -749,7 +911,11 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 			}
 			diagLogf("D", "relay", "keepalive challenge seq=%d from %s", seq, addr)
 			if err := b.Bind.Send([][]byte{sealRelay(b.key[:], false, b.ip, b.ip, seq, nil)}, b.server); err == nil {
+				b.confirmed = true
+				b.rebindRetries = 0
+				b.nextRegister = now + b.steadyRegisterInterval()
 				b.flushPendingInits(now)
+				b.signalWake()
 			}
 		} else if p := b.peers[src]; p != nil && wireguardPacket(frame[relayHeader:]) {
 			if !b.window.accept(seq) {
@@ -762,7 +928,19 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 				}
 				return 0, nil
 			}
+			if !b.confirmed || b.rebindRetries > 0 {
+				b.confirmed = true
+				b.rebindRetries = 0
+				steady := now + b.steadyRegisterInterval()
+				if b.nextRegister < steady {
+					b.nextRegister = steady
+				}
+				b.signalWake()
+			}
 			payload := frame[relayHeader:]
+			if isWireGuardTraffic(payload) {
+				b.notePeerTraffic(p, now)
+			}
 			if isWireGuardResponse(payload) {
 				delete(b.pendingInit, src)
 			}
@@ -794,10 +972,16 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 			return 0, nil
 		}
 		_ = b.Bind.Send([][]byte{buildProbeV2Reply(p.shared, senderIP, b.ip, frame[5:21])}, ep)
+		if p.roamed != nil && !p.roamedProbe.alive(now) && !p.roamedInGrace(now) {
+			p.roamed = nil
+			p.roamedProbe.reset()
+		}
 		matchesConfigured := p.configured != nil && endpointKey(p.configured) == addr
 		matchesRoamed := p.roamed != nil && endpointKey(p.roamed) == addr
 		if !matchesConfigured && !matchesRoamed {
 			p.pruneCandidates(now)
+			wasProbing := p.wantsProbing(now)
+			hadNextWake := wasProbing && p.nextProbe > now && p.wantsProbing(p.nextProbe)
 			idx := -1
 			for i := range p.candidates {
 				if p.candidates[i].key == addr {
@@ -805,10 +989,13 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 					break
 				}
 			}
+			candidateUpdated := false
+			newCandidate := false
 			if idx >= 0 {
 				c := &p.candidates[idx]
 				c.ep = ep
 				c.seen = now
+				candidateUpdated = true
 				if c.lastProbe == 0 || now < c.lastProbe || now-c.lastProbe >= candidateProbeWindow {
 					c.lastProbe = now
 					b.sendProbeV2(p, &c.probe, ep, now)
@@ -821,7 +1008,20 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 					lastProbe: now,
 				})
 				c := &p.candidates[len(p.candidates)-1]
+				candidateUpdated = true
+				newCandidate = true
 				b.sendProbeV2(p, &c.probe, ep, now)
+			}
+			if candidateUpdated {
+				if (newCandidate || !wasProbing) && p.discoverUntil < now+peerDiscoveryTTL {
+					p.discoverUntil = now + peerDiscoveryTTL
+				}
+				if !wasProbing {
+					p.nextProbe = now + probeInterval
+				}
+				if !wasProbing || !hadNextWake {
+					b.signalWake()
+				}
 			}
 		}
 		return 0, nil
@@ -917,6 +1117,9 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 	// Direct WireGuard packets from proven, configured, or fresh candidate peers.
 	if wireguardPacket(frame) {
 		if p := b.matchWireGuardPeer(addr, now); p != nil {
+			if isWireGuardTraffic(frame) {
+				b.notePeerTraffic(p, now)
+			}
 			if b.metrics != nil {
 				b.metrics.directRxPkts.Add(1)
 			}

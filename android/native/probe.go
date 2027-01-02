@@ -8,10 +8,13 @@ import (
 )
 
 const (
-	probePort = 51821
-	probeUDP  = 8 + 17
-	probeSize = 40 + probeUDP
-	probeTTL  = 8 * time.Second
+	probePort        = 51821
+	probeUDP         = 8 + 17
+	probeSize        = 40 + probeUDP
+	probeTTL         = 8 * time.Second
+	probeInterval    = 2 * time.Second
+	peerDiscoveryTTL = 20 * time.Second
+	peerActiveTTL    = 30 * time.Second
 )
 
 var probePrefix = []byte{0xfd, 0x77, 0x61, 0x72, 0x72, 0x65, 0x6e, 0, 0, 0, 0, 0}
