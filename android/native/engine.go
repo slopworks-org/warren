@@ -82,6 +82,7 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 	e.dns = newDNSResolver(e)
 	e.hubPort.fromPeer, e.hubPort.toPeer = e.receiveHub, e.transmitHub
 	e.lanPort.fromPeer, e.lanPort.toPeer = e.receiveLAN, e.transmitLAN
+	e.lanPort.toPeerPacket = e.transmitLANPacket
 	e.hubPort.onDrop = func() {
 		e.metrics.hubQueueDrop.Add(1)
 		if e.metrics.rlHubQueue.allow(time.Second) {
@@ -543,7 +544,7 @@ func buildICMPv6AdminProhibited(orig []byte) []byte {
 
 func (e *engine) dispatch(slot *tunSlot) {
 	defer e.work.Done()
-	buf := make([]byte, mtu+64)
+	buf := make([]byte, packetBufSize)
 	packets, sizes := [][]byte{buf}, []int{0}
 	for {
 		n, err := slot.dev.Read(packets, sizes, 0)
@@ -587,37 +588,36 @@ func (e *engine) dispatch(slot *tunSlot) {
 		}
 		e.metrics.tunRxPkts.Add(1)
 		e.metrics.tunRxBytes.Add(uint64(len(raw)))
-		packet := append([]byte(nil), raw...)
-		if e.dns.intercept(packet) {
+		if e.dns.intercept(raw) {
 			continue
 		}
 		e.mu.Lock()
-		dst := ipv4(packet, 16)
+		dst := ipv4(raw, 16)
 		now := e.elapsed()
 		if _, isPinned := e.pinnedGateway(dst); isPinned || e.direct(dst, now) {
-			e.lanPort.enqueue(packet)
+			e.lanPort.enqueueCopy(raw)
 		} else if e.isHubOverlay(dst) {
-			if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
+			if e.forwarding || controlTCP(raw, 16, 2, e.control, e.controlPort) {
 				if e.forwarding {
 					if p := e.peers[dst]; p != nil && !e.pinned[dst] {
 						e.noteLanPeerTraffic(p, now)
 					}
 				}
-				e.hubPort.enqueue(packet)
+				e.hubPort.enqueueCopy(raw)
 			}
 		} else if e.exitSelected {
 			if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
-				e.lanPort.enqueue(packet)
+				e.lanPort.enqueueCopy(raw)
 			} else {
 				e.metrics.exitDrop.Add(1)
 			}
-		} else if e.forwarding || controlTCP(packet, 16, 2, e.control, e.controlPort) {
+		} else if e.forwarding || controlTCP(raw, 16, 2, e.control, e.controlPort) {
 			if e.forwarding {
 				if p := e.peers[dst]; p != nil && !e.pinned[dst] {
 					e.noteLanPeerTraffic(p, now)
 				}
 			}
-			e.hubPort.enqueue(packet)
+			e.hubPort.enqueueCopy(raw)
 		}
 		e.mu.Unlock()
 	}
@@ -638,6 +638,15 @@ func (e *engine) direct(ip uint32, now time.Duration) bool {
 }
 
 func (e *engine) transmitLAN(packet []byte) bool {
+	return e.transmitLANCore(queuedPacket{data: packet}, true) == txSend
+}
+
+func (e *engine) transmitLANPacket(qp queuedPacket) txVerdict {
+	return e.transmitLANCore(qp, false)
+}
+
+func (e *engine) transmitLANCore(qp queuedPacket, cloneOnFallback bool) txVerdict {
+	packet := qp.data
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.elapsed()
@@ -647,16 +656,16 @@ func (e *engine) transmitLAN(packet []byte) bool {
 				e.relay.notePeerTrafficByIP(gw, now)
 				e.metrics.lanTxPkts.Add(1)
 				e.metrics.lanTxBytes.Add(uint64(len(packet)))
-				return true
+				return txSend
 			}
 			e.metrics.lanTxDrop.Add(1)
-			return false
+			return txDrop
 		}
 		if e.direct(dst, now) {
 			e.noteLanPeerTraffic(e.peers[dst], now)
 			e.metrics.lanTxPkts.Add(1)
 			e.metrics.lanTxBytes.Add(uint64(len(packet)))
-			return true
+			return txSend
 		}
 		if e.exitSelected && !e.isHubOverlay(dst) {
 			if e.exitGW != 0 && e.peers[e.exitGW] != nil && e.authorized(now) {
@@ -668,15 +677,15 @@ func (e *engine) transmitLAN(packet []byte) bool {
 				e.metrics.lanTxPkts.Add(1)
 				e.metrics.lanTxBytes.Add(uint64(len(packet)))
 				e.metrics.exitTxPkts.Add(1)
-				return true
+				return txSend
 			}
 			e.metrics.lanTxDrop.Add(1)
 			e.metrics.exitDrop.Add(1)
-			return false
+			return txDrop
 		}
 		if len(e.hubCIDRs) > 0 && !e.isHubOverlay(dst) {
 			e.metrics.lanTxDrop.Add(1)
-			return false
+			return txDrop
 		}
 		// The packet may have waited in the queue across suspend or revocation.
 		if e.forwarding {
@@ -686,14 +695,21 @@ func (e *engine) transmitLAN(packet []byte) bool {
 				}
 			}
 			e.metrics.lanTxFallback.Add(1)
-			e.hubPort.enqueue(packet)
-		} else {
-			e.metrics.lanTxDrop.Add(1)
+			if cloneOnFallback {
+				e.hubPort.enqueueCopy(packet)
+				return txDrop
+			}
+			e.hubPort.enqueuePacket(qp)
+			return txRequeued
 		}
-		return false
+		e.metrics.lanTxDrop.Add(1)
+		return txDrop
 	}
 	// The only IPv6 packets enqueued on this port are internal probes.
-	return len(packet) == probeSize && e.authorized(now) && e.peers[binary.BigEndian.Uint32(packet[36:])] != nil
+	if len(packet) == probeSize && e.authorized(now) && e.peers[binary.BigEndian.Uint32(packet[36:])] != nil {
+		return txSend
+	}
+	return txDrop
 }
 
 func (e *engine) receiveLAN(packet []byte) bool {
