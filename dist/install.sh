@@ -231,9 +231,9 @@ prompt_agent_registration() {
   if [ -z "$name" ]; then ask "Device name (leave empty for hostname): "; name=$reply; fi
 }
 
-rewrite_server_channel() { # <file> <channel|empty-to-remove>
+rewrite_server_channel() { # <file> <channel>
   LC_ALL=C awk -v ch="$2" '
-    function emit(p) { if (ch != "") printf "%schannel = \"%s\"\n", p, ch }
+    function emit(p) { printf "%schannel = \"%s\"\n", p, ch }
     function flush() { printf "%s", b; b = "" }
     function fin() { if (s == "update" && !h) { emit(""); h = 1 } flush() }
     BEGIN { s = "root"; u = "(update|\"update\"|'\''update'\'')"; c = "(channel|\"channel\"|'\''channel'\'')" }
@@ -252,28 +252,16 @@ rewrite_server_channel() { # <file> <channel|empty-to-remove>
       }
       print; tb = /^[ \t]*$/
     }
-    END { fin(); if (!has_u && !h && ch != "") { if (NR && !tb) print ""; print "[update]"; emit("") } }
+    END { fin(); if (!has_u && !h) { if (NR && !tb) print ""; print "[update]"; emit("") } }
   ' "$1"
 }
 
 set_server_channel() { # <config> <channel>
-  cfg=$1 target=$2 orig=$work/server.toml.orig tmp=$work/server.toml.new probe=$work/channel-probe.toml
-  printf 'domain = "example.com"\n[tls]\nmode = "self-signed"\n[update]\nchannel = "release"\n' > "$probe"
-  if /usr/local/bin/warren-server --config "$probe" check-config >/dev/null 2>&1; then
-    want=$target
-  elif [ "$target" = release ]; then
-    # Older stable releases (e.g. v0.4.0) reject [update] channel and default to release.
-    want=''
-  else
-    echo "warning: this warren-server build does not support update channels; leaving $cfg unchanged" >&2
-    return 0
-  fi
+  cfg=$1 target=$2 orig=$work/server.toml.orig tmp=$work/server.toml.new
   run_root cat "$cfg" > "$orig" || die "cannot read $cfg"
-  rewrite_server_channel "$orig" "$want" > "$tmp"
+  rewrite_server_channel "$orig" "$target" > "$tmp"
   if ! /usr/local/bin/warren-server --config "$tmp" check-config >/dev/null 2>&1; then
-    if [ -n "$want" ]; then echo "warning: could not update $cfg; set [update] channel = \"$want\" manually" >&2
-    else echo "warning: could not update $cfg; remove [update] channel manually" >&2
-    fi
+    echo "warning: could not update $cfg; set [update] channel = \"$target\" manually" >&2
     return 0
   fi
   if [ "$(sha256 "$orig")" != "$(sha256 "$tmp")" ]; then
@@ -453,25 +441,13 @@ install_agent() {
   if ! run_root test -f /etc/warren/agent.conf; then
     echo "Not registered yet. Create a token in the admin (Devices → Add device), then run:"
     echo "  $bin up --server https://warren.example.com --token wrt_…"
-    if "$bin" service --help >/dev/null 2>&1; then echo "  $bin service install"
-    else echo "and run this installer again, or start the service yourself."
-    fi
+    echo "  $bin service install"
     [ -z "$luci_installed" ] || echo "Or open LuCI (VPN -> Warren) to enroll this router and configure fwmark."
     print_openwrt_firewall_note
     return
   fi
-  if { [ "$os" = Darwin ] || is_openwrt || has_systemd; } && "$bin" service --help >/dev/null 2>&1; then
+  if [ "$os" = Darwin ] || is_openwrt || has_systemd; then
     run_root "$bin" service install
-  # Older pinned releases only support external service setup.
-  elif [ "$os" = Darwin ]; then
-    run_root launchctl bootout system/org.slopworks.warren 2>/dev/null || true
-    run_root launchctl bootstrap system "$plist"
-  elif is_openwrt; then
-    run_root /etc/init.d/warren enable
-    run_root /etc/init.d/warren restart
-  elif has_systemd; then
-    run_root systemctl enable warren >/dev/null 2>&1
-    run_root systemctl restart warren
   else
     echo "No systemd: run '$bin run' under your init system."
     return
