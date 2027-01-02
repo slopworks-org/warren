@@ -519,15 +519,11 @@ fn strip_wan_targets(targets: &mut [crate::relay::Target]) {
 fn poll_wait(config: &AgentConfig, immediate: bool) -> u64 {
     if immediate {
         0
-    } else if config.relay.as_ref().is_some_and(|r| {
-        r.peers
-            .iter()
-            .any(|p| p.endpoint.parse::<std::net::SocketAddr>().is_ok_and(warren_proto::relay::is_lan_endpoint))
-    }) {
-        5
     } else if config.relay.is_some() {
-        // The current deadline starts at the beginning of the previous poll.
-        // Leave time for both long polls and their network round trips.
+        // The lease deadline starts when the previous poll begins. Keeping the
+        // wait at CONTROL_LEASE / 3 leaves room for two consecutive long polls
+        // plus network RTTs, while the server wakes long polls immediately on
+        // config, ACL, revocation, or endpoint changes.
         LONG_POLL_SECS.min(CONTROL_LEASE.as_secs() / 3)
     } else {
         LONG_POLL_SECS
@@ -862,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_wait_drops_to_5s_only_for_private_lan_endpoints() {
+    fn poll_wait_keeps_steady_relay_interval_for_lan_and_wan_peers() {
         use warren_proto::{PeerConfig, RelayConfig, codec};
 
         let make_cfg = |endpoint: &str| AgentConfig {
@@ -880,11 +876,18 @@ mod tests {
             ..Default::default()
         };
         let steady = LONG_POLL_SECS.min(CONTROL_LEASE.as_secs() / 3);
-        assert_eq!(poll_wait(&make_cfg("192.168.1.10:41000"), false), 5);
-        assert_eq!(poll_wait(&make_cfg("203.0.113.5:51821"), false), steady);
-        assert_eq!(poll_wait(&make_cfg("[2001:db8::1]:51821"), false), steady);
-        assert_eq!(poll_wait(&make_cfg(""), false), steady);
+        assert_eq!(steady, 23);
+        assert!(steady * 2 < CONTROL_LEASE.as_secs());
+
+        for ep in
+            ["192.168.1.10:41000", "10.0.0.5:41000", "172.16.0.5:41000", "203.0.113.5:51821", "[2001:db8::1]:51821", ""]
+        {
+            assert_eq!(poll_wait(&make_cfg(ep), false), steady, "endpoint {ep:?}");
+        }
+        assert_eq!(poll_wait(&AgentConfig::default(), false), LONG_POLL_SECS);
         assert_eq!(poll_wait(&make_cfg("192.168.1.10:41000"), true), 0);
+        assert_eq!(poll_wait(&make_cfg("203.0.113.5:51821"), true), 0);
+        assert_eq!(poll_wait(&AgentConfig::default(), true), 0);
     }
 
     #[test]
