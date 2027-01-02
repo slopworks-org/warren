@@ -16,7 +16,8 @@ class PeerDnsTest {
     @Test
     fun resolvesDnsStateOptOutAndOsRebuildTransitions() {
         val cfg = parseTestConfig(
-            "route_peers=1\nroute_peer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 10.77.0.4 NAS\n" +
+            "route_peers=2\nroute_revision=${"a".repeat(64)}\nroute_next=end\n" +
+                "route_peer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 10.77.0.4 NAS\n" +
                 "route_peer=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 10.77.0.5 Laptop\n" +
                 "dns_domain=warren.internal\ndns_rule=corp.local 10.50.0.53,10.50.0.54:5353 Office\n" +
                 "dns_host=nas 10.77.0.4\ndns_host=phone 10.77.0.3\n",
@@ -42,7 +43,7 @@ class PeerDnsTest {
         assertEquals("warren.internal", activeDns.domain)
         assertEquals(DnsRulePath("corp.local", listOf("10.50.0.53", "10.50.0.54:5353"), "Office", DnsRuleStatus.ACTIVE), activeDns.rules.single())
 
-        val activePeers = PeerRoutes(cfg, emptyList(), cfg.routePeers, emptyList(), activeDns).paths(emptySet(), wifi = false)
+        val activePeers = PeerRoutes(cfg, cfg.routePage!!.peers, emptyList(), activeDns).paths(emptySet(), wifi = false)
         assertEquals("nas.warren.internal", activePeers[0].hostname)
         assertNull(activePeers[1].hostname)
 
@@ -50,7 +51,7 @@ class PeerDnsTest {
         assertFalse(optedOutDns.active)
         assertEquals(DnsRuleStatus.OPTED_OUT, optedOutDns.rules.single().status)
         assertTrue(optedOutDns.hostnamesByIp.isEmpty())
-        assertNull(PeerRoutes(cfg, emptyList(), cfg.routePeers, emptyList(), optedOutDns).paths(emptySet(), wifi = false)[0].hostname)
+        assertNull(PeerRoutes(cfg, cfg.routePage.peers, emptyList(), optedOutDns).paths(emptySet(), wifi = false)[0].hostname)
     }
 
     @Test

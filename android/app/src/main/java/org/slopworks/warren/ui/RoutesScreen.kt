@@ -215,7 +215,7 @@ internal fun RoutesScreen(
                     val via = stringResource(R.string.warren_ui_external_route_via, gw)
                     val statusText = when (route.status) {
                         ExternalRouteStatus.ACTIVE -> {
-                            val e2ee = stringResource(R.string.warren_ui_e2ee_path, stringResource(pathLabelRes(route.direct, route.wifi, encrypted = true)))
+                            val e2ee = stringResource(R.string.warren_ui_e2ee_path, stringResource(pathLabelRes(route.direct, route.wifi)))
                             stringResource(R.string.warren_ui_route_detail, stringResource(R.string.warren_ui_route_active), e2ee)
                         }
                         ExternalRouteStatus.OPTED_OUT -> stringResource(R.string.warren_ui_route_opted_out)
@@ -260,11 +260,10 @@ internal fun RoutesScreen(
     }
 }
 
-private fun pathLabelRes(direct: Boolean, wifi: Boolean, encrypted: Boolean): Int = when {
+private fun pathLabelRes(direct: Boolean, wifi: Boolean): Int = when {
     direct && wifi -> R.string.warren_ui_direct_wifi
     direct -> R.string.warren_ui_direct
-    encrypted -> R.string.warren_ui_blind_relay
-    else -> R.string.warren_ui_relay
+    else -> R.string.warren_ui_blind_relay
 }
 
 @Composable
@@ -428,8 +427,8 @@ private fun PeerCard(peer: PeerPath, expanded: Boolean, shape: Shape, onToggle: 
                     Column(Modifier.weight(1f)) {
                         Text(peer.name ?: peer.address, style = MaterialTheme.typography.titleMedium)
                         peer.hostname?.let { Text(it, color = colors.primary, style = MaterialTheme.typography.bodySmall) }
-                        val base = stringResource(pathLabelRes(peer.direct, peer.wifi, peer.encrypted))
-                        val path = if (peer.encrypted) stringResource(R.string.warren_ui_e2ee_path, base) else base
+                        val base = stringResource(pathLabelRes(peer.direct, peer.wifi))
+                        val path = stringResource(R.string.warren_ui_e2ee_path, base)
                         val detail = if (peer.name == null) path else stringResource(R.string.warren_ui_route_detail, peer.address, path)
                         Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     }

@@ -139,8 +139,8 @@ type engineMetrics struct {
 	hubTxPkts, hubTxBytes, hubRxPkts, hubRxBytes atomic.Uint64
 	hubTxDrop, hubRxDrop, hubQueueDrop           atomic.Uint64
 
-	lanTxPkts, lanTxBytes, lanRxPkts, lanRxBytes     atomic.Uint64
-	lanTxDrop, lanTxFallback, lanRxDrop, lanQueueDrop atomic.Uint64
+	lanTxPkts, lanTxBytes, lanRxPkts, lanRxBytes atomic.Uint64
+	lanTxDrop, lanRxDrop, lanQueueDrop           atomic.Uint64
 
 	exitTxPkts, exitRxPkts, exitDrop atomic.Uint64
 
@@ -149,7 +149,7 @@ type engineMetrics struct {
 	relayDropAuth, relayDropReplay, relayDropUnknown         atomic.Uint64
 	relaySendErr, directTxPkts, directRxPkts, directSendErr  atomic.Uint64
 
-	probeSent, probeResp, directProofSent, directProofResp atomic.Uint64
+	directProofSent, directProofResp atomic.Uint64
 
 	dnsQueries, dnsLocal, dnsSplit, dnsPublic  atomic.Uint64
 	dnsTunnel, dnsUnderlay                     atomic.Uint64
@@ -276,11 +276,11 @@ func (e *engine) metricsSnapshot(now time.Time) string {
 	subnetCount := len(e.subnets)
 	exitSelected := e.exitSelected
 	exitGW := e.exitGW
-	exitActive := exitSelected && exitGW != 0 && e.peers[exitGW] != nil && e.authorized(elapsedNow)
+	exitActive := exitSelected && exitGW != 0 && e.hasPeerLocked(exitGW) && e.authorized(elapsedNow)
 	var directList []string
-	for ip, p := range e.peers {
+	for ip, addr := range e.peers {
 		if e.direct(ip, elapsedNow) {
-			directList = append(directList, p.address.String())
+			directList = append(directList, addr.String())
 		}
 	}
 	relayServer := ""
@@ -299,9 +299,9 @@ func (e *engine) metricsSnapshot(now time.Time) string {
 	fmt.Fprintf(&b, "\nhub tx=%d(%dB) rx=%d(%dB) tx_drop=%d rx_drop=%d q_drop=%d",
 		m.hubTxPkts.Load(), m.hubTxBytes.Load(), m.hubRxPkts.Load(), m.hubRxBytes.Load(),
 		m.hubTxDrop.Load(), m.hubRxDrop.Load(), m.hubQueueDrop.Load())
-	fmt.Fprintf(&b, "\nlan tx=%d(%dB) rx=%d(%dB) tx_drop=%d fallback=%d rx_drop=%d q_drop=%d",
+	fmt.Fprintf(&b, "\nlan tx=%d(%dB) rx=%d(%dB) tx_drop=%d rx_drop=%d q_drop=%d",
 		m.lanTxPkts.Load(), m.lanTxBytes.Load(), m.lanRxPkts.Load(), m.lanRxBytes.Load(),
-		m.lanTxDrop.Load(), m.lanTxFallback.Load(), m.lanRxDrop.Load(), m.lanQueueDrop.Load())
+		m.lanTxDrop.Load(), m.lanRxDrop.Load(), m.lanQueueDrop.Load())
 	exitGWStr := "none"
 	if exitGW != 0 {
 		exitGWStr = formatIPv4(exitGW)
@@ -312,8 +312,8 @@ func (e *engine) metricsSnapshot(now time.Time) string {
 		m.relayTxPkts.Load(), m.relayTxBytes.Load(), m.relayRxPkts.Load(), m.relayRxBytes.Load(),
 		m.relayRegSent.Load(), m.relayKeepalive.Load(), m.relayDropAuth.Load(), m.relayDropReplay.Load(),
 		m.relayDropUnknown.Load(), m.relaySendErr.Load(), m.directTxPkts.Load(), m.directRxPkts.Load(), m.directSendErr.Load())
-	fmt.Fprintf(&b, "\nprobe sent=%d resp=%d direct_proof_sent=%d direct_proof_resp=%d",
-		m.probeSent.Load(), m.probeResp.Load(), m.directProofSent.Load(), m.directProofResp.Load())
+	fmt.Fprintf(&b, "\nprobe direct_proof_sent=%d direct_proof_resp=%d",
+		m.directProofSent.Load(), m.directProofResp.Load())
 	fmt.Fprintf(&b, "\ndns q=%d local=%d split=%d pub=%d tun=%d ul=%d ok=%d nx=%d sf=%d to=%d sem_drop=%d brk=%d tc=%d",
 		m.dnsQueries.Load(), m.dnsLocal.Load(), m.dnsSplit.Load(), m.dnsPublic.Load(),
 		m.dnsTunnel.Load(), m.dnsUnderlay.Load(), m.dnsOk.Load(), m.dnsNxdomain.Load(),

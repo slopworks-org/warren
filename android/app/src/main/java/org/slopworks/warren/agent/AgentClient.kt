@@ -102,14 +102,14 @@ internal object AgentClient {
         readMarginSecs: Int = CONTROL_READ_MARGIN_SECS,
         onForbidden: () -> Unit,
     ): AgentConfig? {
-        val lanReport = if (lan.isNotEmpty() && port > 0) "&mesh=2&port=$port&lan=${encode(lan.joinToString(","))}" else ""
+        val lanReport = if (lan.isNotEmpty() && port > 0) "&lan=${encode(lan.joinToString(","))}" else ""
         val path = "/agent/v1/config?v=${config.version}&wait=$wait&agent=${BuildConfig.VERSION_NAME}" +
-            "&hostname=${encode(name)}&os=${encode(os)}&route_peers=1&route_pages=true&e2ee=1&subnets=1&dns=1&exit_nodes=1&wan=1&session=$session&direct_port=$port$lanReport"
+            "&hostname=${encode(name)}&os=${encode(os)}&route_pages=true&e2ee=1&subnets=1&dns=1&exit_nodes=1&wan=1&session=$session&direct_port=$port$lanReport"
         val reply = exchange(config, path, wait, readMarginSecs)
         return when (reply.status) {
             200 -> reply.config().also {
                 check(it.deviceId == config.deviceId)
-                if (config.requiresEncryption && it.relay == null) throw AgentException(AgentFailure.PROTOCOL)
+                if (it.relay == null) throw AgentException(AgentFailure.PROTOCOL)
             }
             204, 304 -> null
             403 -> { onForbidden(); throw AgentException(AgentFailure.REVOKED) }

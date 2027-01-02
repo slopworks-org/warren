@@ -12,9 +12,6 @@ import org.slopworks.warren.BASE_CONFIG_WIRE
 import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
-import org.slopworks.warren.agent.Endpoint
-import org.slopworks.warren.agent.Peer
-import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Reply
 import org.slopworks.warren.agent.RoutePeer
 import org.slopworks.warren.agent.collectRoutePeers
@@ -56,33 +53,6 @@ class RouteDirectoryTest {
     }
 
     @Test
-    fun detectsLegacyCountAndByteLimits() {
-        val legacy = "route_peers=1\n"
-        assertFalse(parseTestConfig(legacy + row(4)).legacyRoutesMayBeTruncated)
-        assertTrue(parseTestConfig(legacy + (4..259).joinToString("") { row(it) }).legacyRoutesMayBeTruncated)
-        assertTrue(parseTestConfig(legacy + row(4), BASE_CONFIG_WIRE.replace("name=Android", "name=${"256".repeat(87_300)}")).legacyRoutesMayBeTruncated)
-    }
-
-    @Test
-    fun truncatedLegacyUpdateCannotRepublishRevokedPeerOnNextTick() {
-        val legacy = "route_peers=1\n"
-        val initial = parseTestConfig(legacy + (4..258).joinToString("") { row(it) })
-        val truncated = parseTestConfig(legacy + (5..260).joinToString("") { row(it) })
-        val updates = mutableListOf<VpnStatus>()
-        val publication = RoutePublication(wifi = true, proven = { setOf(address(4)) }, publish = updates::add)
-        publication.update(initial, emptyList(), null)
-        assertNull(initial.routePage)
-        assertEquals(id(4), updates.last().peers?.single { it.name == "peer-4" }?.id)
-
-        assertNull(truncated.routePage)
-        publication.update(truncated, emptyList(), null)
-        assertEquals(VpnStatus(Phase.CONNECTED), updates.last())
-        publication.tick()
-        assertEquals(2, updates.size)
-        assertNull(updates.last().peers)
-    }
-
-    @Test
     fun consumesMixedAclPagesFromTheServer() = runBlocking {
         val file = System.getenv("WARREN_ROUTE_TEST_TRANSCRIPT")
         assumeNotNull(file)
@@ -91,11 +61,13 @@ class RouteDirectoryTest {
             path to Reply(status.toInt(), body)
         }.iterator()
         fun request(path: String): Reply = exchanges.next().let { (actual, resp) -> assertEquals(actual, path); resp }
-        fun poll() = request("/agent/v1/config?route_peers=1&route_pages=true").also { assertEquals(200, it.status) }.config()
-        fun paths(config: AgentConfig, directory: List<RoutePeer>): List<PeerPath> {
-            val direct = Peer("test-key", Endpoint.parse("192.168.0.8:51820"), listOf(Prefix.parse("10.77.1.12/32")), 15)
-            return PeerRoutes(config, listOf(direct), directory).paths(setOf("10.77.1.12"), wifi = true)
+        fun poll() = exchanges.next().let { (actual, resp) ->
+            assertTrue(actual.startsWith("/agent/v1/config?") && actual.contains("route_pages=true"))
+            assertEquals(200, resp.status)
+            resp.config()
         }
+        fun paths(config: AgentConfig, directory: List<RoutePeer>): List<PeerPath> =
+            PeerRoutes(config, directory).paths(setOf("10.77.1.12"), wifi = true)
 
         val initial = poll()
         val all = paths(initial, checkNotNull(initial.collectRoutePeers(::request)))

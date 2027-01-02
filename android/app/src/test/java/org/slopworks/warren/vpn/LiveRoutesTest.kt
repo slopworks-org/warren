@@ -22,12 +22,13 @@ import org.slopworks.warren.TEST_RELAY_SESSION
 import org.slopworks.warren.agent.AgentClient
 import org.slopworks.warren.agent.AgentException
 import org.slopworks.warren.agent.AgentFailure
+import org.slopworks.warren.agent.EncryptedPeer
 import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.ExternalRoute
 import org.slopworks.warren.agent.Ipv4
-import org.slopworks.warren.agent.Peer
 import org.slopworks.warren.agent.Prefix
 import org.slopworks.warren.agent.Profile
+import org.slopworks.warren.agent.RelayConfig
 import org.slopworks.warren.agent.RoutePage
 import org.slopworks.warren.agent.RoutePeer
 import org.slopworks.warren.loopbackConfig
@@ -47,7 +48,9 @@ class LiveRoutesTest {
                     server.accept().use { socket ->
                         val path = socket.readRequestPath(assertLoopback = true)
                         assertTrue(path.contains("&wait=${poll.waitSeconds}&") && path.contains("&subnets=1&") &&
-                            path.contains("&dns=1&") && path.contains("&exit_nodes=1&") && path.contains("&wan=1&") && path.contains("&session=$TEST_RELAY_SESSION&"))
+                            path.contains("&dns=1&") && path.contains("&exit_nodes=1&") && path.contains("&wan=1&") &&
+                            path.contains("&route_pages=true&") && path.contains("&session=$TEST_RELAY_SESSION&") &&
+                            !path.contains("mesh=") && !path.contains("route_peers=1"))
                         socket.writeHttp("304 Not Modified")
                     }
                 }
@@ -122,11 +125,11 @@ class LiveRoutesTest {
                                 assertNull(AgentClient.poll(current, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                                 forwarding = true
                                 lanAuthorized = true
-                                update(current, listOf(lanPeer))
+                                update(current)
                                 assertTrue(statuses.last().peers!!.single().direct)
-                                update(config(server, staleRevision), listOf(lanPeer))
+                                update(config(server, staleRevision))
                                 staleStarted.receive()
-                                update(config(server, revision), listOf(lanPeer))
+                                update(config(server, revision))
                                 try {
                                     AgentClient.poll(current, 50, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke)
                                     throw AssertionError("a pending poll survived directory denial")
@@ -193,7 +196,7 @@ class LiveRoutesTest {
                 if (it.peers != null) loaded.complete(Unit)
             }, disableForwarding = { throw AssertionError("conflict withdrew forwarding") }) {
                 assertNull(AgentClient.poll(current, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
-                update(current, listOf(lanPeer))
+                update(current)
                 withTimeout(5000) { loaded.await() }
                 assertNull(AgentClient.poll(current, 0, emptyList(), 0, TEST_RELAY_SESSION, onForbidden = ::revoke))
                 assertTrue(ready)
@@ -255,11 +258,11 @@ class LiveRoutesTest {
                 statuses.add(it)
                 if (it.peers != null) loaded.complete(Unit)
             }, disableForwarding = { throw AssertionError("unexpected revoke") }) {
-                update(current, listOf(lanPeer), activeResolved, dnsOn)
+                update(current, activeResolved, dnsOn)
                 withTimeout(5000) { fetchStarted.await() }
                 assertFalse(ready)
                 // Preference toggles while routesLoading is true update latest state without restarting fetch.
-                update(current, listOf(lanPeer), optedOutResolved, dnsOff)
+                update(current, optedOutResolved, dnsOff)
                 assertEquals(VpnStatus(Phase.CONNECTED, dns = dnsOff, routesLoading = true), statuses.last())
                 releaseFetch.complete(Unit)
                 withTimeout(5000) { loaded.await() }
@@ -299,7 +302,7 @@ class LiveRoutesTest {
                 assertEquals(0, provenCalls)
                 assertTrue(statuses.isEmpty())
 
-                update(current, listOf(lanPeer))
+                update(current)
                 assertEquals(1, statuses.size)
                 assertTrue(statuses.single().peers!!.single().direct)
                 assertEquals(1, provenCalls)
@@ -350,7 +353,7 @@ class LiveRoutesTest {
                     }
                 },
             ) {
-                update(current, listOf(lanPeer))
+                update(current)
                 assertEquals(1, statuses.size)
                 assertFalse(statuses.single().peers!!.single().direct)
 
@@ -418,7 +421,7 @@ class LiveRoutesTest {
                     }
                 },
             ) {
-                update(current, listOf(lanPeer))
+                update(current)
                 assertEquals(1, statuses.size)
                 assertEquals(1, provenCalls)
 
@@ -434,8 +437,9 @@ class LiveRoutesTest {
     }
 
     private fun config(server: ServerSocket, revision: String, next: String? = "127.0.0.3") = loopbackConfig(
-        server.localPort, lan = listOf(lanPeer),
+        server.localPort,
         routePage = RoutePage(revision, listOf(RoutePeer("1".repeat(32), Ipv4.parse("127.0.0.3"), "cached")), next),
+        relay = RelayConfig(51821, "d".repeat(64), listOf(e2eePeer)),
     )
 
     private fun path(revision: String) = "/agent/v1/routes?revision=$revision&after=127.0.0.3"
@@ -445,6 +449,6 @@ class LiveRoutesTest {
     private companion object {
         val revision = "a".repeat(64)
         val staleRevision = "b".repeat(64)
-        val lanPeer = Peer("lan-key", Endpoint("192.168.1.3", 51820), listOf(Prefix.parse("127.0.0.3/32")), 25)
+        val e2eePeer = EncryptedPeer("1".repeat(64), Ipv4.parse("127.0.0.3"), Endpoint("192.168.1.3", 51820), 25)
     }
 }

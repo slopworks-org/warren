@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"testing"
@@ -185,7 +186,7 @@ func BenchmarkPacketPortDispatch(b *testing.B) {
 			forwarding:  true,
 			lease:       10 * time.Minute,
 			pinned:      map[uint32]bool{dstIP: true},
-			peers:       map[uint32]*lanPeer{dstIP: {}},
+			peers:       map[uint32]netip.Addr{dstIP: netip.MustParseAddr("10.0.0.3")},
 			wake:        make(chan struct{}, 1),
 			shutdown:    make(chan struct{}),
 		}
@@ -194,7 +195,6 @@ func BenchmarkPacketPortDispatch(b *testing.B) {
 		e.lanPort = newPortWriter(e.writeTun)
 		e.hubPort.fromPeer, e.hubPort.toPeer = e.receiveHub, e.transmitHub
 		e.lanPort.fromPeer, e.lanPort.toPeer = e.receiveLAN, e.transmitLAN
-		e.lanPort.toPeerPacket = e.transmitLANPacket
 		slot := &tunSlot{dev: fakeTun}
 		e.activeTun.Store(slot)
 		e.work.Add(1)

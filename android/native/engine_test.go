@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"encoding/binary"
 	"encoding/hex"
@@ -63,6 +64,7 @@ type labPeer struct {
 	ip     uint32
 	ipText string
 	config string
+	spec   string
 }
 
 type nativeLab struct {
@@ -100,10 +102,15 @@ func newNativeLab(t *testing.T) *nativeLab {
 	}
 	requireOK(t, hub.IpcSet(hubConfig))
 	lab.relay = relayLAN(t, listen(t, lab.peers[0].engine.lan), listen(t, lab.peers[1].engine.lan))
+	relayKeys := map[uint32][]byte{
+		lab.peers[0].ip: bytes.Repeat([]byte{0x11}, 32),
+		lab.peers[1].ip: bytes.Repeat([]byte{0x22}, 32),
+	}
+	blindRelayAddr, _, _ := testBlindRelay(t, relayKeys)
 	for i := range lab.peers {
 		remote := lab.peers[1-i]
-		lab.peers[i].config = uapi(secrets[i], publics[1-i], lab.relay.endpoint, remote.ipText+"/32") +
-			fmt.Sprintf("allowed_ip=fd77:6172:7265:6e00::%x:%x/128\n", remote.ip>>16, remote.ip&0xffff)
+		lab.peers[i].config = uapi(secrets[i], publics[1-i], "e2ee/"+remote.ipText, remote.ipText+"/32")
+		lab.peers[i].spec = fmt.Sprintf("%s %x\n%s %s %s", blindRelayAddr, relayKeys[lab.peers[i].ip], remote.ipText, lab.relay.endpoint, publics[1-i])
 	}
 	return lab
 }
@@ -112,7 +119,7 @@ func (lab *nativeLab) renewLAN(t *testing.T) {
 	t.Helper()
 	deadline := time.Duration(lab.elapsed.Load()) + testAuthorizationTTL
 	for i, peer := range lab.peers {
-		requireOK(t, peer.engine.configurePeers(peer.config, lab.peers[1-i].ipText, "", deadline))
+		requireOK(t, peer.engine.configurePeers(peer.config, lab.peers[1-i].ipText, peer.spec, deadline))
 	}
 }
 
@@ -125,12 +132,9 @@ func (lab *nativeLab) proveLAN(t *testing.T) {
 func (lab *nativeLab) proveFrom(t *testing.T, from int) {
 	t.Helper()
 	peer, remote := lab.peers[from], lab.peers[1-from]
-	proofExpires := time.Duration(lab.elapsed.Load()) + probeTTL
-	peer.engine.sendProbes()
 	await(t, 10*time.Second, func() bool {
-		peer.engine.mu.Lock()
-		defer peer.engine.mu.Unlock()
-		return peer.engine.peers[remote.ip].probe.provedUntil == proofExpires
+		peer.engine.sendProbes()
+		return peer.engine.paths() == remote.ipText
 	})
 }
 
@@ -157,108 +161,6 @@ func (lab *nativeLab) rejectLAN(t *testing.T, to int) {
 	}
 }
 
-func TestEncryptedLANAndHubRemainIndependent(t *testing.T) {
-	lab := newNativeLab(t)
-	lab.send(t, 0, 1, true)
-	lab.send(t, 1, 2, true)
-
-	lab.renewLAN(t)
-	lab.proveLAN(t)
-	for from, peer := range lab.peers {
-		lab.send(t, from, 3, false)
-		lab.hubPort.enqueue(ipPacket(lab.peers[1-from].ip, peer.ip, 4))
-		expectPacket(t, peer.tun.written, 4)
-	}
-
-	// Each orientation keeps a one-way UDP path without round trip while renewing the lease.
-	for from, peer := range lab.peers {
-		lab.relay.blocked.Store(1 << from)
-		dropped := lab.relay.dropped[from].Load()
-		peer.engine.sendProbes()
-		await(t, 5*time.Second, func() bool { return lab.relay.dropped[from].Load() > dropped })
-		lab.send(t, 1-from, 5, false)
-		for range 4 {
-			lab.elapsed.Add(int64(3 * time.Second))
-			lab.renewLAN(t)
-		}
-		for i, peer := range lab.peers {
-			if peer.engine.paths() != "" {
-				t.Fatal("one-way LAN remained selected with a renewed control lease")
-			}
-			lab.send(t, i, 6, true)
-		}
-		lab.relay.blocked.Store(0)
-		lab.proveLAN(t)
-		lab.send(t, 0, 7, false)
-		lab.send(t, 1, 8, false)
-	}
-}
-
-func TestEncryptedLANIngressWithStaggeredOutboundProofs(t *testing.T) {
-	lab := newNativeLab(t)
-	lab.renewLAN(t)
-	lab.proveFrom(t, 1)
-	lab.elapsed.Add(int64(probeTTL / 2))
-	lab.proveFrom(t, 0)
-	lab.relay.blocked.Store(1 << 1)
-	lab.elapsed.Add(int64(probeTTL / 2))
-	a, b := lab.peers[0], lab.peers[1]
-	for _, peer := range lab.peers {
-		peer.engine.mu.Lock()
-		live := peer.engine.authorized(peer.engine.elapsed())
-		peer.engine.mu.Unlock()
-		if !live {
-			t.Fatal("both control leases must be live")
-		}
-	}
-	if a.engine.paths() != b.ipText || b.engine.paths() != "" {
-		t.Fatal("expected fresh outbound proof only on A")
-	}
-	dropped := lab.relay.dropped[1].Load()
-	b.engine.sendProbes()
-	await(t, 5*time.Second, func() bool { return lab.relay.dropped[1].Load() > dropped })
-	lab.send(t, 0, 1, false)
-	lab.send(t, 1, 2, true)
-	lab.hubPort.enqueue(ipPacket(b.ip, a.ip, 2))
-	expectPacket(t, a.tun.written, 2)
-	if b.engine.receiveLAN(ipPacket(a.ip+32, b.ip, 3)) || b.engine.receiveLAN(ipPacket(a.ip, b.ip+32, 3)) {
-		t.Fatal("LAN accepted an unauthorized source or nonlocal destination")
-	}
-	requireOK(t, b.engine.configurePeers("replace_peers=true\n", "", "", 0))
-	lab.rejectLAN(t, 1)
-}
-
-func TestSuspendExpiresLANAuthorizationAndProof(t *testing.T) {
-	lab := newNativeLab(t)
-	lab.renewLAN(t)
-	lab.proveLAN(t)
-	lab.send(t, 0, 1, false)
-	lab.send(t, 1, 2, false)
-
-	lab.relay.blocked.Store(3)
-	a, b := lab.peers[0], lab.peers[1]
-	a.engine.sendProbes()
-	a.engine.mu.Lock()
-	oldNonce := a.engine.peers[b.ip].probe.nonce
-	a.engine.mu.Unlock()
-	oldResponse := probePacket(b.ip, a.ip, 2, oldNonce[:])
-
-	lab.elapsed.Add(int64(testAuthorizationTTL))
-	a.engine.receiveLAN(oldResponse)
-	lab.rejectLAN(t, 0)
-	lab.send(t, 0, 3, true)
-
-	lab.renewLAN(t)
-	a.engine.receiveLAN(oldResponse)
-	a.engine.receiveLAN(probePacket(b.ip, a.ip, 1, oldNonce[:]))
-	lab.send(t, 0, 4, true)
-
-	lab.relay.blocked.Store(0)
-	lab.proveLAN(t)
-	lab.send(t, 0, 5, false)
-	lab.send(t, 1, 6, false)
-}
-
 func TestDelayedPollCannotAuthorizeLAN(t *testing.T) {
 	for _, name := range []string{"initial", "unchanged"} {
 		t.Run(name, func(t *testing.T) {
@@ -271,51 +173,34 @@ func TestDelayedPollCannotAuthorizeLAN(t *testing.T) {
 			}
 			deadline := time.Duration(lab.elapsed.Load()) + testAuthorizationTTL
 			lab.elapsed.Store(int64(deadline))
-			requireOK(t, a.engine.configurePeers(a.config, b.ipText, "", deadline))
+			requireOK(t, a.engine.configurePeers(a.config, b.ipText, a.spec, deadline))
 			lab.rejectLAN(t, 0)
 			if a.engine.paths() != "" {
 				t.Fatal("the delayed reply reauthorized a direct path")
 			}
-			lab.send(t, 0, 1, true)
 
 			freshDeadline := time.Duration(lab.elapsed.Load()) + testAuthorizationTTL
 			lab.elapsed.Add(int64(5 * time.Second))
-			requireOK(t, a.engine.configurePeers(a.config, b.ipText, "", freshDeadline))
+			requireOK(t, a.engine.configurePeers(a.config, b.ipText, a.spec, freshDeadline))
 			a.engine.mu.Lock()
 			lease := a.engine.lease
 			a.engine.mu.Unlock()
 			if lease != freshDeadline || !a.engine.receiveLAN(ipPacket(b.ip, a.ip, 2)) {
 				t.Fatal("timely reply did not install the request-bounded ingress lease")
 			}
-			lab.send(t, 0, 3, true)
-			requireOK(t, b.engine.configurePeers(b.config, a.ipText, "", freshDeadline))
+			if a.engine.receiveLAN(ipPacket(b.ip+32, a.ip, 2)) || a.engine.receiveLAN(ipPacket(b.ip, a.ip+32, 2)) {
+				t.Fatal("LAN accepted an unauthorized source or nonlocal destination")
+			}
+			requireOK(t, b.engine.configurePeers(b.config, a.ipText, b.spec, freshDeadline))
 			lab.proveFrom(t, 0)
 			lab.send(t, 0, 4, false)
 			lab.elapsed.Store(int64(freshDeadline))
 			lab.rejectLAN(t, 0)
-			lab.send(t, 0, 5, true)
+			if a.engine.transmitLAN(ipPacket(a.ip, b.ip, 5)) {
+				t.Fatal("expired lease allowed LAN transmission")
+			}
 		})
 	}
-}
-
-func TestQueuedLANPacketFallsBackWhenProofExpires(t *testing.T) {
-	lab := newNativeLab(t)
-	lab.renewLAN(t)
-	lab.proveFrom(t, 0)
-	a, b := lab.peers[0], lab.peers[1]
-	port := newPort(a.tun)
-	defer port.Close()
-	port.toPeer = a.engine.transmitLAN
-	port.enqueue(ipPacket(a.ip, b.ip, 1))
-	lab.elapsed.Add(int64(probeTTL))
-	port.enqueue(probePacket(a.ip, b.ip, 1, make([]byte, 16)))
-	bufs, sizes := [][]byte{make([]byte, mtu)}, []int{0}
-	_, err := port.Read(bufs, sizes, 0)
-	requireOK(t, err)
-	if sizes[0] != probeSize {
-		t.Fatal("queued data reached the LAN WireGuard device with expired proof")
-	}
-	expectPacket(t, lab.hubTun.written, 1)
 }
 
 func TestDeniedForwardingLeavesOnlyHubControlAndDiscardsOldLANLease(t *testing.T) {
@@ -358,7 +243,9 @@ func TestDeniedForwardingLeavesOnlyHubControlAndDiscardsOldLANLease(t *testing.T
 
 	a.engine.setForwarding(true)
 	lab.rejectLAN(t, 0)
-	lab.send(t, 0, 3, true)
+	if a.engine.transmitLAN(data) || a.engine.transmitHub(data) {
+		t.Fatal("re-enabling forwarding without lease renewal permitted pinned peer traffic")
+	}
 }
 
 func TestSubnetRoutesMultiGatewayIsolationAndFailClosed(t *testing.T) {
@@ -513,7 +400,7 @@ func TestSwapTunPreservesSessionsDnsAndZeroRxErrors(t *testing.T) {
 	_ = drainNativeLogs()
 
 	lab := newNativeLab(t)
-	a, b := &lab.peers[0], &lab.peers[1]
+	a := &lab.peers[0]
 	lab.send(t, 0, 1, true)
 	lab.renewLAN(t)
 	lab.proveLAN(t)
@@ -561,7 +448,7 @@ func TestSwapTunPreservesSessionsDnsAndZeroRxErrors(t *testing.T) {
 	}
 
 	// Verify hub inbound, LAN direct bidirectional, and DNS reply all work on the swapped TUN.
-	lab.hubPort.enqueue(ipPacket(b.ip, a.ip, 10))
+	lab.hubPort.enqueue(ipPacket(testControlIP, a.ip, 10))
 	expectPacket(t, newTun.written, 10)
 	lab.send(t, 0, 11, false)
 	lab.send(t, 1, 12, false)

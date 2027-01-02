@@ -57,16 +57,24 @@ func TestRelayBindEnforcesEndpointsAndLeaseForWireGuardAndControl(t *testing.T) 
 	e := &engine{forwarding: true, lease: 12 * time.Second, elapsed: func() time.Duration { return now }}
 	writer := &recordingBind{Bind: conn.NewStdNetBind()}
 	b := &relayBind{Bind: writer, mu: &e.mu, ip: 2, elapsed: e.elapsed, authorized: e.authorized}
-	endpoint := func(text string) conn.Endpoint {
-		ep, err := b.ParseEndpoint(text)
+	underlay := func(text string) conn.Endpoint {
+		ep, err := b.Bind.ParseEndpoint(text)
 		requireOK(t, err)
 		return ep
 	}
-	server, legacy, direct, stranger, mesh := endpoint("127.0.0.1:8000"), endpoint("127.0.0.1:8001"), endpoint("127.0.0.1:8002"), endpoint("127.0.0.1:8003"), endpoint("e2ee/0.0.0.3")
+	mesh, err := b.ParseEndpoint("e2ee/0.0.0.3")
+	requireOK(t, err)
+	if _, err := b.ParseEndpoint("127.0.0.1:8001"); err == nil {
+		t.Fatal("expected ParseEndpoint to reject non-e2ee endpoint")
+	}
+	server, direct, stranger := underlay("127.0.0.1:8000"), underlay("127.0.0.1:8002"), underlay("127.0.0.1:8003")
 	key := bytes.Repeat([]byte{9}, 32)
 	sk, pk := keys(t)
 	spec := fmt.Sprintf("%s %x\n0.0.0.3 %s %s", server.DstToString(), key, direct.DstToString(), pk)
-	_, err := b.configure(spec, uapi(sk, pk, legacy.DstToString(), "0.0.0.4/32"))
+	if _, err := b.configure(spec, uapi(sk, pk, "127.0.0.1:8001", "0.0.0.4/32")); err == nil {
+		t.Fatal("expected configure to reject non-e2ee WireGuard endpoint")
+	}
+	_, err = b.configure(spec, uapi(sk, pk, "e2ee/0.0.0.3", "0.0.0.3/32"))
 	requireOK(t, err)
 
 	wg := make([]byte, 148)
@@ -83,39 +91,32 @@ func TestRelayBindEnforcesEndpointsAndLeaseForWireGuardAndControl(t *testing.T) 
 		}
 	}
 	challenge := func() []byte { return sealRelay(key, true, 0, b.ip, 42, nil) }
-	probe := func() []byte { return append([]byte{1}, make([]byte, 16)...) }
+	var probeNonce [16]byte
+	probeV2 := func() []byte { return buildProbeV2Request(b.peers[3].shared, 3, b.ip, probeNonce) }
 
 	ingress(wg, stranger, nil)
-	ingress(wg, legacy, legacy)
-	large := make([]byte, maxWG+16)
-	large[0] = 4
-	if n, ep := b.receive(large, legacy); n != len(large) || ep != legacy {
-		t.Fatal("configured legacy LAN peer was limited to the relay MTU")
-	}
 	ingress(wg, direct, mesh)
 	ingress(sealRelay(key, true, 3, b.ip, 1, wg), server, mesh)
-	ingress(probe(), direct, nil)
+	ingress(probeV2(), direct, nil)
 	ingress(challenge(), server, nil)
-	for _, ep := range []conn.Endpoint{mesh, legacy, stranger} {
+	for _, ep := range []conn.Endpoint{mesh, stranger} {
 		requireOK(t, b.Send([][]byte{wg}, ep))
 	}
-	if writer.sends != 4 {
-		t.Fatalf("expected two control replies and two authorized sends, got %d", writer.sends)
+	if writer.sends != 3 {
+		t.Fatalf("expected two control replies and one authorized send, got %d", writer.sends)
 	}
 
 	closed := func() {
 		t.Helper()
-		for _, ep := range []conn.Endpoint{direct, legacy, stranger} {
+		for _, ep := range []conn.Endpoint{direct, stranger} {
 			ingress(wg, ep, nil)
 		}
 		ingress(sealRelay(key, true, 3, b.ip, 2, wg), server, nil)
-		ingress(probe(), direct, nil)
+		ingress(probeV2(), direct, nil)
 		ingress(challenge(), server, nil)
 		b.tick(now)
-		for _, ep := range []conn.Endpoint{mesh, legacy} {
-			requireOK(t, b.Send([][]byte{wg}, ep))
-		}
-		if writer.sends != 4 {
+		requireOK(t, b.Send([][]byte{wg}, mesh))
+		if writer.sends != 3 {
 			t.Fatal("expired or withdrawn policy emitted a datagram")
 		}
 	}
@@ -124,14 +125,6 @@ func TestRelayBindEnforcesEndpointsAndLeaseForWireGuardAndControl(t *testing.T) 
 	now = time.Second
 	e.setForwarding(false)
 	closed()
-	e.forwarding, e.lease = true, 12*time.Second
-	_, err = b.configure(spec, "private_key="+sk+"\nreplace_peers=true\n")
-	requireOK(t, err)
-	ingress(wg, legacy, nil)
-	requireOK(t, b.Send([][]byte{wg}, legacy))
-	if writer.sends != 4 {
-		t.Fatal("removed legacy peer could still send")
-	}
 }
 
 func TestRelayWireVector(t *testing.T) {
@@ -181,7 +174,6 @@ func TestBlindRelayDirectLossRecoveryAndClosedQueues(t *testing.T) {
 	configure := func(direct bool, deadline time.Duration) {
 		for i, p := range lab.peers {
 			remote := lab.peers[1-i]
-			cfg := strings.Replace(p.config, lab.relay.endpoint, "e2ee/"+remote.ipText, 1)
 			path := "-"
 			if direct {
 				path = lab.relay.endpoint
@@ -189,7 +181,7 @@ func TestBlindRelayDirectLossRecoveryAndClosedQueues(t *testing.T) {
 			_, after, _ := strings.Cut(p.config, "public_key=")
 			pub, _, _ := strings.Cut(after, "\n")
 			spec := fmt.Sprintf("%s %x\n%s %s %s", server, relayKeys[p.ip], remote.ipText, path, pub)
-			requireOK(t, p.engine.configurePeers(cfg, remote.ipText, spec, deadline))
+			requireOK(t, p.engine.configurePeers(p.config, remote.ipText, spec, deadline))
 			p.engine.sendProbes()
 		}
 	}
@@ -202,13 +194,13 @@ func TestBlindRelayDirectLossRecoveryAndClosedQueues(t *testing.T) {
 		t.Fatal("missing relayed packets")
 	}
 	a, b := lab.peers[0], lab.peers[1]
-	peer := a.engine.peers[b.ip]
+	peer := a.engine.relay.peers[b.ip]
 	for marker := byte(10); marker < 14; marker++ {
 		start := time.Duration(lab.elapsed.Load())
 		lab.elapsed.Add(int64(52 * time.Second))
 		lab.send(t, 0, marker, false)
 		configure(false, start+cellularLease)
-		if a.engine.peers[b.ip] != peer {
+		if a.engine.relay.peers[b.ip] != peer {
 			t.Fatal("unchanged cellular poll replaced the live WireGuard peer")
 		}
 	}
@@ -264,7 +256,12 @@ func TestProbeV2RoundTripAndSymmetricNatRoaming(t *testing.T) {
 
 	ep := func(s string) conn.Endpoint {
 		t.Helper()
-		parsed, err := b.ParseEndpoint(s)
+		if strings.HasPrefix(s, "e2ee/") {
+			parsed, err := b.ParseEndpoint(s)
+			requireOK(t, err)
+			return parsed
+		}
+		parsed, err := b.Bind.ParseEndpoint(s)
 		requireOK(t, err)
 		return parsed
 	}
@@ -285,9 +282,9 @@ func TestProbeV2RoundTripAndSymmetricNatRoaming(t *testing.T) {
 	pins, err := b.configure(spec, uapiCfg)
 	requireOK(t, err)
 	e.pinned = pins
-	e.peers = map[uint32]*lanPeer{
-		testGW1IP: {address: ep("10.77.0.3:1").DstIP()},
-		testGW2IP: {address: ep("10.77.0.4:1").DstIP()},
+	e.peers = map[uint32]netip.Addr{
+		testGW1IP: ep("10.77.0.3:1").DstIP(),
+		testGW2IP: ep("10.77.0.4:1").DstIP(),
 	}
 
 	expectedShared1, err := directKey("private_key="+peer1SK+"\n", localPK)
@@ -407,7 +404,12 @@ func TestProbeV2ReplayCannotOverwriteActiveRoamedAndLeaseClearsState(t *testing.
 
 	ep := func(s string) conn.Endpoint {
 		t.Helper()
-		parsed, err := b.ParseEndpoint(s)
+		if strings.HasPrefix(s, "e2ee/") {
+			parsed, err := b.ParseEndpoint(s)
+			requireOK(t, err)
+			return parsed
+		}
+		parsed, err := b.Bind.ParseEndpoint(s)
 		requireOK(t, err)
 		return parsed
 	}
@@ -529,7 +531,7 @@ func TestProbeV2ReplayCannotOverwriteActiveRoamedAndLeaseClearsState(t *testing.
 	}
 }
 
-func TestLegacyV1LanFallbackAndWanV2Only(t *testing.T) {
+func TestDirectProbingUsesV2UnconditionallyAndDropsV1(t *testing.T) {
 	now := time.Second
 	e := &engine{
 		local:      testClientIP,
@@ -542,7 +544,7 @@ func TestLegacyV1LanFallbackAndWanV2Only(t *testing.T) {
 
 	ep := func(s string) conn.Endpoint {
 		t.Helper()
-		parsed, err := b.ParseEndpoint(s)
+		parsed, err := b.Bind.ParseEndpoint(s)
 		requireOK(t, err)
 		return parsed
 	}
@@ -551,7 +553,6 @@ func TestLegacyV1LanFallbackAndWanV2Only(t *testing.T) {
 	lanEP := ep("192.168.1.50:51820")
 	wanV4EP := ep("203.0.113.50:51820")
 	wanV6EP := ep("[2001:db8::50]:51820")
-	strangerEP := ep("192.168.1.99:51820")
 
 	relayKey := bytes.Repeat([]byte{8}, 32)
 	localSK, _ := keys(t)
@@ -577,67 +578,38 @@ func TestLegacyV1LanFallbackAndWanV2Only(t *testing.T) {
 		return nil
 	}
 
-	// Tick 1: all three configured endpoints start with Probe v2 (37B).
-	b.tick(now)
-	sent := capBind.drain()
-	for _, dst := range []string{lanEP.DstToString(), wanV4EP.DstToString(), wanV6EP.DstToString()} {
-		p := findProbe(sent, dst)
-		if p == nil || len(p.pkt) != probeV2ReqLen || p.pkt[0] != probeV2ReqKind {
-			t.Fatalf("tick 1 expected probe v2 to %s, got %+v", dst, p)
+	// Across multiple ticks, LAN, WAN IPv4, and WAN IPv6 endpoints all send Probe v2 (37B).
+	var sent []sentDatagram
+	for range 2 {
+		b.tick(now)
+		sent = capBind.drain()
+		for _, dst := range []string{lanEP.DstToString(), wanV4EP.DstToString(), wanV6EP.DstToString()} {
+			p := findProbe(sent, dst)
+			if p == nil || len(p.pkt) != probeV2ReqLen || p.pkt[0] != probeV2ReqKind {
+				t.Fatalf("expected probe v2 to %s, got %+v", dst, p)
+			}
 		}
+		now += 2 * time.Second
 	}
 
-	// Tick 2 (still unproven): private LAN alternates to Probe v1 (17B), while WAN IPv4/IPv6 stay Probe v2 (37B).
-	now += 2 * time.Second
-	b.tick(now)
-	sent = capBind.drain()
+	// Legacy 17-byte Probe v1 request and reply are ignored.
 	lanPkt := findProbe(sent, lanEP.DstToString())
-	if lanPkt == nil || len(lanPkt.pkt) != probeV1Len || lanPkt.pkt[0] != probeV1ReqKind {
-		t.Fatalf("tick 2 expected probe v1 fallback to LAN peer, got %+v", lanPkt)
-	}
-	for _, dst := range []string{wanV4EP.DstToString(), wanV6EP.DstToString()} {
-		p := findProbe(sent, dst)
-		if p == nil || len(p.pkt) != probeV2ReqLen || p.pkt[0] != probeV2ReqKind {
-			t.Fatalf("tick 2 WAN peer %s must stay probe v2, got %+v", dst, p)
-		}
+	v1Req := append([]byte{1}, make([]byte, 16)...)
+	v1Resp := append([]byte{2}, directProof(b.peers[testGW1IP].shared, testClientIP, testGW1IP, lanPkt.pkt[5:21])...)
+	b.receive(v1Req, lanEP)
+	b.receive(v1Resp, lanEP)
+	if len(capBind.drain()) != 0 || b.proved(testGW1IP, now) {
+		t.Fatal("legacy probe v1 packet was not ignored")
 	}
 
-	// Probe v1 from a non-configured address must be ignored.
-	lanShared := b.peers[testGW1IP].shared
-	v1Reply := buildProbeV1Reply(lanShared, testClientIP, testGW1IP, lanPkt.pkt[1:17])
-	b.receive(v1Reply, strangerEP)
-	if b.proved(testGW1IP, now) {
-		t.Fatal("probe v1 reply accepted from non-configured endpoint")
-	}
-
-	// Probe v1 reply from configured LAN endpoint proves LAN peer and locks configuredVer to v1 while alive.
-	b.receive(v1Reply, lanEP)
-	if !b.proved(testGW1IP, now) {
-		t.Fatal("legacy v1 LAN peer failed to prove")
-	}
-
-	// WAN IPv4 and IPv6 reply with Probe v2.
+	// Probe v2 replies prove LAN, WAN IPv4, and WAN IPv6 peers.
 	v4Pkt := findProbe(sent, wanV4EP.DstToString())
 	v6Pkt := findProbe(sent, wanV6EP.DstToString())
+	b.receive(buildProbeV2Reply(b.peers[testGW1IP].shared, testClientIP, testGW1IP, lanPkt.pkt[5:21]), lanEP)
 	b.receive(buildProbeV2Reply(b.peers[testGW2IP].shared, testClientIP, testGW2IP, v4Pkt.pkt[5:21]), wanV4EP)
 	b.receive(buildProbeV2Reply(b.peers[0x0a4d0005].shared, testClientIP, 0x0a4d0005, v6Pkt.pkt[5:21]), wanV6EP)
-	if !b.proved(testGW2IP, now) || !b.proved(0x0a4d0005, now) {
-		t.Fatal("WAN IPv4/IPv6 peers failed to prove via Probe v2")
-	}
-
-	// Tick 3 (all alive): LAN peer remembers v1 (17B), WAN peers send v2 (37B).
-	now += 2 * time.Second
-	b.tick(now)
-	sent = capBind.drain()
-	lanPkt3 := findProbe(sent, lanEP.DstToString())
-	if lanPkt3 == nil || len(lanPkt3.pkt) != probeV1Len || lanPkt3.pkt[0] != probeV1ReqKind {
-		t.Fatalf("alive v1 LAN peer should keep sending v1, got %+v", lanPkt3)
-	}
-	for _, dst := range []string{wanV4EP.DstToString(), wanV6EP.DstToString()} {
-		p := findProbe(sent, dst)
-		if p == nil || len(p.pkt) != probeV2ReqLen || p.pkt[0] != probeV2ReqKind {
-			t.Fatalf("alive WAN peer %s should keep sending v2, got %+v", dst, p)
-		}
+	if !b.proved(testGW1IP, now) || !b.proved(testGW2IP, now) || !b.proved(0x0a4d0005, now) {
+		t.Fatal("peers failed to prove via Probe v2")
 	}
 }
 
@@ -654,7 +626,7 @@ func TestReplayBurstDoesNotClobberInFlightCandidateRoam(t *testing.T) {
 
 	ep := func(s string) conn.Endpoint {
 		t.Helper()
-		parsed, err := b.ParseEndpoint(s)
+		parsed, err := b.Bind.ParseEndpoint(s)
 		requireOK(t, err)
 		return parsed
 	}
@@ -713,9 +685,9 @@ func TestReplayBurstDoesNotClobberInFlightCandidateRoam(t *testing.T) {
 
 func TestEndpointKeyCanonicalizesIpv4MappedIpv6(t *testing.T) {
 	b := &relayBind{Bind: conn.NewStdNetBind()}
-	mapped, err := b.ParseEndpoint("[::ffff:203.0.113.10]:41000")
+	mapped, err := b.Bind.ParseEndpoint("[::ffff:203.0.113.10]:41000")
 	requireOK(t, err)
-	plain, err := b.ParseEndpoint("203.0.113.10:41000")
+	plain, err := b.Bind.ParseEndpoint("203.0.113.10:41000")
 	requireOK(t, err)
 	if got := endpointKey(mapped); got != "203.0.113.10:41000" {
 		t.Fatalf("expected canonical 203.0.113.10:41000, got %q", got)
@@ -764,7 +736,7 @@ func TestMatchWireGuardPeerRoamedGraceWindow(t *testing.T) {
 
 	ep := func(s string) conn.Endpoint {
 		t.Helper()
-		parsed, err := b.ParseEndpoint(s)
+		parsed, err := b.Bind.ParseEndpoint(s)
 		requireOK(t, err)
 		return parsed
 	}
@@ -1282,7 +1254,12 @@ func TestRelayPendingInitReplayOrderingAndClearing(t *testing.T) {
 
 	ep := func(s string) conn.Endpoint {
 		t.Helper()
-		parsed, err := b.ParseEndpoint(s)
+		if strings.HasPrefix(s, "e2ee/") {
+			parsed, err := b.ParseEndpoint(s)
+			requireOK(t, err)
+			return parsed
+		}
+		parsed, err := b.Bind.ParseEndpoint(s)
 		requireOK(t, err)
 		return parsed
 	}
@@ -1486,7 +1463,7 @@ func TestRelayReplayAndDuplicateLogLevels(t *testing.T) {
 	relayKey := bytes.Repeat([]byte{0x77}, 32)
 	localSK, _ := keys(t)
 	_, peerPK := keys(t)
-	serverEP, err := b.ParseEndpoint("198.51.100.1:51821")
+	serverEP, err := b.Bind.ParseEndpoint("198.51.100.1:51821")
 	requireOK(t, err)
 	spec := fmt.Sprintf("%s %x\n10.77.0.3 - %s", serverEP.DstToString(), relayKey, peerPK)
 	cfg := fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK)
