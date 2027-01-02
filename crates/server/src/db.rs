@@ -381,6 +381,7 @@ pub struct RegTokenRow {
 }
 
 /// Callback used to sign and persist an idempotent registration receipt inside the registration transaction.
+#[derive(Clone, Copy)]
 pub struct ReceiptSigner<'a> {
     /// SHA-256 hex digest of the canonical registration request.
     pub request_hash: &'a str,
@@ -1741,8 +1742,9 @@ impl Db {
         .transpose()
     }
 
-    /// Consumes a token and creates its device atomically, optionally recording a
-    /// signed idempotent receipt. Returns `None` if the token was already used or expired.
+    /// Consumes a token and creates its device atomically, recording a signed
+    /// idempotent receipt. Returns `None` if the token was already used,
+    /// expired, or its owner is disabled.
     ///
     /// # Errors
     /// [`DbError::Conflict`] if the key or address is taken.
@@ -1752,16 +1754,16 @@ impl Db {
         name: &str,
         public_key: &str,
         address: Ipv4Addr,
-        receipt: Option<ReceiptSigner<'_>>,
+        receipt: ReceiptSigner<'_>,
     ) -> DbResult<Option<i64>> {
         self.immediate_transaction(|tx| {
             let time = now();
             let token: Option<(i64, Option<String>)> = tx
                 .query_row(
                     "UPDATE reg_tokens SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL AND expires_at > ?1
-                     AND (NOT ?3 OR EXISTS (SELECT 1 FROM users WHERE id = user_id AND NOT disabled))
+                     AND EXISTS (SELECT 1 FROM users WHERE id = user_id AND NOT disabled)
                      RETURNING user_id, group_ids",
-                    params![time, token_id, receipt.is_some()],
+                    params![time, token_id],
                     |r| r.try_into(),
                 )
                 .optional()?;
@@ -1769,14 +1771,12 @@ impl Db {
             let group_ids = parse_group_ids(group_ids)?;
             let id = insert_device(tx, user, name, public_key, address, time)?;
             attach_device_groups(tx, user, id, group_ids.as_deref())?;
-            if let Some(receipt) = receipt {
-                let device = read_device(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-                tx.execute(
-                    "INSERT INTO reg_receipts (token_id, device_id, request_hash, reply) VALUES (?1, ?2, ?3, ?4)",
-                    params![token_id, id, receipt.request_hash, (receipt.sign)(&device)],
-                )?;
-                tx.execute("UPDATE reg_tokens SET secret = X'' WHERE id = ?1", [token_id])?;
-            }
+            let device = read_device(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            tx.execute(
+                "INSERT INTO reg_receipts (token_id, device_id, request_hash, reply) VALUES (?1, ?2, ?3, ?4)",
+                params![token_id, id, receipt.request_hash, (receipt.sign)(&device)],
+            )?;
+            tx.execute("UPDATE reg_tokens SET secret = X'' WHERE id = ?1", [token_id])?;
             Ok(Some(id))
         })
     }
@@ -2547,9 +2547,10 @@ mod tests {
     fn registration_tokens_are_single_use() {
         let (db, u) = db_with_user();
         db.create_reg_token(&tok("abc", u.id, now() + 60)).unwrap();
-        let id = db.register_device("abc", "box", "key1", ip(2), None).unwrap();
+        let signer = |hash| ReceiptSigner { request_hash: hash, sign: &|_| "signed reply".into() };
+        let id = db.register_device("abc", "box", "key1", ip(2), signer("h1")).unwrap();
         assert!(id.is_some());
-        assert_eq!(db.register_device("abc", "box", "key2", ip(3), None).unwrap(), None);
+        assert_eq!(db.register_device("abc", "box", "key2", ip(3), signer("h2")).unwrap(), None);
         let d = db.device(id.unwrap()).unwrap().unwrap();
         assert_eq!((d.address, d.user_id), (ip(2), u.id));
     }
@@ -2558,7 +2559,8 @@ mod tests {
     fn expired_tokens_are_rejected() {
         let (db, u) = db_with_user();
         db.create_reg_token(&tok("old", u.id, now() - 1)).unwrap();
-        assert_eq!(db.register_device("old", "x", "k", ip(2), None).unwrap(), None);
+        let signer = ReceiptSigner { request_hash: "h", sign: &|_| "signed reply".into() };
+        assert_eq!(db.register_device("old", "x", "k", ip(2), signer).unwrap(), None);
     }
 
     #[test]
@@ -2566,7 +2568,7 @@ mod tests {
         let (db, user) = db_with_user();
         db.create_reg_token(&tok("receipt", user.id, now() + 60)).unwrap();
         let signer = ReceiptSigner { request_hash: "hash", sign: &|_| "signed reply".into() };
-        let id = db.register_device("receipt", "phone", "key", ip(2), Some(signer)).unwrap().unwrap();
+        let id = db.register_device("receipt", "phone", "key", ip(2), signer).unwrap().unwrap();
         assert_eq!(db.registration_receipt("receipt", "hash").unwrap(), Some((id, "signed reply".into())));
         db.update_user(user.id, None, Some(true)).unwrap();
         assert_eq!(db.registration_receipt("receipt", "hash").unwrap(), None);

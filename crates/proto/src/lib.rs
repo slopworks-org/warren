@@ -709,10 +709,10 @@ mod tests {
         let mut partial = cfg.to_kv();
         partial.push("relay_secret", codec::hex_encode(&[0; 32]));
         assert_eq!(AgentConfig::from_kv(&partial), Err(Error::MissingField("relay_port")));
-        let mut legacy = encrypted.to_kv();
-        legacy.push("hub_ip", "10.77.0.6");
-        legacy.push("lan_peer_v2", format!("{} 192.168.1.10:41000 10.77.0.6/32 10", codec::encode_key(&[8; 32])));
-        assert_eq!(AgentConfig::from_kv(&legacy).unwrap(), encrypted);
+        let mut with_unknown = encrypted.to_kv();
+        with_unknown.push("unknown_field", "ignored");
+        with_unknown.push("future_option", "value");
+        assert_eq!(AgentConfig::from_kv(&with_unknown).unwrap(), encrypted);
         let with_update = AgentConfig { update: "0.2.0".into(), ..cfg.clone() };
         assert_eq!(AgentConfig::from_kv(&with_update.to_kv()).unwrap(), with_update);
         let numbered = AgentConfig { update_generation: Some("epoch:1".into()), ..with_update };
@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_subnet_fields_preserve_legacy_wire_format_and_hash() {
+    fn empty_optional_fields_emit_minimal_wire_format_and_stable_hash() {
         let cfg = AgentConfig {
             version: 0,
             device_id: 2,
@@ -949,10 +949,17 @@ mod tests {
     }
 
     #[test]
-    fn exit_nodes_roundtrip_validation_and_legacy_hash_stability() {
+    fn exit_nodes_roundtrip_validation_and_hash_stability() {
         assert_eq!(DEFAULT_EXIT_DNS, [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]);
 
         let base = test_base_config();
+        let empty_encoded = base.to_kv().encode();
+        assert!(
+            !empty_encoded.contains("exit_self")
+                && !empty_encoded.contains("e2ee_exit")
+                && !empty_encoded.contains("exit_dns")
+        );
+        assert_eq!(fnv64(empty_encoded.as_bytes()), fnv64(test_base_config().to_kv().encode().as_bytes()));
         let peer_a = peer(2, &["10.77.0.10/32"], 0);
         let peer_b = peer(3, &["10.77.0.11/32"], 0);
         let full = AgentConfig {

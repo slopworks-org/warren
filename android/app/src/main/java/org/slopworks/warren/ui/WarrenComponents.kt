@@ -220,7 +220,6 @@ internal fun ErrorMessage(error: WarrenError, modifier: Modifier = Modifier) {
         WarrenError.EXPIRED_CODE -> R.string.warren_ui_error_expired_code
         WarrenError.ENROLLMENT_FAILED -> R.string.warren_ui_error_enrollment_failed
         WarrenError.SERVER_UNREACHABLE -> R.string.warren_ui_error_server_unreachable
-        WarrenError.SERVER_UPGRADE -> R.string.warren_ui_error_server_upgrade
         WarrenError.VPN_DENIED -> R.string.warren_ui_error_vpn_denied
         WarrenError.VPN_FAILED -> R.string.warren_ui_error_vpn_failed
         WarrenError.TILE_FAILED -> R.string.warren_ui_error_tile_failed

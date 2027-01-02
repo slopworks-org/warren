@@ -71,7 +71,7 @@ fn poll(
     let consent = generation.map_or_else(String::new, |g| format!("&update_generation={}", percent_encode(g)));
     let advertise_exit = u8::from(cfg!(target_os = "linux") && exit_node);
     let path = format!(
-        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&wan=1&subnets=1&gateway={}&dns=1&exit_nodes=1&exit_node={advertise_exit}{}",
+        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&session={}&direct_port={}&gateway={}&exit_node={advertise_exit}{}",
         saved.tunnel.version,
         warren_proto::VERSION,
         percent_encode(&os_tag()),
@@ -740,9 +740,13 @@ mod tests {
                 let mut lines = BufReader::new(&socket).lines().map(std::result::Result::unwrap);
                 let first = lines.next().unwrap();
                 assert!(
-                    first.contains("&e2ee=1&session=")
-                        && first.contains("&wan=1")
-                        && first.contains("&subnets=1&gateway=0&dns=1&exit_nodes=1&exit_node=0")
+                    first.contains("&session=")
+                        && first.contains("&gateway=0&exit_node=0")
+                        && !first.contains("e2ee=")
+                        && !first.contains("wan=")
+                        && !first.contains("subnets=")
+                        && !first.contains("dns=")
+                        && !first.contains("exit_nodes=")
                 );
                 while !lines.next().unwrap().is_empty() {}
                 write!(socket, "HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();

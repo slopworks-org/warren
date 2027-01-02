@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use warren_proto::register::RegToken;
 use warren_server::agent_api::control_router;
 use warren_server::api;
-use warren_server::db::Db;
+use warren_server::db::{Db, ReceiptSigner};
 
 async fn route_peer_names(control: &Router, host: u16) -> Vec<String> {
     poll(control, host, &format!("{E2EE_POLL}&route_pages=true"), StatusCode::OK)
@@ -160,7 +160,9 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
     let (s, tok_iso) = alice_api.post("/devices/tokens", Some(json!({ "name": "Isolated", "group_ids": [] }))).await;
     assert_eq!(s, StatusCode::OK);
     let parsed_iso = RegToken::parse(tok_iso["token"].as_str().unwrap()).unwrap();
-    let iso_id = state.db.register_device(&parsed_iso.id_hex(), "Isolated", "iso-key", ip(49), None).unwrap().unwrap();
+    let iso_receipt = ReceiptSigner { request_hash: "iso-hash", sign: &|_| String::new() };
+    let iso_id =
+        state.db.register_device(&parsed_iso.id_hex(), "Isolated", "iso-key", ip(49), iso_receipt).unwrap().unwrap();
     state.rebuild().unwrap();
     assert_eq!(state.snapshot().device_groups.get(&iso_id), None);
 
@@ -168,7 +170,9 @@ async fn group_assignment_tokens_and_cross_user_isolation() {
         alice_api.post("/devices/tokens", Some(json!({ "name": "AgentC", "group_ids": [group_ac] }))).await;
     assert_eq!(s, StatusCode::OK);
     let parsed = RegToken::parse(tok_resp["token"].as_str().unwrap()).unwrap();
-    let agent_id = state.db.register_device(&parsed.id_hex(), "AgentC", "agent-key", ip(50), None).unwrap().unwrap();
+    let agent_receipt = ReceiptSigner { request_hash: "agent-hash", sign: &|_| String::new() };
+    let agent_id =
+        state.db.register_device(&parsed.id_hex(), "AgentC", "agent-key", ip(50), agent_receipt).unwrap().unwrap();
     state.rebuild().unwrap();
     assert_eq!(state.snapshot().device_groups.get(&agent_id), Some(&vec![group_ac]));
 

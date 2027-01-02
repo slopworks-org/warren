@@ -463,7 +463,6 @@ class WarrenModel(private val application: Application) : AndroidViewModel(appli
             enrollmentFailed(when (e.failure) {
                 AgentFailure.TOKEN -> WarrenError.EXPIRED_CODE
                 AgentFailure.NETWORK -> WarrenError.SERVER_UNREACHABLE
-                AgentFailure.SERVER_UPGRADE -> WarrenError.SERVER_UPGRADE
                 else -> WarrenError.ENROLLMENT_FAILED
             })
         } catch (_: Exception) {

@@ -160,11 +160,8 @@ async fn dispatch_http(state: Arc<AppState>, peer: SocketAddr, req: Request<Inco
             .cloned()
             .map_or_else(pages::not_found, |k| Response::new(Body::from(k)));
     }
-    if path == warren_proto::REGISTER_PATH {
-        return crate::agent_api::register(state, peer.ip(), req, false).await;
-    }
-    if path == "/agent/v1/register-resumable" && req.method() == http::Method::POST {
-        return crate::agent_api::register(state, peer.ip(), req, true).await;
+    if path == warren_proto::REGISTER_PATH && req.method() == http::Method::POST {
+        return crate::agent_api::register(state, peer.ip(), req).await;
     }
     match request_host(&req) {
         Some(host) if state.certs.is_known(&host) => {

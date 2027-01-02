@@ -20,12 +20,20 @@ existing `wrt_` token. Keep it out of logs and telemetry.
    from `server` on **TCP 80**. The HTTPS port identifies the admin site.
    Use the ordered `key=value` lines from [`warren up`](../crates/agent/src/up.rs),
    including `token_id`, `pubkey`, and a fresh `nonce`. Report `os=android`
-   or an Android platform variant. Sign the request using `sign_request`.
+   or an Android platform variant. Sign the request using `sign_request`
+   with the canonical domain label `warren-register-request-v1\n`.
    Send the public token ID and HMAC. Keep the token secret local.
-3. On HTTP 200, verify the reply HMAC with `verify_reply` using the same
-   nonce before applying the returned `AgentConfig`. HTTP 403 with
-   `invalid, used or expired token` means the app should offer a rescan with
-   a fresh code. A successful registration consumes the code.
+3. Registration is always resumable. On HTTP 200 (`Cache-Control: no-store`),
+   verify the reply HMAC with `verify_reply` (domain label
+   `warren-register-reply-v1\n`) using the same nonce before applying the
+   returned `AgentConfig`. A successful registration consumes the token,
+   clears its stored secret, and persists the signed receipt bound to the
+   exact request hash. If the response is lost before the client saves the
+   profile, re-submitting the exact same signed request body while the token
+   is unexpired and both device and owner remain active returns the stored
+   signed receipt; any altered request or different nonce/key receives HTTP
+   403 (`invalid, used or expired token`), meaning the app should offer a
+   rescan with a fresh code.
 4. Configure WireGuard from the authenticated reply. Fetch configuration
    over the tunnel with `GET /agent/v1/config` at the returned `control`
    address and port (default TCP 7180). Use the UDP peer endpoint in the
