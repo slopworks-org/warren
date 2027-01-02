@@ -8,13 +8,16 @@ import (
 )
 
 const (
-	probePort        = 51821
-	probeUDP         = 8 + 17
-	probeSize        = 40 + probeUDP
-	probeTTL         = 8 * time.Second
-	probeInterval    = 2 * time.Second
-	peerDiscoveryTTL = 20 * time.Second
-	peerActiveTTL    = 30 * time.Second
+	probePort              = 51821
+	probeUDP               = 8 + 17
+	probeSize              = 40 + probeUDP
+	probeTTL               = 8 * time.Second
+	probeInterval          = 2 * time.Second
+	peerDiscoveryTTL       = 20 * time.Second
+	peerActiveTTL          = 30 * time.Second
+	screenOffProbeInterval = 10 * time.Second
+	screenOffProbeTTL      = 25 * time.Second
+	screenOffPeerActiveTTL = 10 * time.Second
 )
 
 var probePrefix = []byte{0xfd, 0x77, 0x61, 0x72, 0x72, 0x65, 0x6e, 0, 0, 0, 0, 0}
@@ -45,10 +48,22 @@ func (p *probe) challenge(now time.Duration) [16]byte {
 	return p.nonce
 }
 
-func (p *probe) response(now time.Duration, nonce []byte) {
+func (p *probe) responseWithTTL(now, ttl time.Duration, nonce []byte) bool {
 	if now < p.pendingUntil && slices.Equal(nonce, p.nonce[:]) {
-		p.provedUntil = now + probeTTL
+		p.provedUntil = now + ttl
 		p.pendingUntil = 0
+		return true
+	}
+	return false
+}
+
+func (p *probe) response(now time.Duration, nonce []byte) bool {
+	return p.responseWithTTL(now, probeTTL, nonce)
+}
+
+func (p *probe) clampProvedUntil(max time.Duration) {
+	if p.provedUntil > max {
+		p.provedUntil = max
 	}
 }
 

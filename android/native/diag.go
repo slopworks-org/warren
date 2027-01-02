@@ -156,7 +156,7 @@ type engineMetrics struct {
 	dnsOk, dnsNxdomain, dnsServfail, dnsTimeout atomic.Uint64
 	dnsSemDrop, dnsBreakerOpen, dnsTruncated   atomic.Uint64
 
-	rlHubQueue, rlLanQueue, rlRelayAuth, rlRelayReplay, rlRelaySend, rlDirectSend, rlTunTxErr, rlDnsSemDrop rateLimiter
+	rlHubQueue, rlLanQueue, rlRelayAuth, rlRelayReplay, rlRelayDup, rlRelaySend, rlDirectSend, rlTunTxErr, rlDnsSemDrop rateLimiter
 }
 
 func formatIPv4(ip uint32) string {
