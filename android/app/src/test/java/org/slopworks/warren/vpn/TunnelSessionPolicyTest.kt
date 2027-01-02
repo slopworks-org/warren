@@ -278,4 +278,128 @@ class TunnelSessionPolicyTest {
             wifiSpec,
         )
     }
+
+    private fun configWithPeers(
+        lan: List<Peer> = emptyList(),
+        relayPeers: List<EncryptedPeer> = emptyList(),
+    ) = AgentConfig(
+        "", 42u, 7u, "Pixel", Prefix.parse("10.77.0.2/16"), Endpoint("10.77.0.1", 7180),
+        Peer(hubPubKeyHex, Endpoint("hub.example", 51820), listOf(Prefix.parse("10.77.0.0/16")), 25),
+        lan, null, null,
+        RelayConfig(51821, "d".repeat(64), relayPeers, emptyList()),
+    )
+
+    @Test
+    fun selectPeerPollUsesNoLanOnWifiWithoutSameLanPeers() {
+        val wifiLan = listOf(Prefix.parse("192.168.1.2/24"))
+        assertEquals(PeerPoll.NO_LAN, selectPeerPoll(null, wifiLan))
+        assertEquals(PeerPoll.NO_LAN, selectPeerPoll(bootstrapProfile().config, wifiLan))
+        assertEquals(PeerPoll.NO_LAN, selectPeerPoll(configWithPeers(), wifiLan))
+        assertEquals(
+            PeerPoll.NO_LAN,
+            selectPeerPoll(
+                configWithPeers(
+                    relayPeers = listOf(
+                        EncryptedPeer("1".repeat(64), Ipv4.parse("10.77.0.3"), null, 15),
+                        EncryptedPeer("2".repeat(64), Ipv4.parse("10.77.0.4"), Endpoint("203.0.113.10", 51820), 15),
+                        EncryptedPeer("3".repeat(64), Ipv4.parse("10.77.0.5"), Endpoint("2001:db8::10", 51820), 15),
+                        EncryptedPeer("4".repeat(64), Ipv4.parse("10.77.0.6"), Endpoint("10.0.0.20", 51820), 15),
+                        EncryptedPeer("5".repeat(64), Ipv4.parse("10.77.0.7"), Endpoint("192.168.1.2", 51820), 15),
+                    ),
+                ),
+                wifiLan,
+            ),
+        )
+        assertEquals(
+            PeerPoll.NO_LAN,
+            selectPeerPoll(
+                configWithPeers(
+                    lan = listOf(
+                        Peer("6".repeat(64), Endpoint("192.168.1.2", 51820), listOf(Prefix.parse("10.77.0.8/32")), 15),
+                    ),
+                ),
+                wifiLan,
+            ),
+        )
+    }
+
+    @Test
+    fun selectPeerPollUsesNoLanOnCellularEvenWithPrivateLanPeers() {
+        val cfg = configWithPeers(
+            lan = listOf(
+                Peer("1".repeat(64), Endpoint("192.168.1.20", 51820), listOf(Prefix.parse("10.77.0.3/32")), 15),
+            ),
+            relayPeers = listOf(
+                EncryptedPeer("2".repeat(64), Ipv4.parse("10.77.0.4"), Endpoint("192.168.1.21", 51820), 15),
+            ),
+        )
+        assertEquals(PeerPoll.NO_LAN, selectPeerPoll(cfg, emptyList()))
+    }
+
+    @Test
+    fun selectPeerPollUsesLanOnWifiForLegacyAndRelaySameLanPeers() {
+        val wifiLan = listOf(Prefix.parse("192.168.1.2/24"))
+        val legacyCfg = configWithPeers(
+            lan = listOf(
+                Peer("1".repeat(64), Endpoint("192.168.1.20", 51820), listOf(Prefix.parse("10.77.0.3/32")), 15),
+            ),
+        )
+        assertEquals(PeerPoll.LAN, selectPeerPoll(legacyCfg, wifiLan))
+
+        val relayCfg = configWithPeers(
+            relayPeers = listOf(
+                EncryptedPeer("2".repeat(64), Ipv4.parse("10.77.0.4"), Endpoint("203.0.113.10", 51820), 15),
+                EncryptedPeer("3".repeat(64), Ipv4.parse("10.77.0.5"), Endpoint("10.0.0.20", 51820), 15),
+                EncryptedPeer("4".repeat(64), Ipv4.parse("10.77.0.6"), Endpoint("192.168.1.25", 51820), 15),
+            ),
+        )
+        assertEquals(PeerPoll.LAN, selectPeerPoll(relayCfg, wifiLan))
+    }
+
+    @Test
+    fun peerPollLanTimingAndLeaseBounds() {
+        assertEquals(20, PeerPoll.LAN.waitSeconds)
+        assertEquals(10, PeerPoll.LAN.readMarginSecs)
+
+        val sec = 1_000_000_000L
+        val start = 100L * sec
+        assertEquals(start + 60L * sec, PeerPoll.LAN.renewedDeadline(start, start + 59L * sec))
+        assertNull(PeerPoll.LAN.renewedDeadline(start, start + 60L * sec))
+        assertNull(PeerPoll.LAN.renewedDeadline(start, start + 61L * sec))
+
+        val now = 100L * sec
+        assertEquals(20, PeerPoll.LAN.waitWithinLease(now, now + 30L * sec))
+        assertEquals(0, PeerPoll.LAN.waitWithinLease(now, now + 30L * sec - 1L))
+    }
+
+    @Test
+    fun peerPollTransitionsCapAndExpireDeadlinesSafely() {
+        val sec = 1_000_000_000L
+        val start = 10L * sec
+
+        // NO_LAN -> LAN after normal 40s and 52s polls caps remaining lease to 60s.
+        for (elapsed in listOf(40L, 52L)) {
+            val now = start + elapsed * sec
+            val renewed = checkNotNull(PeerPoll.NO_LAN.renewedDeadline(start, now))
+            val effective = PeerPoll.LAN.capDeadline(renewed, now)
+            assertEquals(now + 60L * sec, effective)
+            assertEquals(20, PeerPoll.LAN.waitWithinLease(now, effective))
+        }
+
+        // NO_LAN -> LAN after a 95s suspended poll (25s left) never extends past renewed deadline.
+        val suspendedNow = start + 95L * sec
+        val suspendedRenewed = checkNotNull(PeerPoll.NO_LAN.renewedDeadline(start, suspendedNow))
+        val suspendedEffective = PeerPoll.LAN.capDeadline(suspendedRenewed, suspendedNow)
+        assertEquals(suspendedRenewed, suspendedEffective)
+        assertEquals(25L * sec, suspendedEffective - suspendedNow)
+        assertEquals(0, PeerPoll.LAN.waitWithinLease(suspendedNow, suspendedEffective))
+
+        // LAN -> NO_LAN after a 22s poll (38s left) keeps 38s remaining and polls immediately.
+        val lanNow = start + 22L * sec
+        val lanRenewed = checkNotNull(PeerPoll.LAN.renewedDeadline(start, lanNow))
+        val noLanEffective = PeerPoll.NO_LAN.capDeadline(lanRenewed, lanNow)
+        assertEquals(lanRenewed, noLanEffective)
+        assertEquals(38L * sec, noLanEffective - lanNow)
+        assertEquals(0, PeerPoll.NO_LAN.waitWithinLease(lanNow, noLanEffective))
+    }
 }

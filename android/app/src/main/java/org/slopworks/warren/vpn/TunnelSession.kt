@@ -62,18 +62,37 @@ internal enum class PeerPoll(
     private val leaseSeconds: Int,
     val readMarginSecs: Int,
 ) {
-    LAN(waitSeconds = 5, leaseSeconds = 12, readMarginSecs = 5),
+    LAN(waitSeconds = 20, leaseSeconds = 60, readMarginSecs = 10),
     NO_LAN(waitSeconds = 50, leaseSeconds = 120, readMarginSecs = 10);
+
+    private val leaseNanos: Long get() = leaseSeconds * 1_000_000_000L
 
     // Both 200 and 304 renew the lease. Bound it to the request so a reply
     // delivered after suspend cannot revive a stale authorization.
     fun renewedDeadline(startNanos: Long, receivedNanos: Long): Long? =
-        (startNanos + leaseSeconds * 1_000_000_000L).takeIf { receivedNanos < it }
+        (startNanos + leaseNanos).takeIf { receivedNanos < it }
+
+    // Cap an existing deadline to this mode's lease when switching to a
+    // shorter-lease mode (e.g. NO_LAN -> LAN), without extending past the
+    // original request-bounded renewal.
+    fun capDeadline(deadlineNanos: Long, nowNanos: Long): Long =
+        minOf(deadlineNanos, nowNanos + leaseNanos)
 
     // Half a lease covers a normal poll and its network overhead. After a
     // longer scheduling delay, ask for confirmation immediately.
     fun waitWithinLease(now: Long, deadline: Long): Int =
-        if (deadline - now >= leaseSeconds * 1_000_000_000L / 2) waitSeconds else 0
+        if (deadline - now >= leaseNanos / 2) waitSeconds else 0
+}
+
+internal fun selectPeerPoll(config: AgentConfig?, underlayLan: List<Prefix>): PeerPoll {
+    if (underlayLan.isEmpty() || config == null) return PeerPoll.NO_LAN
+    if (config.eligibleLan(underlayLan).isNotEmpty()) return PeerPoll.LAN
+    val hasRelayLanPeer = config.relay?.peers.orEmpty().any { peer ->
+        val direct = peer.direct ?: return@any false
+        val ipv4 = runCatching { Ipv4.parse(direct.host) }.getOrNull() ?: return@any false
+        ipv4.isPrivate && underlayLan.any { it.contains(ipv4) && it.ip != ipv4 }
+    }
+    return if (hasRelayLanPeer) PeerPoll.LAN else PeerPoll.NO_LAN
 }
 
 internal const val DEFAULT_TUNNEL_MTU = 1376
@@ -671,12 +690,12 @@ internal class TunnelSession(
                             var first = true
                             var failures = 0
                             var transientSetupRetries = 0
-                            val poll = if (underlay.lan.isEmpty()) PeerPoll.NO_LAN else PeerPoll.LAN
                             while (currentCoroutineContext().isActive) {
+                                val requestPoll = selectPeerPoll(profile.config, underlay.lan)
                                 val before = SystemClock.elapsedRealtime()
                                 val requestNanos = SystemClock.elapsedRealtimeNanos()
-                                val wait = if (first || failures > 0) 0 else poll.waitWithinLease(requestNanos, lanDeadline)
-                                val readMargin = if (wait == 0) 10 else poll.readMarginSecs
+                                val wait = if (first || failures > 0) 0 else requestPoll.waitWithinLease(requestNanos, lanDeadline)
+                                val readMargin = if (wait == 0) 10 else requestPoll.readMarginSecs
                                 val (updated, nextDeadline) = try {
                                     val reply = AgentClient.poll(profile.config, wait, underlay.lan, port,
                                         relaySession, readMarginSecs = readMargin, onForbidden = {
@@ -685,13 +704,16 @@ internal class TunnelSession(
                                         })
                                     val elapsedMs = SystemClock.elapsedRealtime() - before
                                     val nowNanos = SystemClock.elapsedRealtimeNanos()
-                                    val renewed = poll.renewedDeadline(requestNanos, nowNanos)
+                                    val renewed = requestPoll.renewedDeadline(requestNanos, nowNanos)
                                         ?: run { lanDeadline = 0L; throw IOException("Control reply exceeded lease") }
+                                    val nextPoll = selectPeerPoll(reply ?: profile.config, underlay.lan)
+                                    val effectiveDeadline = nextPoll.capDeadline(renewed, nowNanos)
                                     DiagnosticsLog.d("Tunnel") {
-                                        "poll ok updated=${updatedLabel(reply)} wait=$wait elapsedMs=$elapsedMs " +
-                                            "leaseMs=${(renewed - nowNanos) / 1_000_000L}"
+                                        "poll ok poll=${if (requestPoll == nextPoll) "$nextPoll" else "$requestPoll->$nextPoll"} " +
+                                            "updated=${updatedLabel(reply)} wait=$wait elapsedMs=$elapsedMs " +
+                                            "leaseMs=${(effectiveDeadline - nowNanos) / 1_000_000L}"
                                     }
-                                    reply to renewed
+                                    reply to effectiveDeadline
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: IOException) {
