@@ -1,5 +1,12 @@
 package org.slopworks.warren.vpn
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -213,5 +220,41 @@ class TunnelControlStateTest {
         assertFalse(control.isCurrentDesired(gen2))
         assertTrue(control.finishStopIfCurrent(disconnectGen!!, failed = true))
         assertEquals(VpnStatus(Phase.OFF, failed = true), control.status.value)
+    }
+
+    @Test
+    fun hasObserversTracksStatusCollectorsWithoutDuplicateEmissions() = runBlocking {
+        val control = TunnelControlState()
+        val emissions = Channel<Boolean>(Channel.UNLIMITED)
+        val observerJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            control.hasObservers.collect { emissions.send(it) }
+        }
+
+        // Starts false.
+        assertFalse(withTimeout(2_000) { emissions.receive() })
+
+        // First subscriber flips false -> true.
+        val collector1 = launch(start = CoroutineStart.UNDISPATCHED) {
+            control.status.collect {}
+        }
+        assertTrue(withTimeout(2_000) { emissions.receive() })
+
+        // Second subscriber keeps true without duplicate emission.
+        val collector2 = launch(start = CoroutineStart.UNDISPATCHED) {
+            control.status.collect {}
+        }
+        repeat(3) { yield() }
+        assertTrue(emissions.tryReceive().isFailure)
+
+        // Cancelling one of two keeps true without duplicate emission.
+        collector1.cancelAndJoin()
+        repeat(3) { yield() }
+        assertTrue(emissions.tryReceive().isFailure)
+
+        // Cancelling the last subscriber flips true -> false.
+        collector2.cancelAndJoin()
+        assertFalse(withTimeout(2_000) { emissions.receive() })
+
+        observerJob.cancelAndJoin()
     }
 }

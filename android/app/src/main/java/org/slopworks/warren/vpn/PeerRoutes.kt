@@ -177,9 +177,13 @@ internal class RoutePublication(
     private val underlayLan: List<Prefix>? = null,
 ) {
     private var snapshot: PeerRoutes? = null
+    private var lastPublishedProven: Set<String>? = null
     val ready get() = snapshot != null
 
-    fun clear() { snapshot = null }
+    fun clear() {
+        snapshot = null
+        lastPublishedProven = null
+    }
 
     fun update(
         config: AgentConfig,
@@ -211,23 +215,25 @@ internal class RoutePublication(
                 exitNodeState,
                 underlayLan,
             )
+            lastPublishedProven = null
             tick()
         }
     }
 
     fun tick() {
-        snapshot?.let {
-            val currentProven = proven()
-            publish(
-                VpnStatus(
-                    Phase.CONNECTED,
-                    it.paths(currentProven, wifi),
-                    it.externalPaths(currentProven, wifi),
-                    it.dns,
-                    exitNodes = it.exitNodes,
-                    exitNodeState = it.exitNodeState,
-                ),
-            )
-        }
+        val current = snapshot ?: return
+        val currentProven = proven()
+        if (currentProven == lastPublishedProven) return
+        publish(
+            VpnStatus(
+                Phase.CONNECTED,
+                current.paths(currentProven, wifi),
+                current.externalPaths(currentProven, wifi),
+                current.dns,
+                exitNodes = current.exitNodes,
+                exitNodeState = current.exitNodeState,
+            ),
+        )
+        lastPublishedProven = currentProven.toSet()
     }
 }
