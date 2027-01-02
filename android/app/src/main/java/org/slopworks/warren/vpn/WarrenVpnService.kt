@@ -7,9 +7,12 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.VpnService
+import android.os.PowerManager
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -219,6 +223,44 @@ internal suspend fun <N : Any> runUnderlayTunnel(
     }
 }
 
+internal const val DIAG_INTERACTIVE_TICK_MS = 1_000L
+internal const val DIAG_INTERACTIVE_TELEMETRY_EVERY_TICKS = 5
+internal const val DIAG_SCREEN_OFF_TICK_MS = 30_000L
+
+internal suspend fun runDiagnosticsTicker(
+    enabled: Flow<Boolean>,
+    interactive: Flow<Boolean>,
+    drainNativeLogs: () -> Unit,
+    recordTelemetrySnapshot: () -> Unit,
+    wait: suspend (Long) -> Unit = { delay(it) },
+) {
+    combine(
+        enabled.distinctUntilChanged(),
+        interactive.distinctUntilChanged(),
+    ) { isEnabled, isInteractive ->
+        if (isEnabled) isInteractive else null
+    }.distinctUntilChanged().collectLatest { isInteractive ->
+        if (isInteractive == null) return@collectLatest
+        if (isInteractive) {
+            var ticks = 0
+            while (true) {
+                wait(DIAG_INTERACTIVE_TICK_MS)
+                ticks++
+                if (ticks % DIAG_INTERACTIVE_TELEMETRY_EVERY_TICKS == 0) {
+                    recordTelemetrySnapshot()
+                } else {
+                    drainNativeLogs()
+                }
+            }
+        } else {
+            while (true) {
+                wait(DIAG_SCREEN_OFF_TICK_MS)
+                recordTelemetrySnapshot()
+            }
+        }
+    }
+}
+
 internal class WarrenVpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var store: ProfileStore
@@ -326,62 +368,88 @@ internal class WarrenVpnService : VpnService() {
 
     private suspend fun runTunnel(current: Int, open: PendingIntent) {
         try {
-            coroutineScope {
-                val diagJob = launch(Dispatchers.IO) {
-                    DiagnosticsLog.state.map { it.enabled }.distinctUntilChanged().collectLatest { enabled ->
-                        if (!enabled) return@collectLatest
-                        var ticks = 0
-                        while (true) {
-                            delay(1000L)
-                            ticks++
-                            if (ticks % 5 == 0) {
+            val powerManager = getSystemService(PowerManager::class.java)
+            val isInteractive = MutableStateFlow(powerManager?.isInteractive ?: true)
+            val screenReceiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    val interactive = when (intent.action) {
+                        Intent.ACTION_SCREEN_ON -> true
+                        Intent.ACTION_SCREEN_OFF -> false
+                        else -> return
+                    }
+                    if (isInteractive.value != interactive) {
+                        DiagnosticsLog.d("VpnService") { "screen interactive=$interactive" }
+                        isInteractive.value = interactive
+                    }
+                }
+            }
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            ContextCompat.registerReceiver(
+                this@WarrenVpnService,
+                screenReceiver,
+                screenFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            try {
+                powerManager?.let { isInteractive.value = it.isInteractive }
+                coroutineScope {
+                    val diagJob = launch(Dispatchers.IO) {
+                        runDiagnosticsTicker(
+                            enabled = DiagnosticsLog.state.map { it.enabled },
+                            interactive = isInteractive,
+                            drainNativeLogs = DiagnosticsLog::drainNativeLogs,
+                            recordTelemetrySnapshot = {
                                 DiagnosticsLog.recordTelemetrySnapshot(this@WarrenVpnService, "periodic")
-                            } else {
-                                DiagnosticsLog.drainNativeLogs()
-                            }
+                            },
+                        )
+                    }
+                    try {
+                        val underlayDns = MutableStateFlow<List<InetAddress>>(emptyList())
+                        val healthy = HealthySessionTracker(HEALTHY_SESSION_RESET_NANOS)
+                        val publishStatus: (VpnStatus) -> Unit = { value ->
+                            healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
+                            control.publishIfCurrent(current, value)
                         }
+                        val session = TunnelSession(
+                            this@WarrenVpnService, store, open,
+                            ConnectionPrefs.acceptExternalRoutes.flow(this@WarrenVpnService),
+                            ConnectionPrefs.acceptDns.flow(this@WarrenVpnService),
+                            underlayDns,
+                            ConnectionPrefs.selectedExitNode.flow(this@WarrenVpnService),
+                            ConnectionPrefs.exitAllowLan.flow(this@WarrenVpnService),
+                            observePaths = control.hasObservers,
+                            isInteractive = isInteractive,
+                            publish = publishStatus,
+                        )
+                        runUnderlayTunnel(
+                            underlays = getSystemService(ConnectivityManager::class.java)
+                                .underlays { underlayDns.value = it },
+                            desired = { control.isCurrentDesired(current) },
+                            healthy = healthy,
+                            nowNanos = SystemClock::elapsedRealtimeNanos,
+                            createEndpoints = { HubEndpoints(it.network::getAllByName) },
+                            runSession = { network, endpoints -> session.run(network, endpoints) },
+                            onStatus = publishStatus,
+                            onNoActiveProfile = { disconnectIfCurrent(current, failed = false) },
+                            canRetry = {
+                                val consent = VpnService.prepare(this@WarrenVpnService) == null
+                                if (!consent) {
+                                    DiagnosticsLog.w("VpnService") { "retry aborted: VPN consent missing" }
+                                    disconnectIfCurrent(current, failed = true)
+                                }
+                                consent
+                            },
+                            wait = { delay(it) },
+                        )
+                    } finally {
+                        diagJob.cancel()
                     }
                 }
-                try {
-                    val underlayDns = MutableStateFlow<List<InetAddress>>(emptyList())
-                    val healthy = HealthySessionTracker(HEALTHY_SESSION_RESET_NANOS)
-                    val publishStatus: (VpnStatus) -> Unit = { value ->
-                        healthy.onPhase(value.phase, SystemClock.elapsedRealtimeNanos())
-                        control.publishIfCurrent(current, value)
-                    }
-                    val session = TunnelSession(
-                        this@WarrenVpnService, store, open,
-                        ConnectionPrefs.acceptExternalRoutes.flow(this@WarrenVpnService),
-                        ConnectionPrefs.acceptDns.flow(this@WarrenVpnService),
-                        underlayDns,
-                        ConnectionPrefs.selectedExitNode.flow(this@WarrenVpnService),
-                        ConnectionPrefs.exitAllowLan.flow(this@WarrenVpnService),
-                        observePaths = control.hasObservers,
-                        publish = publishStatus,
-                    )
-                    runUnderlayTunnel(
-                        underlays = getSystemService(ConnectivityManager::class.java)
-                            .underlays { underlayDns.value = it },
-                        desired = { control.isCurrentDesired(current) },
-                        healthy = healthy,
-                        nowNanos = SystemClock::elapsedRealtimeNanos,
-                        createEndpoints = { HubEndpoints(it.network::getAllByName) },
-                        runSession = { network, endpoints -> session.run(network, endpoints) },
-                        onStatus = publishStatus,
-                        onNoActiveProfile = { disconnectIfCurrent(current, failed = false) },
-                        canRetry = {
-                            val consent = VpnService.prepare(this@WarrenVpnService) == null
-                            if (!consent) {
-                                DiagnosticsLog.w("VpnService") { "retry aborted: VPN consent missing" }
-                                disconnectIfCurrent(current, failed = true)
-                            }
-                            consent
-                        },
-                        wait = { delay(it) },
-                    )
-                } finally {
-                    diagJob.cancel()
-                }
+            } finally {
+                runCatching { unregisterReceiver(screenReceiver) }
             }
         } catch (e: CancellationException) {
             throw e

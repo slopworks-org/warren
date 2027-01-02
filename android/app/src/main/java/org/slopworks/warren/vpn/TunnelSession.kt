@@ -102,6 +102,7 @@ internal const val MIN_TUNNEL_MTU = 1280
 // IPv6 (40) + UDP (8) + relay envelope (32) + WireGuard data header/tag (32) + padding (12).
 private const val TUNNEL_OVERHEAD = 124
 internal const val CELLULAR_MAX_HUB_KEEPALIVE_SECS = 15
+internal const val SCREEN_OFF_HUB_KEEPALIVE_SECS = 45
 internal val TRANSIENT_SETUP_BACKOFFS_MS = longArrayOf(50L, 100L, 150L, 250L, 400L)
 internal const val INTERFACE_SETTLE_WINDOW_NANOS = 2_000_000_000L
 private const val VPN_READY_TIMEOUT_MS = 200L
@@ -130,7 +131,12 @@ internal data class HubPeerSpec(
     }
 }
 
-internal fun hubPeerSpec(profile: Profile, endpoint: Endpoint, transport: Transport): HubPeerSpec {
+internal fun hubPeerSpec(
+    profile: Profile,
+    endpoint: Endpoint,
+    transport: Transport,
+    interactive: Boolean = true,
+): HubPeerSpec {
     val peer = profile.config.hub
     val relay = profile.config.relay
     val controlIp = Ipv4.parse(profile.config.control.host)
@@ -139,10 +145,24 @@ internal fun hubPeerSpec(profile: Profile, endpoint: Endpoint, transport: Transp
         profile.config.isBootstrap && profile.config.requiresEncryption -> listOf(Prefix(controlIp, 32))
         else -> peer.allowed
     }
-    val keepalive = if (transport == Transport.OTHER && peer.keepalive > 0) {
-        minOf(peer.keepalive, CELLULAR_MAX_HUB_KEEPALIVE_SECS)
-    } else peer.keepalive
+    val keepalive = when {
+        peer.keepalive <= 0 -> 0
+        !interactive -> maxOf(peer.keepalive, SCREEN_OFF_HUB_KEEPALIVE_SECS)
+        transport == Transport.OTHER -> minOf(peer.keepalive, CELLULAR_MAX_HUB_KEEPALIVE_SECS)
+        else -> peer.keepalive
+    }
     return HubPeerSpec(profile.privateKey, peer.key, endpoint, keepalive, allowed)
+}
+
+internal fun inPlaceHubKeepaliveUpdate(
+    current: HubPeerSpec,
+    profile: Profile,
+    endpoint: Endpoint,
+    transport: Transport,
+    interactive: Boolean,
+): HubPeerSpec? {
+    val candidate = hubPeerSpec(profile, endpoint, transport, interactive)
+    return candidate.takeIf { it != current && !it.needsPeerReplacement(current) }
 }
 
 internal enum class PollFailureAction { RETRY_SILENTLY, RETRY_RECOVERING, FAIL_OVER_NOW, EXHAUSTED }
@@ -411,6 +431,7 @@ internal class TunnelSession(
     private val exitAllowLan: StateFlow<Boolean> = MutableStateFlow(false),
     private val warmCache: WarmInterfaceCache = TunnelSession.warmCache,
     private val observePaths: Flow<Boolean> = flowOf(true),
+    private val isInteractive: StateFlow<Boolean> = MutableStateFlow(true),
     private val publish: (VpnStatus) -> Unit,
 ) {
     suspend fun run(underlay: Underlay, endpoints: HubEndpoints): Boolean = lifetime.run {
@@ -603,7 +624,12 @@ internal class TunnelSession(
                 ),
             )
             nativeControl.applyExit("", initialExitSelected)
-            var hubSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
+            var hubSpec = hubPeerSpec(
+                profile,
+                endpoints.select(profile.config.hub.endpoint),
+                underlay.transport,
+                isInteractive.value,
+            )
             installHub(hubSpec, replacePeers = true, endpoints = endpoints)
             val port = WireGuard.lanPort().also { check(it in 1..65535) }
             DiagnosticsLog.i("Tunnel") { "lan listen_port=$port" }
@@ -766,7 +792,12 @@ internal class TunnelSession(
                                                 clearLan()
                                             }
                                             endpoints.failed()
-                                            val nextSpec = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
+                                            val nextSpec = hubPeerSpec(
+                                                profile,
+                                                endpoints.select(profile.config.hub.endpoint),
+                                                underlay.transport,
+                                                isInteractive.value,
+                                            )
                                             installHub(nextSpec, replacePeers = true, endpoints = endpoints)
                                             hubSpec = nextSpec
                                             failures = 0
@@ -844,7 +875,12 @@ internal class TunnelSession(
                                 latestDns = dnsSnapshot
                                 latestExitState = exitState
                                 if (updated != null) {
-                                    val candidate = hubPeerSpec(profile, endpoints.select(profile.config.hub.endpoint), underlay.transport)
+                                    val candidate = hubPeerSpec(
+                                        profile,
+                                        endpoints.select(profile.config.hub.endpoint),
+                                        underlay.transport,
+                                        isInteractive.value,
+                                    )
                                     if (candidate != hubSpec) {
                                         val replace = candidate.needsPeerReplacement(hubSpec)
                                         installHub(candidate, replacePeers = replace, endpoints = endpoints)
@@ -980,9 +1016,26 @@ internal class TunnelSession(
                                 )
                             }
                         }
+                        val interactiveJob = launch {
+                            isInteractive.collect { interactive ->
+                                if (rebuildConfig != null) return@collect
+                                val candidate = inPlaceHubKeepaliveUpdate(
+                                    current = hubSpec,
+                                    profile = profile,
+                                    endpoint = hubSpec.endpoint,
+                                    transport = underlay.transport,
+                                    interactive = interactive,
+                                )
+                                if (candidate != null) {
+                                    installHub(candidate, replacePeers = false, endpoints = endpoints)
+                                    hubSpec = candidate
+                                }
+                            }
+                        }
                         pollJob.join()
                         prefJob.cancel()
                         underlayDnsJob.cancel()
+                        interactiveJob.cancel()
                     }
                 }
             }
