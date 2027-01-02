@@ -27,8 +27,15 @@ type lanPeer struct {
 	nextProbe     time.Duration
 }
 
-func (p *lanPeer) wantsProbing(now time.Duration) bool {
-	return beforeDeadline(now, p.discoverUntil) || (p.lastTraffic > 0 && beforeDeadline(now, p.lastTraffic+peerActiveTTL))
+func (p *lanPeer) wantsProbing(now, activeTTL time.Duration) bool {
+	return beforeDeadline(now, p.discoverUntil) || (p.lastTraffic > 0 && beforeDeadline(now, p.lastTraffic+activeTTL))
+}
+
+func (p *lanPeer) probeInterval(now time.Duration, interactive bool) time.Duration {
+	if !interactive && p.probe.alive(now) {
+		return screenOffProbeInterval
+	}
+	return probeInterval
 }
 
 type subnetRoute struct {
@@ -58,6 +65,7 @@ type engine struct {
 	configMu         sync.Mutex
 	mu               sync.Mutex
 	forwarding       bool
+	screenOff        bool
 	peers            map[uint32]*lanPeer
 	lease            time.Duration
 	lanConfig        string
@@ -108,7 +116,7 @@ func newEngine(in tun.Device, local, control uint32, port uint16, elapsed func()
 		dev.DisableSomeRoamingForBrokenMobileSemantics()
 		return dev
 	}
-	e.relay = &relayBind{Bind: conn.NewStdNetBind(), mu: &e.mu, ip: local, elapsed: elapsed, authorized: e.authorized, onWake: e.signalWake, metrics: &e.metrics}
+	e.relay = &relayBind{Bind: conn.NewStdNetBind(), mu: &e.mu, ip: local, elapsed: elapsed, authorized: e.authorized, interactive: e.isInteractiveLocked, onWake: e.signalWake, metrics: &e.metrics}
 	e.hub, e.lan = makeDevice("wg-hub", e.hubPort, conn.NewStdNetBind()), makeDevice("wg-lan", e.lanPort, e.relay)
 	for _, dev := range []*device.Device{e.hub, e.lan} {
 		if err := dev.Up(); err != nil {
@@ -173,12 +181,56 @@ func (e *engine) signalWake() {
 	}
 }
 
+func (e *engine) isInteractiveLocked() bool {
+	return !e.screenOff
+}
+
+func (e *engine) activeTTLLocked() time.Duration {
+	if e.screenOff {
+		return screenOffPeerActiveTTL
+	}
+	return peerActiveTTL
+}
+
+func (e *engine) setInteractive(interactive bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.screenOff == !interactive {
+		return
+	}
+	e.screenOff = !interactive
+	now := e.elapsed()
+	if interactive {
+		maxProved := now + probeTTL
+		for ip, p := range e.peers {
+			p.probe.clampProvedUntil(maxProved)
+			if !e.pinned[ip] && p.wantsProbing(now, peerActiveTTL) {
+				p.nextProbe = 0
+			}
+		}
+		if e.relay != nil {
+			for _, p := range e.relay.peers {
+				p.configuredProbe.clampProvedUntil(maxProved)
+				p.roamedProbe.clampProvedUntil(maxProved)
+				for i := range p.candidates {
+					p.candidates[i].probe.clampProvedUntil(maxProved)
+				}
+				if p.wantsProbing(now, peerActiveTTL) {
+					p.nextProbe = 0
+				}
+			}
+		}
+	}
+	e.signalWake()
+}
+
 func (e *engine) noteLanPeerTraffic(p *lanPeer, now time.Duration) {
 	if p == nil || now <= 0 {
 		return
 	}
-	wasActive := p.wantsProbing(now)
-	hadNextWake := p.nextProbe > now && p.wantsProbing(p.nextProbe)
+	activeTTL := e.activeTTLLocked()
+	wasActive := p.wantsProbing(now, activeTTL)
+	hadNextWake := p.nextProbe > now && p.wantsProbing(p.nextProbe, activeTTL)
 	p.lastTraffic = now
 	if !wasActive {
 		if p.probe.provedUntil > 0 && !p.probe.alive(now) && !p.probe.pending(now) {
@@ -757,11 +809,19 @@ func (e *engine) receiveLAN(packet []byte) bool {
 			case 1:
 				e.lanPort.enqueue(probePacket(e.local, src, 2, packet[49:]))
 			case 2:
+				ttl := probeTTL
+				if e.screenOff {
+					ttl = screenOffProbeTTL
+				}
 				wasProved := now < e.peers[src].probe.provedUntil
-				e.peers[src].probe.response(now, packet[49:])
+				matched := e.peers[src].probe.responseWithTTL(now, ttl, packet[49:])
 				e.metrics.probeResp.Add(1)
 				if !wasProved && now < e.peers[src].probe.provedUntil {
 					diagLogf("I", "probe", "lan peer %s direct proved", formatIPv4(src))
+				}
+				if matched && e.screenOff && e.peers[src].nextProbe < now+screenOffProbeInterval {
+					e.peers[src].nextProbe = now + screenOffProbeInterval
+					e.signalWake()
 				}
 			}
 		}
@@ -791,20 +851,22 @@ func (e *engine) nextWakeLocked(now time.Duration, afterStep bool) (time.Duratio
 		}
 		consider(d)
 	}
+	interactive := e.isInteractiveLocked()
+	activeTTL := e.activeTTLLocked()
 	if e.relay != nil {
 		for _, p := range e.relay.peers {
-			if !p.wantsProbing(now) {
+			if !p.wantsProbing(now, activeTTL) {
 				continue
 			}
 			var d time.Duration
 			if p.nextProbe <= now {
 				if afterStep {
-					d = now + probeInterval
+					d = now + p.probeInterval(now, interactive)
 				} else {
 					d = now
 				}
 			} else {
-				if !p.wantsProbing(p.nextProbe) {
+				if !p.wantsProbing(p.nextProbe, activeTTL) {
 					continue
 				}
 				d = p.nextProbe
@@ -813,18 +875,18 @@ func (e *engine) nextWakeLocked(now time.Duration, afterStep bool) (time.Duratio
 		}
 	}
 	for ip, p := range e.peers {
-		if e.pinned[ip] || !p.wantsProbing(now) {
+		if e.pinned[ip] || !p.wantsProbing(now, activeTTL) {
 			continue
 		}
 		var d time.Duration
 		if p.nextProbe <= now {
 			if afterStep {
-				d = now + probeInterval
+				d = now + p.probeInterval(now, interactive)
 			} else {
 				d = now
 			}
 		} else {
-			if !p.wantsProbing(p.nextProbe) {
+			if !p.wantsProbing(p.nextProbe, activeTTL) {
 				continue
 			}
 			d = p.nextProbe
@@ -853,11 +915,13 @@ func (e *engine) stepProbes() (time.Duration, bool) {
 	if e.relay != nil {
 		e.relay.tickScheduled(now)
 	}
+	interactive := e.isInteractiveLocked()
+	activeTTL := e.activeTTLLocked()
 	for ip, p := range e.peers {
 		if e.pinned[ip] {
 			continue
 		}
-		if !p.wantsProbing(now) {
+		if !p.wantsProbing(now, activeTTL) {
 			if p.probe.provedUntil > 0 && !p.probe.alive(now) && !p.probe.pending(now) {
 				p.probe.reset()
 			}
@@ -869,7 +933,7 @@ func (e *engine) stepProbes() (time.Duration, bool) {
 		nonce := p.probe.challenge(now)
 		e.metrics.probeSent.Add(1)
 		e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
-		p.nextProbe = now + probeInterval
+		p.nextProbe = now + p.probeInterval(now, interactive)
 	}
 	return e.nextWakeLocked(now, true)
 }
@@ -917,11 +981,13 @@ func (e *engine) sendProbes() {
 	if e.relay != nil {
 		e.relay.tick(now)
 	}
+	interactive := e.isInteractiveLocked()
+	activeTTL := e.activeTTLLocked()
 	for ip, p := range e.peers {
 		if e.pinned[ip] {
 			continue
 		}
-		if !p.wantsProbing(now) {
+		if !p.wantsProbing(now, activeTTL) {
 			if p.probe.provedUntil > 0 && !p.probe.alive(now) && !p.probe.pending(now) {
 				p.probe.reset()
 			}
@@ -930,7 +996,7 @@ func (e *engine) sendProbes() {
 		nonce := p.probe.challenge(now)
 		e.metrics.probeSent.Add(1)
 		e.lanPort.enqueue(probePacket(e.local, ip, 1, nonce[:]))
-		p.nextProbe = now + probeInterval
+		p.nextProbe = now + p.probeInterval(now, interactive)
 	}
 }
 

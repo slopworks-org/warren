@@ -8,6 +8,7 @@ internal object WireGuard {
     // Transfers ownership of fd to native code on both success and failure, matching open().
     external fun swapTun(fd: Int): Boolean
     external fun setForwarding(enabled: Boolean)
+    external fun setInteractive(interactive: Boolean)
     external fun socket(mesh: Boolean, ipv6: Boolean): Int
     external fun lanPort(): Int
     external fun setHub(config: String): Boolean

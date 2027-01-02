@@ -1458,3 +1458,106 @@ func TestRelayKeepaliveStagingAuthorizedAndUnauthorized(t *testing.T) {
 		t.Fatal("keepalive handshake/data packet stalled past 2s")
 	}
 }
+
+func TestRelayReplayAndDuplicateLogLevels(t *testing.T) {
+	prevDebug := nativeDebug.Load()
+	t.Cleanup(func() {
+		nativeDebug.Store(prevDebug)
+		drainNativeLogs()
+	})
+
+	e := &engine{
+		local:      testClientIP,
+		forwarding: true,
+		lease:      120 * time.Second,
+		elapsed:    func() time.Duration { return time.Second },
+	}
+	capBind := &capturingBind{Bind: conn.NewStdNetBind()}
+	b := &relayBind{
+		Bind:       capBind,
+		mu:         &e.mu,
+		ip:         testClientIP,
+		elapsed:    e.elapsed,
+		authorized: e.authorized,
+		metrics:    &e.metrics,
+	}
+	e.relay = b
+
+	relayKey := bytes.Repeat([]byte{0x77}, 32)
+	localSK, _ := keys(t)
+	_, peerPK := keys(t)
+	serverEP, err := b.ParseEndpoint("198.51.100.1:51821")
+	requireOK(t, err)
+	spec := fmt.Sprintf("%s %x\n10.77.0.3 - %s", serverEP.DstToString(), relayKey, peerPK)
+	cfg := fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK)
+	_, err = b.configure(spec, cfg)
+	requireOK(t, err)
+
+	// With debug logging off, exact duplicate increments counter without touching rate limiters.
+	setDebugLogging(false)
+	drainNativeLogs()
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 10, makeWGData(1)), serverEP)
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 10, makeWGData(1)), serverEP)
+	if got := e.metrics.relayDropReplay.Load(); got != 1 {
+		t.Fatalf("expected relayDropReplay=1 with debug off, got %d", got)
+	}
+	if got := e.metrics.rlRelayDup.last.Load(); got != 0 {
+		t.Fatalf("expected rlRelayDup untouched when debug logging is off, got %d", got)
+	}
+	if got := e.metrics.rlRelayReplay.last.Load(); got != 0 {
+		t.Fatalf("expected rlRelayReplay untouched by exact duplicate, got %d", got)
+	}
+
+	// Reset replay window and enable debug logging to inspect exact log levels.
+	b.window = replayWindow{}
+	e.metrics.relayDropReplay.Store(0)
+	e.metrics.rlRelayReplay.last.Store(0)
+	e.metrics.rlRelayDup.last.Store(0)
+	setDebugLogging(true)
+	drainNativeLogs()
+
+	// 1. seq == 0 while high == 0 -> W level.
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 0, makeWGData(1)), serverEP)
+	if got := e.metrics.relayDropReplay.Load(); got != 1 {
+		t.Fatalf("expected relayDropReplay=1 after seq=0 (high=0), got %d", got)
+	}
+	logs := drainNativeLogs()
+	if !strings.Contains(logs, "W/native/relay: dropped replay frame") || !strings.Contains(logs, "seq=0 high=0") {
+		t.Fatalf("expected W-level replay log for seq=0 high=0, got: %s", logs)
+	}
+
+	// 2. Accept seq = 10, then resend exact duplicate seq = 10 -> D level.
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 10, makeWGData(2)), serverEP)
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 10, makeWGData(2)), serverEP)
+	if got := e.metrics.relayDropReplay.Load(); got != 2 {
+		t.Fatalf("expected relayDropReplay=2 after duplicate seq=10, got %d", got)
+	}
+	logs = drainNativeLogs()
+	if !strings.Contains(logs, "D/native/relay: dropped duplicate frame") || !strings.Contains(logs, "seq=10 high=10") {
+		t.Fatalf("expected D-level duplicate log for seq=10 high=10, got: %s", logs)
+	}
+
+	// 3. seq < high (accept seq = 5 out-of-order, then replay seq = 5) -> W level.
+	// Reset rlRelayReplay so rate limiter allows immediate warning.
+	e.metrics.rlRelayReplay.last.Store(0)
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 5, makeWGData(3)), serverEP)
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 5, makeWGData(3)), serverEP)
+	if got := e.metrics.relayDropReplay.Load(); got != 3 {
+		t.Fatalf("expected relayDropReplay=3 after older replay seq=5, got %d", got)
+	}
+	logs = drainNativeLogs()
+	if !strings.Contains(logs, "W/native/relay: dropped replay frame") || !strings.Contains(logs, "seq=5 high=10") {
+		t.Fatalf("expected W-level replay log for seq=5 high=10, got: %s", logs)
+	}
+
+	// 4. seq == 0 when high == 10 -> W level.
+	e.metrics.rlRelayReplay.last.Store(0)
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 0, makeWGData(4)), serverEP)
+	if got := e.metrics.relayDropReplay.Load(); got != 4 {
+		t.Fatalf("expected relayDropReplay=4 after seq=0 (high=10), got %d", got)
+	}
+	logs = drainNativeLogs()
+	if !strings.Contains(logs, "W/native/relay: dropped replay frame") || !strings.Contains(logs, "seq=0 high=10") {
+		t.Fatalf("expected W-level replay log for seq=0 high=10, got: %s", logs)
+	}
+}

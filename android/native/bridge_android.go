@@ -122,6 +122,15 @@ func warrenSetForwarding(enabled C.int) {
 	}
 }
 
+//export warrenSetInteractive
+func warrenSetInteractive(interactive C.int) {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
+	if tunnel != nil {
+		tunnel.setInteractive(interactive != 0)
+	}
+}
+
 //export warrenSocket
 func warrenSocket(mesh, ipv6 C.int) C.int {
 	tunnelMu.RLock()

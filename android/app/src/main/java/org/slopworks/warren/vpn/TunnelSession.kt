@@ -413,6 +413,44 @@ internal class NativeExitDnsController(
     }
 }
 
+internal class NativeInteractiveController(
+    private val setInteractive: (Boolean) -> Unit,
+) {
+    private var lastApplied: Boolean? = null
+
+    fun apply(interactive: Boolean) {
+        if (lastApplied == interactive) return
+        DiagnosticsLog.d("Tunnel") { "applying native interactive=$interactive" }
+        lastApplied = interactive
+        setInteractive(interactive)
+    }
+}
+
+internal fun applyInteractiveUpdate(
+    interactive: Boolean,
+    rebuilding: Boolean,
+    nativeInteractive: NativeInteractiveController,
+    currentHub: HubPeerSpec,
+    profile: Profile,
+    transport: Transport,
+    installHub: (HubPeerSpec) -> Unit,
+): HubPeerSpec {
+    if (rebuilding) return currentHub
+    nativeInteractive.apply(interactive)
+    val candidate = inPlaceHubKeepaliveUpdate(
+        current = currentHub,
+        profile = profile,
+        endpoint = currentHub.endpoint,
+        transport = transport,
+        interactive = interactive,
+    )
+    if (candidate != null) {
+        installHub(candidate)
+        return candidate
+    }
+    return currentHub
+}
+
 private data class PrefSnapshot(
     val acceptExternalRoutes: Boolean,
     val acceptDns: Boolean,
@@ -582,6 +620,8 @@ internal class TunnelSession(
         val fd = establishInterface(underlay, profile, initialTunConfig).detachFd()
         DiagnosticsLog.syncNative()
         check(WireGuard.open(fd, ip.bits, Ipv4.parse(installed.control.host).bits, installed.control.port))
+        val nativeInteractive = NativeInteractiveController(WireGuard::setInteractive)
+        nativeInteractive.apply(isInteractive.value)
         DiagnosticsLog.i("Tunnel") { "native engine opened fd=$fd local=$ip control=${installed.control}" }
         var rebuildConfig: InterfaceConfig? = null
         var reachedConnected = false
@@ -1018,18 +1058,17 @@ internal class TunnelSession(
                         }
                         val interactiveJob = launch {
                             isInteractive.collect { interactive ->
-                                if (rebuildConfig != null) return@collect
-                                val candidate = inPlaceHubKeepaliveUpdate(
-                                    current = hubSpec,
-                                    profile = profile,
-                                    endpoint = hubSpec.endpoint,
-                                    transport = underlay.transport,
+                                hubSpec = applyInteractiveUpdate(
                                     interactive = interactive,
+                                    rebuilding = rebuildConfig != null,
+                                    nativeInteractive = nativeInteractive,
+                                    currentHub = hubSpec,
+                                    profile = profile,
+                                    transport = underlay.transport,
+                                    installHub = { candidate ->
+                                        installHub(candidate, replacePeers = false, endpoints = endpoints)
+                                    },
                                 )
-                                if (candidate != null) {
-                                    installHub(candidate, replacePeers = false, endpoints = endpoints)
-                                    hubSpec = candidate
-                                }
                             }
                         }
                         pollJob.join()

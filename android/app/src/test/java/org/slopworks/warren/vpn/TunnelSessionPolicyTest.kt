@@ -465,4 +465,120 @@ class TunnelSessionPolicyTest {
         assertEquals(38L * sec, noLanEffective - lanNow)
         assertEquals(0, PeerPoll.NO_LAN.waitWithinLease(lanNow, noLanEffective))
     }
+
+    @Test
+    fun nativeInteractiveControllerSyncsInitialStateAndDeduplicatesReplay() {
+        for (initial in listOf(true, false)) {
+            val calls = mutableListOf<Boolean>()
+            val controller = NativeInteractiveController(calls::add)
+            val profile = liveProfile(keepalive = 25)
+            val initialHub = hubPeerSpec(profile, resolved, Transport.WIFI, interactive = initial)
+
+            controller.apply(initial)
+            assertEquals(listOf(initial), calls)
+
+            val installed = mutableListOf<HubPeerSpec>()
+            val afterReplay = applyInteractiveUpdate(
+                interactive = initial,
+                rebuilding = false,
+                nativeInteractive = controller,
+                currentHub = initialHub,
+                profile = profile,
+                transport = Transport.WIFI,
+                installHub = installed::add,
+            )
+            assertEquals(listOf(initial), calls)
+            assertTrue(installed.isEmpty())
+            assertEquals(initialHub, afterReplay)
+        }
+    }
+
+    @Test
+    fun applyInteractiveUpdatePropagatesEvenWhenKeepaliveUpdateIsNull() {
+        for (keepalive in listOf(0, 60)) {
+            val calls = mutableListOf<Boolean>()
+            val installed = mutableListOf<HubPeerSpec>()
+            val controller = NativeInteractiveController(calls::add)
+            val profile = liveProfile(keepalive = keepalive)
+            var hub = hubPeerSpec(profile, resolved, Transport.WIFI, interactive = true)
+
+            controller.apply(true)
+            for (next in listOf(false, true)) {
+                hub = applyInteractiveUpdate(
+                    interactive = next,
+                    rebuilding = false,
+                    nativeInteractive = controller,
+                    currentHub = hub,
+                    profile = profile,
+                    transport = Transport.WIFI,
+                    installHub = installed::add,
+                )
+            }
+            assertEquals(listOf(true, false, true), calls)
+            assertTrue("expected no hub update for wifi keepalive=$keepalive", installed.isEmpty())
+        }
+    }
+
+    @Test
+    fun applyInteractiveUpdateCallsBothNativeInteractiveAndHubInstallWhenKeepaliveChanges() {
+        val events = mutableListOf<String>()
+        val controller = NativeInteractiveController { events.add("interactive=$it") }
+        val profile = liveProfile(keepalive = 25)
+        var hub = hubPeerSpec(profile, resolved, Transport.OTHER, interactive = true)
+
+        controller.apply(true)
+        hub = applyInteractiveUpdate(
+            interactive = false,
+            rebuilding = false,
+            nativeInteractive = controller,
+            currentHub = hub,
+            profile = profile,
+            transport = Transport.OTHER,
+            installHub = { events.add("hub=${it.keepalive}") },
+        )
+        assertEquals(SCREEN_OFF_HUB_KEEPALIVE_SECS, hub.keepalive)
+        hub = applyInteractiveUpdate(
+            interactive = true,
+            rebuilding = false,
+            nativeInteractive = controller,
+            currentHub = hub,
+            profile = profile,
+            transport = Transport.OTHER,
+            installHub = { events.add("hub=${it.keepalive}") },
+        )
+        assertEquals(CELLULAR_MAX_HUB_KEEPALIVE_SECS, hub.keepalive)
+        assertEquals(
+            listOf(
+                "interactive=true",
+                "interactive=false",
+                "hub=$SCREEN_OFF_HUB_KEEPALIVE_SECS",
+                "interactive=true",
+                "hub=$CELLULAR_MAX_HUB_KEEPALIVE_SECS",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun applyInteractiveUpdateSkipsBothCallsWhileRebuilding() {
+        val calls = mutableListOf<Boolean>()
+        val installed = mutableListOf<HubPeerSpec>()
+        val controller = NativeInteractiveController(calls::add)
+        val profile = liveProfile(keepalive = 25)
+        val hub = hubPeerSpec(profile, resolved, Transport.OTHER, interactive = true)
+
+        controller.apply(true)
+        val result = applyInteractiveUpdate(
+            interactive = false,
+            rebuilding = true,
+            nativeInteractive = controller,
+            currentHub = hub,
+            profile = profile,
+            transport = Transport.OTHER,
+            installHub = installed::add,
+        )
+        assertEquals(listOf(true), calls)
+        assertTrue(installed.isEmpty())
+        assertEquals(hub, result)
+    }
 }
