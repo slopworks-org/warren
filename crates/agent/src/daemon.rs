@@ -71,7 +71,7 @@ fn poll(
     let consent = generation.map_or_else(String::new, |g| format!("&update_generation={}", percent_encode(g)));
     let advertise_exit = u8::from(cfg!(target_os = "linux") && exit_node);
     let path = format!(
-        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&subnets=1&gateway={}&dns=1&exit_nodes=1&exit_node={advertise_exit}{}",
+        "{CONFIG_PATH}?v={}&wait={wait}&agent={}&os={}&hostname={}&update_channel={channel}&remote_updates={}{consent}&e2ee=1&session={}&direct_port={}&wan=1&subnets=1&gateway={}&dns=1&exit_nodes=1&exit_node={advertise_exit}{}",
         saved.tunnel.version,
         warren_proto::VERSION,
         percent_encode(&os_tag()),
@@ -317,7 +317,13 @@ impl TunnelPolicy {
                 );
             }
         }
-        if let Some(mesh) = mesh {
+        let exit_mode = self.exit_route_mode_for(&effective);
+        let allow_wan = allow_wan_direct(exit_mode);
+        proxy.set_allow_wan_roaming(allow_wan);
+        if let Some(mut mesh) = mesh {
+            if !allow_wan {
+                strip_wan_targets(&mut mesh.targets);
+            }
             self.server_ip = Some(mesh.server.ip());
             if let Err(error) = proxy.commit(mesh, self.lease) {
                 self.interfaces.clear_exit_routing();
@@ -337,7 +343,6 @@ impl TunnelPolicy {
             effective.exit_self,
             self.routing.manage_firewall,
         )?;
-        let exit_mode = self.exit_route_mode_for(&effective);
         if exit_mode == ExitRouteMode::FailClosed
             && let Some(selected) = self.routing.use_exit.as_deref()
         {
@@ -495,10 +500,30 @@ fn update_hint<'a>(config: &'a AgentConfig, generation: &str) -> &'a str {
     if config.update_generation.as_deref() == Some(generation) { &config.update } else { "" }
 }
 
+fn allow_wan_direct(exit_mode: ExitRouteMode) -> bool {
+    allow_wan_direct_for(cfg!(target_os = "linux"), exit_mode)
+}
+
+const fn allow_wan_direct_for(is_linux: bool, exit_mode: ExitRouteMode) -> bool {
+    is_linux || matches!(exit_mode, ExitRouteMode::Off)
+}
+
+fn strip_wan_targets(targets: &mut [crate::relay::Target]) {
+    for target in targets {
+        if target.direct.is_some_and(|ep| !warren_proto::relay::is_lan_endpoint(ep)) {
+            target.direct = None;
+        }
+    }
+}
+
 fn poll_wait(config: &AgentConfig, immediate: bool) -> u64 {
     if immediate {
         0
-    } else if config.relay.as_ref().is_some_and(|r| r.peers.iter().any(|p| !p.endpoint.is_empty())) {
+    } else if config.relay.as_ref().is_some_and(|r| {
+        r.peers
+            .iter()
+            .any(|p| p.endpoint.parse::<std::net::SocketAddr>().is_ok_and(warren_proto::relay::is_lan_endpoint))
+    }) {
         5
     } else if config.relay.is_some() {
         // The current deadline starts at the beginning of the previous poll.
@@ -722,6 +747,7 @@ mod tests {
                 let first = lines.next().unwrap();
                 assert!(
                     first.contains("&e2ee=1&session=")
+                        && first.contains("&wan=1")
                         && first.contains("&subnets=1&gateway=0&dns=1&exit_nodes=1&exit_node=0")
                 );
                 while !lines.next().unwrap().is_empty() {}
@@ -833,6 +859,73 @@ mod tests {
             .unwrap();
             assert_eq!((calls, mesh, ip, eff.peer_subnets[&gw].len()), (1, Some(1), Some(applied_ip), want_len));
         }
+    }
+
+    #[test]
+    fn poll_wait_drops_to_5s_only_for_private_lan_endpoints() {
+        use warren_proto::{PeerConfig, RelayConfig, codec};
+
+        let make_cfg = |endpoint: &str| AgentConfig {
+            relay: Some(RelayConfig {
+                port: 51821,
+                secret: [1; 32],
+                peers: vec![PeerConfig {
+                    public_key: codec::encode_key(&[2; 32]),
+                    endpoint: endpoint.into(),
+                    allowed_ips: vec!["10.77.0.10/32".into()],
+                    keepalive: 0,
+                }],
+                routes: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let steady = LONG_POLL_SECS.min(CONTROL_LEASE.as_secs() / 3);
+        assert_eq!(poll_wait(&make_cfg("192.168.1.10:41000"), false), 5);
+        assert_eq!(poll_wait(&make_cfg("203.0.113.5:51821"), false), steady);
+        assert_eq!(poll_wait(&make_cfg("[2001:db8::1]:51821"), false), steady);
+        assert_eq!(poll_wait(&make_cfg(""), false), steady);
+        assert_eq!(poll_wait(&make_cfg("192.168.1.10:41000"), true), 0);
+    }
+
+    #[test]
+    fn exit_node_wan_suppression_policy_and_target_stripping() {
+        assert!(allow_wan_direct_for(true, ExitRouteMode::Off));
+        assert!(allow_wan_direct_for(true, ExitRouteMode::Active));
+        assert!(allow_wan_direct_for(true, ExitRouteMode::FailClosed));
+        assert!(allow_wan_direct_for(false, ExitRouteMode::Off));
+        assert!(!allow_wan_direct_for(false, ExitRouteMode::Active));
+        assert!(!allow_wan_direct_for(false, ExitRouteMode::FailClosed));
+
+        let mut targets = vec![
+            crate::relay::Target {
+                ip: Ipv4Addr::new(10, 77, 0, 2),
+                public: [1; 32],
+                shared: [2; 32],
+                keepalive: 0,
+                direct: Some("192.168.1.10:41000".parse().unwrap()),
+                allowed_ips: Vec::new(),
+            },
+            crate::relay::Target {
+                ip: Ipv4Addr::new(10, 77, 0, 3),
+                public: [3; 32],
+                shared: [4; 32],
+                keepalive: 0,
+                direct: Some("203.0.113.5:51821".parse().unwrap()),
+                allowed_ips: Vec::new(),
+            },
+            crate::relay::Target {
+                ip: Ipv4Addr::new(10, 77, 0, 4),
+                public: [5; 32],
+                shared: [6; 32],
+                keepalive: 0,
+                direct: Some("[2001:db8::1]:51821".parse().unwrap()),
+                allowed_ips: Vec::new(),
+            },
+        ];
+        strip_wan_targets(&mut targets);
+        assert_eq!(targets[0].direct, Some("192.168.1.10:41000".parse().unwrap()));
+        assert_eq!(targets[1].direct, None);
+        assert_eq!(targets[2].direct, None);
     }
 }
 

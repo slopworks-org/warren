@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::gateway::GatewayState;
-use crate::relay::{Direct, MeshConfig, Proxy, Target};
+use crate::relay::{MeshConfig, Proxy, Target};
 use crate::routing::{EffectiveRoutes, RoutingPolicy};
 use crate::state::Saved;
 use crate::{lan, state};
@@ -534,15 +534,17 @@ fn relay_targets(
         if !seen_keys.insert(public) {
             return Err(Error::InvalidConfig("overlapping peer public key"));
         }
+        let shared = x25519_dalek::x25519(*key, public);
         let direct = if p.endpoint.is_empty() {
             None
         } else {
-            let endpoint = p.endpoint.parse().map_err(|_| Error::InvalidConfig("invalid direct endpoint"))?;
-            let shared = x25519_dalek::x25519(*key, public);
-            (shared != [0; 32]).then_some(Direct { endpoint, shared })
+            let endpoint: SocketAddr =
+                p.endpoint.parse().map_err(|_| Error::InvalidConfig("invalid direct endpoint"))?;
+            let endpoint = SocketAddr::new(endpoint.ip().to_canonical(), endpoint.port());
+            (shared != [0; 32]).then_some(endpoint)
         };
         let allowed_ips = effective.allowed_ips_for(ip);
-        targets.push(Target { ip, public, keepalive: p.keepalive, direct, allowed_ips });
+        targets.push(Target { ip, public, shared, keepalive: p.keepalive, direct, allowed_ips });
     }
     Ok(targets)
 }
@@ -781,6 +783,25 @@ mod tests {
             expected_routes(&saved, &opted_out, control_ip, source).unwrap(),
             BTreeSet::from(["10.77.0.1/32", "10.77.0.10/32", "10.77.0.11/32"].map(|s| s.parse().unwrap()))
         );
+    }
+
+    #[test]
+    fn relay_targets_always_computes_shared_and_parses_wan_endpoints() {
+        let (key, hub_pub, peer1_pub, peer2_pub) = ([7; 32], [1; 32], [2; 32], [3; 32]);
+        let own_pub = state::public_key(&key);
+        let control_ip = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
+        let empty = EffectiveRoutes::default();
+
+        let no_ep = test_peer(peer1_pub, &["10.77.0.2/32"]);
+        let targets = relay_targets(&[no_ep], &empty, &key, own_pub, [hub_pub], control_ip).unwrap();
+        assert_eq!(targets[0].direct, None);
+        assert_eq!(targets[0].shared, x25519_dalek::x25519(key, peer1_pub));
+
+        let wan_v4 = PeerConfig { endpoint: "203.0.113.5:51821".into(), ..test_peer(peer1_pub, &["10.77.0.2/32"]) };
+        let wan_v6 = PeerConfig { endpoint: "[2001:db8::1]:51821".into(), ..test_peer(peer2_pub, &["10.77.0.3/32"]) };
+        let wan_targets = relay_targets(&[wan_v4, wan_v6], &empty, &key, own_pub, [hub_pub], control_ip).unwrap();
+        assert_eq!(wan_targets[0].direct, Some("203.0.113.5:51821".parse().unwrap()));
+        assert_eq!(wan_targets[1].direct, Some("[2001:db8::1]:51821".parse().unwrap()));
     }
 
     #[test]

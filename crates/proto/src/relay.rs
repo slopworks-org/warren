@@ -8,7 +8,7 @@
 use crate::{AgentConfig, Error, Ipv4Cidr, Kv, PeerConfig, PeerRoute, RelayConfig, codec, mac};
 use hmac::Mac;
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use subtle::ConstantTimeEq;
 
 /// Size of the routing and authentication envelope.
@@ -51,6 +51,40 @@ fn tag(key: &[u8; 32], label: &[u8], head: &[u8], data: &[u8]) -> [u8; 32] {
     mac(key, label, &[head, data]).finalize().into_bytes().into()
 }
 
+/// Whether an IP address is a globally routable WAN address.
+///
+/// RFC 5737 TEST-NET ranges are accepted so documentation and test addresses
+/// work without special cases. IPv6 accepts only global unicast (`2000::/3`).
+#[must_use]
+pub const fn is_routable_wan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(a == 0
+                || a == 10
+                || (a == 100 && (b & 0xc0) == 64)
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (b & 0xf0) == 16)
+                || (a == 192 && b == 168)
+                || a >= 224)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xe000) == 0x2000,
+    }
+}
+
+/// Whether `addr` is an RFC 1918 IPv4 LAN endpoint with a non-zero port.
+#[must_use]
+pub const fn is_lan_endpoint(addr: SocketAddr) -> bool {
+    matches!(addr, SocketAddr::V4(v4) if v4.ip().is_private() && v4.port() != 0)
+}
+
+/// Whether `addr` is an acceptable direct peer endpoint (LAN or routable WAN, non-zero port).
+#[must_use]
+pub const fn is_direct_endpoint(addr: SocketAddr) -> bool {
+    addr.port() != 0 && (is_lan_endpoint(addr) || is_routable_wan_ip(addr.ip()))
+}
+
 /// Validate the entire routing policy before the agent changes either device.
 pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayConfig>, Error> {
     if !["relay_port", "relay_secret", "e2ee_peer", "e2ee_route", "e2ee_exit"].iter().any(|key| kv.get(key).is_some()) {
@@ -77,8 +111,7 @@ pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayCon
     let mut peers = Vec::new();
     for row in kv.get_all("e2ee_peer") {
         let p = PeerConfig::parse(row, "e2ee_peer")?;
-        let direct = p.endpoint.is_empty()
-            || p.endpoint.parse::<SocketAddrV4>().is_ok_and(|a| a.ip().is_private() && a.port() != 0);
+        let direct = p.endpoint.is_empty() || p.endpoint.parse::<SocketAddr>().is_ok_and(is_direct_endpoint);
         let Some(gw_ip) = p.overlay_ip().filter(|&ip| valid_ip(ip) && host_routes.insert(ip)) else {
             return Err(Error::BadField("e2ee_peer"));
         };
@@ -111,9 +144,9 @@ pub(super) fn parse_config(kv: &Kv, cfg: &AgentConfig) -> Result<Option<RelayCon
     Ok(Some(RelayConfig { port, secret, peers, routes }))
 }
 
-/// Authenticates a fresh LAN challenge with the devices' static X25519
-/// shared secret in a separate protocol domain. Binding the challenger and
-/// responder prevents a reflected request from proving the wrong direction.
+/// Authenticates a fresh direct-path challenge reply with the devices' static
+/// X25519 shared secret in a separate protocol domain. Binding the challenger
+/// and responder prevents a reflected request from proving the wrong direction.
 #[must_use]
 pub fn direct_proof(shared: &[u8; 32], challenger: Ipv4Addr, responder: Ipv4Addr, nonce: &[u8]) -> [u8; 16] {
     let mut ids = [0; 8];
@@ -123,6 +156,20 @@ pub fn direct_proof(shared: &[u8; 32], challenger: Ipv4Addr, responder: Ipv4Addr
     let mut proof = [0; 16];
     proof.copy_from_slice(&mac[..16]);
     proof
+}
+
+/// Authenticates a Probe v2 direct-path request with the devices' static X25519
+/// shared secret so receivers can verify the sender's overlay identity before
+/// replying or tracking a roaming candidate.
+#[must_use]
+pub fn direct_request_mac(shared: &[u8; 32], challenger: Ipv4Addr, responder: Ipv4Addr, nonce: &[u8]) -> [u8; 16] {
+    let mut ids = [0; 8];
+    ids[..4].copy_from_slice(&challenger.octets());
+    ids[4..].copy_from_slice(&responder.octets());
+    let mac = tag(shared, b"warren-direct-req-v2", &ids, nonce);
+    let mut out = [0; 16];
+    out.copy_from_slice(&mac[..16]);
+    out
 }
 
 /// Checks the public WireGuard message type and length before forwarding.
@@ -246,6 +293,150 @@ mod tests {
         }
         for n in [0, 1, 2, 65, 200] {
             assert!(!w.accept(n));
+        }
+    }
+
+    #[test]
+    fn direct_request_mac_vector_and_domain_separation() {
+        let shared = [0x42; 32];
+        let challenger = Ipv4Addr::new(10, 77, 0, 2);
+        let responder = Ipv4Addr::new(10, 77, 0, 3);
+        let nonce = [7; 16];
+        let mac = direct_request_mac(&shared, challenger, responder, &nonce);
+        assert_eq!(crate::codec::hex_encode(&mac), "72d3b093126ce17c4f2fd375f5247354");
+        assert_ne!(mac, direct_request_mac(&shared, responder, challenger, &nonce));
+        assert_ne!(mac, direct_proof(&shared, challenger, responder, &nonce));
+    }
+
+    #[test]
+    fn routable_wan_ip_and_direct_endpoint_rules() {
+        let wan_allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.2.1",
+            "198.51.100.42",
+            "203.0.113.9",
+            "223.255.255.255",
+            "2000::1",
+            "2001:db8::1",
+            "2606:4700:4700::1111",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ];
+        for raw in wan_allowed {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_routable_wan_ip(ip), "{raw} should be routable WAN");
+            assert!(is_direct_endpoint(SocketAddr::new(ip, 51821)), "{raw}:51821 should be direct");
+            assert!(!is_direct_endpoint(SocketAddr::new(ip, 0)), "{raw}:0 must be rejected");
+            assert!(!is_lan_endpoint(SocketAddr::new(ip, 51821)), "{raw} is not LAN");
+        }
+
+        let wan_rejected = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:203.0.113.5",
+            "1fff:ffff::1",
+            "4000::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+        ];
+        for raw in wan_rejected {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_routable_wan_ip(ip), "{raw} must not be routable WAN");
+        }
+
+        for raw in ["10.0.0.5:41000", "172.16.5.4:41000", "192.168.1.10:41000"] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            assert!(is_lan_endpoint(addr), "{raw} should be LAN");
+            assert!(is_direct_endpoint(addr), "{raw} should be direct");
+        }
+        for raw in [
+            "192.168.1.10:0",
+            "127.0.0.1:41000",
+            "100.64.0.1:41000",
+            "169.254.1.2:41000",
+            "0.0.0.0:41000",
+            "224.0.0.1:41000",
+            "[::1]:41000",
+            "[fd00::1]:41000",
+            "[fe80::1]:41000",
+            "[::ffff:203.0.113.5]:41000",
+        ] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            assert!(!is_lan_endpoint(addr), "{raw} must not be LAN");
+            assert!(!is_direct_endpoint(addr), "{raw} must not be direct");
+        }
+    }
+
+    #[test]
+    fn parse_config_accepts_wan_ipv4_ipv6_and_rejects_invalid_direct_endpoints() {
+        let base = AgentConfig {
+            version: 1,
+            device_id: 2,
+            name: "node".into(),
+            address: "10.77.0.2/16".into(),
+            control: "10.77.0.1:7180".into(),
+            peers: vec![PeerConfig {
+                public_key: crate::codec::encode_key(&[1; 32]),
+                endpoint: "vpn.example.com:51820".into(),
+                allowed_ips: vec!["10.77.0.0/16".into()],
+                keepalive: 25,
+            }],
+            ..AgentConfig::default()
+        };
+        let make_kv = |endpoint: &str| {
+            let mut kv = base.to_kv();
+            RelayConfig {
+                port: 51821,
+                secret: [4; 32],
+                peers: vec![PeerConfig {
+                    public_key: crate::codec::encode_key(&[2; 32]),
+                    endpoint: endpoint.into(),
+                    allowed_ips: vec!["10.77.0.3/32".into()],
+                    keepalive: 0,
+                }],
+                routes: Vec::new(),
+            }
+            .push_kv(&mut kv);
+            kv
+        };
+
+        for ok in ["", "192.168.1.10:41000", "203.0.113.5:51821", "198.51.100.9:40000", "[2001:db8::1]:51821"] {
+            let cfg = AgentConfig::from_kv(&make_kv(ok)).unwrap();
+            assert_eq!(cfg.relay.unwrap().peers[0].endpoint, ok, "{ok}");
+        }
+        for bad in [
+            "127.0.0.1:51821",
+            "100.64.0.1:51821",
+            "169.254.1.1:51821",
+            "203.0.113.5:0",
+            "192.168.1.10:0",
+            "[::1]:51821",
+            "[fd00::1]:51821",
+            "[fe80::1]:51821",
+            "[2001:db8::1]:0",
+            "example.com:51821",
+        ] {
+            assert_eq!(AgentConfig::from_kv(&make_kv(bad)), Err(Error::BadField("e2ee_peer")), "{bad}");
         }
     }
 }

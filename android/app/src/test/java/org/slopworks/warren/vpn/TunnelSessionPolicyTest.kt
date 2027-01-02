@@ -9,6 +9,7 @@ import org.slopworks.warren.base64Key
 import org.slopworks.warren.agent.AgentConfig
 import org.slopworks.warren.agent.DnsConfig
 import org.slopworks.warren.agent.DnsHost
+import org.slopworks.warren.agent.EncryptedPeer
 import org.slopworks.warren.agent.Endpoint
 import org.slopworks.warren.agent.ExternalRoute
 import org.slopworks.warren.agent.Ipv4
@@ -231,5 +232,50 @@ class TunnelSessionPolicyTest {
         assertEquals(50L, transientSetupRetryDelayMs(first = false, withinWindow, changedAt, 0, isTransientError = true))
         assertNull(transientSetupRetryDelayMs(first = false, afterWindow, changedAt, 0, isTransientError = true))
         assertNull(transientSetupRetryDelayMs(first = true, withinWindow, changedAt, 0, isTransientError = false))
+    }
+
+    @Test
+    fun relayPeerSpecPassesWanDirectWithoutLanAndFiltersPrivateLanEndpoints() {
+        val relay = RelayConfig(
+            port = 51821,
+            secret = "d".repeat(64),
+            peers = listOf(
+                EncryptedPeer("1".repeat(64), Ipv4.parse("10.77.0.3"), Endpoint("192.168.1.20", 51820), 15),
+                EncryptedPeer("2".repeat(64), Ipv4.parse("10.77.0.4"), Endpoint("10.0.0.20", 51820), 15),
+                EncryptedPeer("3".repeat(64), Ipv4.parse("10.77.0.5"), Endpoint("203.0.113.10", 51820), 15),
+                EncryptedPeer("4".repeat(64), Ipv4.parse("10.77.0.6"), Endpoint("2001:db8::10", 51820), 15),
+                EncryptedPeer("5".repeat(64), Ipv4.parse("10.77.0.7"), null, 15),
+            ),
+            hubIps = emptyList(),
+        )
+        val server = Endpoint("198.51.100.1", 51821)
+
+        // On cellular (empty underlayLan): WAN IPv4/IPv6 pass through, private IPv4 becomes "-".
+        val cellularSpec = relayPeerSpec(relay, server, emptyList()).trim().lines()
+        assertEquals(
+            listOf(
+                "198.51.100.1:51821 ${"d".repeat(64)}",
+                "10.77.0.3 - ${"1".repeat(64)}",
+                "10.77.0.4 - ${"2".repeat(64)}",
+                "10.77.0.5 203.0.113.10:51820 ${"3".repeat(64)}",
+                "10.77.0.6 [2001:db8::10]:51820 ${"4".repeat(64)}",
+                "10.77.0.7 - ${"5".repeat(64)}",
+            ),
+            cellularSpec,
+        )
+
+        // On Wi-Fi (192.168.1.2/24): matching LAN IP passes, foreign LAN IP is filtered, WAN IPv4/IPv6 pass.
+        val wifiSpec = relayPeerSpec(relay, server, listOf(Prefix.parse("192.168.1.2/24"))).trim().lines()
+        assertEquals(
+            listOf(
+                "198.51.100.1:51821 ${"d".repeat(64)}",
+                "10.77.0.3 192.168.1.20:51820 ${"1".repeat(64)}",
+                "10.77.0.4 - ${"2".repeat(64)}",
+                "10.77.0.5 203.0.113.10:51820 ${"3".repeat(64)}",
+                "10.77.0.6 [2001:db8::10]:51820 ${"4".repeat(64)}",
+                "10.77.0.7 - ${"5".repeat(64)}",
+            ),
+            wifiSpec,
+        )
     }
 }

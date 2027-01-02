@@ -20,6 +20,20 @@ import (
 const (
 	relayHeader = 32
 	maxWG       = 1440
+
+	probeV1ReqKind  = 1
+	probeV1RespKind = 2
+	probeV2ReqKind  = 3
+	probeV2RespKind = 4
+
+	probeV1Len     = 17
+	probeV2ReqLen  = 37
+	probeV2RespLen = 21
+
+	maxCandidates        = 4
+	roamedGrace          = 8 * time.Second
+	candidateTTL         = 10 * time.Second
+	candidateProbeWindow = 2 * time.Second
 )
 
 func wireguardPacket(p []byte) bool {
@@ -86,11 +100,96 @@ type meshEndpoint struct {
 	ip uint32
 }
 
+type probeVersion uint8
+
+const (
+	probeVerUnknown probeVersion = iota
+	probeVerV1
+	probeVerV2
+)
+
+type candidateEntry struct {
+	ep        conn.Endpoint
+	key       string
+	seen      time.Duration
+	probe     probe
+	lastProbe time.Duration
+}
+
+func (c *candidateEntry) fresh(now time.Duration) bool {
+	return c.ep != nil && c.seen > 0 && now >= c.seen && now-c.seen < candidateTTL
+}
+
 type transportPeer struct {
 	endpoint *meshEndpoint
-	direct   conn.Endpoint
-	proof    probe
 	shared   [32]byte
+
+	configured      conn.Endpoint
+	configuredProbe probe
+	configuredVer   probeVersion
+	configuredAltV1 bool
+
+	roamed      conn.Endpoint
+	roamedProbe probe
+
+	candidates []candidateEntry
+}
+
+func (p *transportPeer) activeDirect(now time.Duration) conn.Endpoint {
+	if p.configured != nil && p.configuredProbe.alive(now) {
+		return p.configured
+	}
+	if p.roamed != nil && p.roamedProbe.alive(now) {
+		return p.roamed
+	}
+	return nil
+}
+
+func (p *transportPeer) roamedInGrace(now time.Duration) bool {
+	return p.roamed != nil && p.roamedProbe.provedUntil > 0 && beforeDeadline(now, p.roamedProbe.provedUntil+roamedGrace)
+}
+
+func (p *transportPeer) pruneCandidates(now time.Duration) {
+	n := 0
+	for i := range p.candidates {
+		if p.candidates[i].fresh(now) {
+			if n != i {
+				p.candidates[n] = p.candidates[i]
+			}
+			n++
+		}
+	}
+	clear(p.candidates[n:])
+	p.candidates = p.candidates[:n]
+}
+
+func (p *transportPeer) clearRoaming() {
+	p.configuredProbe.reset()
+	p.configuredVer = probeVerUnknown
+	p.configuredAltV1 = false
+	p.roamed = nil
+	p.roamedProbe.reset()
+	p.candidates = nil
+}
+
+func endpointKey(ep conn.Endpoint) string {
+	if ep == nil {
+		return ""
+	}
+	raw := ep.DstToString()
+	ap, err := netip.ParseAddrPort(raw)
+	if err != nil {
+		return raw
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+}
+
+func isLanEndpoint(ep conn.Endpoint) bool {
+	if ep == nil {
+		return false
+	}
+	ip := ep.DstIP().Unmap()
+	return ip.Is4() && ip.IsPrivate()
 }
 
 type relayBind struct {
@@ -111,6 +210,12 @@ type relayBind struct {
 	metrics      *engineMetrics
 }
 
+func (b *relayBind) clearRoaming() {
+	for _, p := range b.peers {
+		p.clearRoaming()
+	}
+}
+
 func (b *relayBind) ParseEndpoint(text string) (conn.Endpoint, error) {
 	addr, ok := strings.CutPrefix(text, "e2ee/")
 	if !ok {
@@ -129,7 +234,7 @@ func (b *relayBind) ParseEndpoint(text string) (conn.Endpoint, error) {
 }
 
 // First line: resolved relay endpoint and key. Remaining lines: overlay
-// address, optional locally reachable LAN endpoint, and peer public key.
+// address, optional direct endpoint (LAN or WAN), and peer public key.
 func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 	pins, peers, direct, legacy := make(map[uint32]bool), make(map[uint32]*transportPeer), make(map[string]*transportPeer), make(map[string]bool)
 	for line := range strings.SplitSeq(uapi, "\n") {
@@ -138,7 +243,7 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 			if err != nil {
 				return nil, err
 			}
-			legacy[ep.DstToString()] = true
+			legacy[endpointKey(ep)] = true
 		}
 	}
 	if spec == "" {
@@ -158,6 +263,8 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 	if err != nil || len(key) != 32 {
 		return nil, errors.New("invalid relay key")
 	}
+	now := b.elapsed()
+	authorized := b.authorized(now)
 	for _, line := range lines[1:] {
 		f := strings.Fields(line)
 		if len(f) != 3 {
@@ -168,19 +275,47 @@ func (b *relayBind) configure(spec, uapi string) (map[uint32]bool, error) {
 			return nil, err
 		}
 		virt := ep.(*meshEndpoint)
-		p := &transportPeer{endpoint: virt}
+		shared, err := directKey(uapi, f[2])
+		if err != nil {
+			return nil, err
+		}
+		p := &transportPeer{endpoint: virt, shared: shared}
 		if f[1] != "-" {
-			if p.direct, err = b.Bind.ParseEndpoint(f[1]); err != nil {
+			if p.configured, err = b.Bind.ParseEndpoint(f[1]); err != nil {
 				return nil, err
 			}
-			if p.shared, err = directKey(uapi, f[2]); err != nil {
-				return nil, err
+		}
+		if old := b.peers[virt.ip]; old != nil && old.shared == p.shared && authorized {
+			newCfgKey := endpointKey(p.configured)
+			if p.configured != nil && old.configured != nil && endpointKey(old.configured) == newCfgKey {
+				p.configuredProbe = old.configuredProbe
+				p.configuredVer = old.configuredVer
+				p.configuredAltV1 = old.configuredAltV1
 			}
-			addr := p.direct.DstToString()
-			if old := b.peers[virt.ip]; old != nil && old.shared == p.shared && old.direct != nil && old.direct.DstToString() == addr && b.authorized(b.elapsed()) {
-				p.proof = old.proof
+			if old.roamed != nil {
+				if p.configured == nil || endpointKey(old.roamed) != newCfgKey {
+					p.roamed = old.roamed
+					p.roamedProbe = old.roamedProbe
+				} else if !p.configuredProbe.alive(now) && old.roamedProbe.alive(now) {
+					p.configuredProbe = old.roamedProbe
+					p.configuredVer = probeVerV2
+				}
 			}
-			direct[addr] = p
+			newRoamKey := endpointKey(p.roamed)
+			for _, c := range old.candidates {
+				if !c.fresh(now) {
+					continue
+				}
+				if (p.configured != nil && c.key == newCfgKey) || (p.roamed != nil && c.key == newRoamKey) {
+					continue
+				}
+				if len(p.candidates) < maxCandidates {
+					p.candidates = append(p.candidates, c)
+				}
+			}
+		}
+		if p.configured != nil {
+			direct[endpointKey(p.configured)] = p
 		}
 		pins[virt.ip], peers[virt.ip] = true, p
 	}
@@ -233,6 +368,98 @@ func directProof(key [32]byte, challenger, responder uint32, nonce []byte) []byt
 	return mac.Sum(nil)[:16]
 }
 
+func directRequestMAC(key [32]byte, challenger, responder uint32, nonce []byte) []byte {
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write([]byte("warren-direct-req-v2"))
+	var ids [8]byte
+	binary.BigEndian.PutUint32(ids[:], challenger)
+	binary.BigEndian.PutUint32(ids[4:], responder)
+	mac.Write(ids[:])
+	mac.Write(nonce)
+	return mac.Sum(nil)[:16]
+}
+
+func buildProbeV1Request(nonce [16]byte) []byte {
+	pkt := make([]byte, probeV1Len)
+	pkt[0] = probeV1ReqKind
+	copy(pkt[1:], nonce[:])
+	return pkt
+}
+
+func buildProbeV1Reply(shared [32]byte, challenger, responder uint32, nonce []byte) []byte {
+	pkt := make([]byte, probeV1Len)
+	pkt[0] = probeV1RespKind
+	copy(pkt[1:], directProof(shared, challenger, responder, nonce))
+	return pkt
+}
+
+func buildProbeV2Request(shared [32]byte, challenger, responder uint32, nonce [16]byte) []byte {
+	pkt := make([]byte, probeV2ReqLen)
+	pkt[0] = probeV2ReqKind
+	binary.BigEndian.PutUint32(pkt[1:5], challenger)
+	copy(pkt[5:21], nonce[:])
+	copy(pkt[21:37], directRequestMAC(shared, challenger, responder, nonce[:]))
+	return pkt
+}
+
+func buildProbeV2Reply(shared [32]byte, challenger, responder uint32, nonce []byte) []byte {
+	pkt := make([]byte, probeV2RespLen)
+	pkt[0] = probeV2RespKind
+	binary.BigEndian.PutUint32(pkt[1:5], responder)
+	copy(pkt[5:21], directProof(shared, challenger, responder, nonce))
+	return pkt
+}
+
+func verifyDirectReply(pr *probe, now time.Duration, shared [32]byte, challenger, responder uint32, tag []byte) bool {
+	if !pr.pending(now) {
+		return false
+	}
+	if !hmac.Equal(tag, directProof(shared, challenger, responder, pr.nonce[:])) {
+		return false
+	}
+	pr.provedUntil = now + probeTTL
+	pr.pendingUntil = 0
+	return true
+}
+
+func (b *relayBind) sendProbeV1(pr *probe, ep conn.Endpoint, now time.Duration) {
+	nonce := pr.challenge(now)
+	if b.metrics != nil {
+		b.metrics.directProofSent.Add(1)
+	}
+	_ = b.Bind.Send([][]byte{buildProbeV1Request(nonce)}, ep)
+}
+
+func (b *relayBind) sendProbeV2(p *transportPeer, pr *probe, ep conn.Endpoint, now time.Duration) {
+	nonce := pr.challenge(now)
+	if b.metrics != nil {
+		b.metrics.directProofSent.Add(1)
+	}
+	_ = b.Bind.Send([][]byte{buildProbeV2Request(p.shared, b.ip, p.endpoint.ip, nonce)}, ep)
+}
+
+func (b *relayBind) probeConfigured(p *transportPeer, now time.Duration) {
+	if !isLanEndpoint(p.configured) {
+		b.sendProbeV2(p, &p.configuredProbe, p.configured, now)
+		return
+	}
+	if p.configuredProbe.alive(now) {
+		if p.configuredVer == probeVerV1 {
+			b.sendProbeV1(&p.configuredProbe, p.configured, now)
+		} else {
+			b.sendProbeV2(p, &p.configuredProbe, p.configured, now)
+		}
+		return
+	}
+	useV1 := p.configuredAltV1
+	p.configuredAltV1 = !p.configuredAltV1
+	if useV1 {
+		b.sendProbeV1(&p.configuredProbe, p.configured, now)
+	} else {
+		b.sendProbeV2(p, &p.configuredProbe, p.configured, now)
+	}
+}
+
 func (b *relayBind) sendRelay(dst uint32, packet []byte) error {
 	if b.server == nil || b.seq == ^uint64(0) {
 		return nil
@@ -264,11 +491,12 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	defer b.mu.Unlock()
 	now := b.elapsed()
 	if !b.authorized(now) {
+		b.clearRoaming()
 		return nil
 	}
 	peer, ok := ep.(*meshEndpoint)
 	if !ok {
-		if b.legacy[ep.DstToString()] {
+		if b.legacy[endpointKey(ep)] {
 			return b.Bind.Send(bufs, ep)
 		}
 		return nil
@@ -277,13 +505,13 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if p == nil {
 		return nil
 	}
-	if p.direct != nil && beforeDeadline(now, p.proof.provedUntil) {
-		err := b.Bind.Send(bufs, p.direct)
+	if target := p.activeDirect(now); target != nil {
+		err := b.Bind.Send(bufs, target)
 		if b.metrics != nil {
 			if err != nil {
 				b.metrics.directSendErr.Add(1)
 				if b.metrics.rlDirectSend.allow(time.Second) {
-					diagLogf("W", "relay", "direct send to %s (%s) failed: %v", formatIPv4(peer.ip), p.direct.DstToString(), err)
+					diagLogf("W", "relay", "direct send to %s (%s) failed: %v", formatIPv4(peer.ip), target.DstToString(), err)
 				}
 			} else {
 				b.metrics.directTxPkts.Add(uint64(len(bufs)))
@@ -302,7 +530,11 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 func (b *relayBind) tick(now time.Duration) {
-	if b.server == nil || !b.authorized(now) {
+	if b.server == nil {
+		return
+	}
+	if !b.authorized(now) {
+		b.clearRoaming()
 		return
 	}
 	if now >= b.nextRegister {
@@ -311,18 +543,66 @@ func (b *relayBind) tick(now time.Duration) {
 		}
 		b.nextRegister = now + 5*time.Second
 	}
-	for _, p := range b.direct {
-		nonce := p.proof.challenge(now)
-		if b.metrics != nil {
-			b.metrics.directProofSent.Add(1)
+	for _, p := range b.peers {
+		roamedAlive := false
+		if p.roamed != nil {
+			roamedAlive = p.roamedProbe.alive(now)
+			if roamedAlive || p.roamedInGrace(now) {
+				b.sendProbeV2(p, &p.roamedProbe, p.roamed, now)
+			} else {
+				p.roamed = nil
+				p.roamedProbe.reset()
+			}
 		}
-		_ = b.Bind.Send([][]byte{append([]byte{1}, nonce[:]...)}, p.direct)
+		if p.configured != nil && (!roamedAlive || isLanEndpoint(p.configured)) {
+			b.probeConfigured(p, now)
+		}
+		p.pruneCandidates(now)
+		for i := range p.candidates {
+			p.candidates[i].lastProbe = now
+			b.sendProbeV2(p, &p.candidates[i].probe, p.candidates[i].ep, now)
+		}
 	}
 }
 
 func (b *relayBind) proved(ip uint32, now time.Duration) bool {
+	if !b.authorized(now) {
+		b.clearRoaming()
+		return false
+	}
 	p := b.peers[ip]
-	return p != nil && p.direct != nil && beforeDeadline(now, p.proof.provedUntil)
+	return p != nil && p.activeDirect(now) != nil
+}
+
+func (b *relayBind) matchWireGuardPeer(addr string, now time.Duration) *transportPeer {
+	// Priority 1: active proven configured or roamed.
+	if p := b.direct[addr]; p != nil && p.configuredProbe.alive(now) {
+		return p
+	}
+	for _, p := range b.peers {
+		if p.roamed != nil && endpointKey(p.roamed) == addr && p.roamedProbe.alive(now) {
+			return p
+		}
+	}
+	// Priority 2: configured (unproven).
+	if p := b.direct[addr]; p != nil {
+		return p
+	}
+	// Priority 2.5: roamed within grace window.
+	for _, p := range b.peers {
+		if p.roamedInGrace(now) && endpointKey(p.roamed) == addr {
+			return p
+		}
+	}
+	// Priority 3: fresh authenticated candidate.
+	for _, p := range b.peers {
+		for i := range p.candidates {
+			if p.candidates[i].fresh(now) && p.candidates[i].key == addr {
+				return p
+			}
+		}
+	}
+	return nil
 }
 
 func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint) {
@@ -330,10 +610,11 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 	defer b.mu.Unlock()
 	now := b.elapsed()
 	if !b.authorized(now) {
+		b.clearRoaming()
 		return 0, nil
 	}
-	addr := ep.DstToString()
-	if b.server != nil && addr == b.server.DstToString() {
+	addr := endpointKey(ep)
+	if b.server != nil && addr == endpointKey(b.server) {
 		if len(frame) < relayHeader || len(frame) > relayHeader+maxWG || binary.BigEndian.Uint32(frame[4:]) != b.ip ||
 			!hmac.Equal(frame[16:32], relayTag(b.key[:], true, frame)) {
 			if b.metrics != nil {
@@ -372,34 +653,154 @@ func (b *relayBind) receive(frame []byte, ep conn.Endpoint) (int, conn.Endpoint)
 		}
 		return 0, nil
 	}
-	if p := b.direct[addr]; p != nil {
-		if wireguardPacket(frame) {
+
+	// Probe v2 Request (37 bytes): self-identifying & authenticated.
+	if len(frame) == probeV2ReqLen && frame[0] == probeV2ReqKind {
+		senderIP := binary.BigEndian.Uint32(frame[1:5])
+		p := b.peers[senderIP]
+		if p == nil {
 			if b.metrics != nil {
-				b.metrics.directRxPkts.Add(1)
+				b.metrics.relayDropUnknown.Add(1)
 			}
-			return len(frame), p.endpoint
+			return 0, nil
 		}
-		if len(frame) == 17 {
-			switch frame[0] {
-			case 1:
-				frame[0] = 2
-				copy(frame[1:], directProof(p.shared, p.endpoint.ip, b.ip, frame[1:]))
-				_ = b.Bind.Send([][]byte{frame}, p.direct)
-			case 2:
-				if hmac.Equal(frame[1:], directProof(p.shared, b.ip, p.endpoint.ip, p.proof.nonce[:])) {
-					wasProved := beforeDeadline(now, p.proof.provedUntil)
-					p.proof.response(now, p.proof.nonce[:])
-					if b.metrics != nil {
-						b.metrics.directProofResp.Add(1)
+		if !hmac.Equal(frame[21:37], directRequestMAC(p.shared, senderIP, b.ip, frame[5:21])) {
+			if b.metrics != nil {
+				b.metrics.relayDropAuth.Add(1)
+			}
+			return 0, nil
+		}
+		_ = b.Bind.Send([][]byte{buildProbeV2Reply(p.shared, senderIP, b.ip, frame[5:21])}, ep)
+		matchesConfigured := p.configured != nil && endpointKey(p.configured) == addr
+		matchesRoamed := p.roamed != nil && endpointKey(p.roamed) == addr
+		if !matchesConfigured && !matchesRoamed {
+			p.pruneCandidates(now)
+			idx := -1
+			for i := range p.candidates {
+				if p.candidates[i].key == addr {
+					idx = i
+					break
+				}
+			}
+			if idx >= 0 {
+				c := &p.candidates[idx]
+				c.ep = ep
+				c.seen = now
+				if c.lastProbe == 0 || now < c.lastProbe || now-c.lastProbe >= candidateProbeWindow {
+					c.lastProbe = now
+					b.sendProbeV2(p, &c.probe, ep, now)
+				}
+			} else if len(p.candidates) < maxCandidates {
+				p.candidates = append(p.candidates, candidateEntry{
+					ep:        ep,
+					key:       addr,
+					seen:      now,
+					lastProbe: now,
+				})
+				c := &p.candidates[len(p.candidates)-1]
+				b.sendProbeV2(p, &c.probe, ep, now)
+			}
+		}
+		return 0, nil
+	}
+
+	// Probe v2 Reply (21 bytes).
+	if len(frame) == probeV2RespLen && frame[0] == probeV2RespKind {
+		responderIP := binary.BigEndian.Uint32(frame[1:5])
+		p := b.peers[responderIP]
+		if p == nil {
+			if b.metrics != nil {
+				b.metrics.relayDropUnknown.Add(1)
+			}
+			return 0, nil
+		}
+		tag := frame[5:21]
+		switch {
+		case p.configured != nil && endpointKey(p.configured) == addr:
+			wasProved := p.configuredProbe.alive(now)
+			if verifyDirectReply(&p.configuredProbe, now, p.shared, b.ip, responderIP, tag) {
+				p.configuredVer = probeVerV2
+				if b.metrics != nil {
+					b.metrics.directProofResp.Add(1)
+				}
+				if !wasProved {
+					diagLogf("I", "relay", "direct path proved (v2) peer=%s ep=%s", formatIPv4(responderIP), addr)
+				}
+			}
+		case p.roamed != nil && endpointKey(p.roamed) == addr:
+			wasProved := p.roamedProbe.alive(now)
+			if verifyDirectReply(&p.roamedProbe, now, p.shared, b.ip, responderIP, tag) {
+				p.roamed = ep
+				if b.metrics != nil {
+					b.metrics.directProofResp.Add(1)
+				}
+				if !wasProved {
+					diagLogf("I", "relay", "direct path proved (roamed) peer=%s ep=%s", formatIPv4(responderIP), addr)
+				}
+			}
+		default:
+			for i := range p.candidates {
+				c := &p.candidates[i]
+				if c.fresh(now) && c.key == addr {
+					if verifyDirectReply(&c.probe, now, p.shared, b.ip, responderIP, tag) {
+						p.roamed = ep
+						p.roamedProbe = c.probe
+						p.candidates = nil
+						for ip, other := range b.peers {
+							if ip != responderIP && other.roamed != nil && endpointKey(other.roamed) == addr {
+								other.roamed = nil
+								other.roamedProbe.reset()
+							}
+						}
+						if b.metrics != nil {
+							b.metrics.directProofResp.Add(1)
+						}
+						diagLogf("I", "relay", "direct path roamed peer=%s ep=%s", formatIPv4(responderIP), addr)
 					}
-					if !wasProved && beforeDeadline(now, p.proof.provedUntil) {
-						diagLogf("I", "relay", "direct path proved peer=%s ep=%s", formatIPv4(p.endpoint.ip), addr)
-					}
+					break
 				}
 			}
 		}
 		return 0, nil
 	}
+
+	// Probe v1 (17 bytes, legacy): only accept from a peer's configured endpoint.
+	if len(frame) == probeV1Len && (frame[0] == probeV1ReqKind || frame[0] == probeV1RespKind) {
+		p := b.direct[addr]
+		if p == nil {
+			if b.metrics != nil {
+				b.metrics.relayDropUnknown.Add(1)
+			}
+			return 0, nil
+		}
+		switch frame[0] {
+		case probeV1ReqKind:
+			_ = b.Bind.Send([][]byte{buildProbeV1Reply(p.shared, p.endpoint.ip, b.ip, frame[1:17])}, ep)
+		case probeV1RespKind:
+			wasProved := p.configuredProbe.alive(now)
+			if verifyDirectReply(&p.configuredProbe, now, p.shared, b.ip, p.endpoint.ip, frame[1:17]) {
+				p.configuredVer = probeVerV1
+				if b.metrics != nil {
+					b.metrics.directProofResp.Add(1)
+				}
+				if !wasProved {
+					diagLogf("I", "relay", "direct path proved (v1) peer=%s ep=%s", formatIPv4(p.endpoint.ip), addr)
+				}
+			}
+		}
+		return 0, nil
+	}
+
+	// Direct WireGuard packets from proven, configured, or fresh candidate peers.
+	if wireguardPacket(frame) {
+		if p := b.matchWireGuardPeer(addr, now); p != nil {
+			if b.metrics != nil {
+				b.metrics.directRxPkts.Add(1)
+			}
+			return len(frame), p.endpoint
+		}
+	}
+
 	// Legacy peers use WireGuard's native datagram sizes and validation.
 	if b.legacy[addr] {
 		return len(frame), ep
