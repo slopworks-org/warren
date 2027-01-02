@@ -3,13 +3,20 @@ package main
 import (
 	"bytes"
 	"crypto/hmac"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
 )
 
 type sentDatagram struct {
@@ -802,5 +809,652 @@ func TestMatchWireGuardPeerRoamedGraceWindow(t *testing.T) {
 	now = time.Second + 16*time.Second
 	if n, got := b.receive(wg, roamEP); n != 0 || got != nil {
 		t.Fatal("expected inbound WG packet to be dropped after 16s total roamed window")
+	}
+}
+
+type mockRelayPeer struct {
+	key        [32]byte
+	window     replayWindow
+	bound      netip.AddrPort
+	pending    netip.AddrPort
+	pendingSeq uint64
+	downSeq    uint64
+}
+
+type mockRelayServer struct {
+	conn           *net.UDPConn
+	addr           string
+	challengeDelay time.Duration
+
+	mu             sync.Mutex
+	closed         bool
+	nextChallenge  uint64
+	peers          map[uint32]*mockRelayPeer
+	registers      map[uint32][]time.Time
+	confirms       map[uint32][]time.Time
+	droppedUnbound atomic.Uint64
+	forwarded      atomic.Uint64
+	regCh          chan uint32
+	wg             sync.WaitGroup
+}
+
+func newMockRelayServer(t *testing.T, initialKeys map[uint32][]byte, challengeDelay time.Duration) *mockRelayServer {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	requireOK(t, err)
+	s := &mockRelayServer{
+		conn:           c,
+		addr:           c.LocalAddr().String(),
+		challengeDelay: challengeDelay,
+		nextChallenge:  1000,
+		peers:          make(map[uint32]*mockRelayPeer),
+		registers:      make(map[uint32][]time.Time),
+		confirms:       make(map[uint32][]time.Time),
+		regCh:          make(chan uint32, 64),
+	}
+	for ip, k := range initialKeys {
+		var key [32]byte
+		copy(key[:], k)
+		s.peers[ip] = &mockRelayPeer{key: key}
+	}
+	s.wg.Add(1)
+	go s.serve()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		_ = s.conn.Close()
+		s.wg.Wait()
+	})
+	return s
+}
+
+func (s *mockRelayServer) rotateKey(ip uint32, newKey []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var key [32]byte
+	copy(key[:], newKey)
+	s.peers[ip] = &mockRelayPeer{key: key}
+	delete(s.registers, ip)
+	delete(s.confirms, ip)
+}
+
+func (s *mockRelayServer) isBound(ip uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.peers[ip]
+	return p != nil && p.bound.IsValid()
+}
+
+func (s *mockRelayServer) registerCount(ip uint32) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.registers[ip])
+}
+
+func (s *mockRelayServer) confirmCount(ip uint32) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.confirms[ip])
+}
+
+func (s *mockRelayServer) serve() {
+	defer s.wg.Done()
+	var buf [2048]byte
+	for {
+		n, addr, err := s.conn.ReadFromUDPAddrPort(buf[:])
+		if err != nil {
+			return
+		}
+		frame := buf[:n]
+		if n < relayHeader {
+			continue
+		}
+		src := binary.BigEndian.Uint32(frame)
+		dst := binary.BigEndian.Uint32(frame[4:])
+		seq := binary.BigEndian.Uint64(frame[8:])
+
+		s.mu.Lock()
+		p := s.peers[src]
+		if p == nil || !hmac.Equal(frame[16:32], relayTag(p.key[:], false, frame)) {
+			s.mu.Unlock()
+			continue
+		}
+		if dst == src {
+			if p.pending.IsValid() && p.pending == addr && p.pendingSeq == seq {
+				p.bound = addr
+				p.pending = netip.AddrPort{}
+				p.pendingSeq = 0
+				s.confirms[src] = append(s.confirms[src], time.Now())
+			}
+			s.mu.Unlock()
+			continue
+		}
+		if !p.window.accept(seq) {
+			s.mu.Unlock()
+			continue
+		}
+		if dst == 0 {
+			s.registers[src] = append(s.registers[src], time.Now())
+			select {
+			case s.regCh <- src:
+			default:
+			}
+			if p.bound != addr {
+				s.nextChallenge++
+				challengeSeq := s.nextChallenge
+				p.pending = addr
+				p.pendingSeq = challengeSeq
+				key := p.key
+				delay := s.challengeDelay
+				if delay <= 0 {
+					_, _ = s.conn.WriteToUDPAddrPort(sealRelay(key[:], true, 0, src, challengeSeq, nil), addr)
+				} else {
+					s.wg.Add(1)
+					time.AfterFunc(delay, func() {
+						defer s.wg.Done()
+						s.mu.Lock()
+						closed := s.closed
+						s.mu.Unlock()
+						if closed {
+							return
+						}
+						_, _ = s.conn.WriteToUDPAddrPort(sealRelay(key[:], true, 0, src, challengeSeq, nil), addr)
+					})
+				}
+			}
+			s.mu.Unlock()
+			continue
+		}
+		// Peer datagram: drop if source is not bound (mirrors crates/server/src/relay.rs).
+		if p.bound != addr {
+			s.droppedUnbound.Add(1)
+			s.mu.Unlock()
+			continue
+		}
+		dp := s.peers[dst]
+		if dp == nil || !dp.bound.IsValid() || !wireguardPacket(frame[relayHeader:]) {
+			s.mu.Unlock()
+			continue
+		}
+		dp.downSeq++
+		out := sealRelay(dp.key[:], true, src, dst, dp.downSeq, frame[relayHeader:])
+		to := dp.bound
+		s.mu.Unlock()
+		_, _ = s.conn.WriteToUDPAddrPort(out, to)
+		s.forwarded.Add(1)
+	}
+}
+
+type immediateRelayLab struct {
+	elapsed      atomic.Int64
+	clientTun    *memoryTun
+	client       *engine
+	clientSecret string
+	clientPub    string
+	gwTun        *memoryTun
+	gwPub        string
+	gwBind       *relayBind
+	relay        *mockRelayServer
+}
+
+func (l *immediateRelayLab) now() time.Duration { return time.Duration(l.elapsed.Load()) }
+
+func newImmediateRelayLab(t *testing.T, challengeDelay time.Duration, startProbeLoop bool) *immediateRelayLab {
+	t.Helper()
+	l := &immediateRelayLab{}
+	l.elapsed.Store(int64(time.Second))
+
+	clientKey := bytes.Repeat([]byte{0x11}, 32)
+	gwKey := bytes.Repeat([]byte{0x22}, 32)
+	l.relay = newMockRelayServer(t, map[uint32][]byte{
+		testClientIP: clientKey,
+		testGW1IP:    gwKey,
+	}, challengeDelay)
+
+	var gwSecret string
+	l.clientSecret, l.clientPub = keys(t)
+	gwSecret, l.gwPub = keys(t)
+
+	// Bring up the gateway peer and bind it on the relay first.
+	l.gwTun = memoryBuf(16)
+	dummy := engine{forwarding: true, lease: time.Hour, elapsed: l.now}
+	l.gwBind = &relayBind{Bind: conn.NewStdNetBind(), mu: &dummy.mu, ip: testGW1IP, elapsed: l.now, authorized: dummy.authorized}
+	gwDev := device.NewDevice(l.gwTun, l.gwBind, device.NewLogger(device.LogLevelSilent, ""))
+	t.Cleanup(gwDev.Close)
+	requireOK(t, gwDev.Up())
+	gwUAPI := uapi(gwSecret, l.clientPub, "e2ee/10.77.0.2", "10.77.0.2/32")
+	_, err := l.gwBind.configure(fmt.Sprintf("%s %x\n10.77.0.2 - %s", l.relay.addr, gwKey, l.clientPub), gwUAPI)
+	requireOK(t, err)
+	requireOK(t, gwDev.IpcSet(gwUAPI))
+	l.gwBind.mu.Lock()
+	l.gwBind.tick(l.now())
+	l.gwBind.mu.Unlock()
+	await(t, 2*time.Second, func() bool { return l.relay.isBound(testGW1IP) })
+
+	// Bring up the client engine.
+	l.clientTun = memoryBuf(16)
+	l.client, err = newEngine(l.clientTun, testClientIP, testControlIP, 7180, l.now)
+	requireOK(t, err)
+	t.Cleanup(l.client.close)
+	l.client.setForwarding(true)
+	if startProbeLoop {
+		l.client.work.Add(1)
+		go l.client.probeLAN()
+	}
+	return l
+}
+
+func (l *immediateRelayLab) configureClient(t *testing.T, key []byte) {
+	t.Helper()
+	cfg := uapi(l.clientSecret, l.gwPub, "e2ee/10.77.0.3", "10.77.0.3/32")
+	spec := fmt.Sprintf("%s %x\n10.77.0.3 - %s", l.relay.addr, key, l.gwPub)
+	requireOK(t, l.client.configurePeers(cfg, "10.77.0.3", spec, l.now()+60*time.Second))
+}
+
+func (l *immediateRelayLab) waitForRegister(timeout time.Duration) (time.Duration, bool) {
+	start := time.Now()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case ip := <-l.relay.regCh:
+			if ip == testClientIP {
+				return time.Since(start), true
+			}
+		case <-timer.C:
+			return 0, false
+		}
+	}
+}
+
+func TestRelayImmediateRegistrationAndHandshakeOnFreshConnect(t *testing.T) {
+	l := newImmediateRelayLab(t, 40*time.Millisecond, false)
+	start := time.Now()
+	l.configureClient(t, bytes.Repeat([]byte{0x11}, 32))
+	// Immediately inject an application packet to trigger wg-lan handshake initiation.
+	l.clientTun.read <- ipPacket(testClientIP, testGW1IP, 42)
+
+	regWait, regOK := l.waitForRegister(500 * time.Millisecond)
+	var dataWait time.Duration
+	var dataOK bool
+	select {
+	case pkt := <-l.gwTun.written:
+		if len(pkt) != 21 || pkt[20] != 42 {
+			t.Fatalf("unexpected payload delivered to gateway: %x", pkt)
+		}
+		dataWait = time.Since(start)
+		dataOK = true
+	case <-time.After(2 * time.Second):
+	}
+	t.Logf("fresh connect (no probeLAN): regOK=%t regWait=%v dataOK=%t dataWait=%v droppedUnbound=%d forwarded=%d bound=%t",
+		regOK, regWait, dataOK, dataWait, l.relay.droppedUnbound.Load(), l.relay.forwarded.Load(), l.relay.isBound(testClientIP))
+	if !regOK {
+		t.Fatal("register did not arrive within 500ms of configurePeers")
+	}
+	if !dataOK {
+		t.Fatal("first encrypted packet did not reach gateway within 2s (likely stuck waiting on 5s REKEY_TIMEOUT)")
+	}
+}
+
+func TestRelayImmediateRegistrationAndHandshakeOnKeyRotation(t *testing.T) {
+	l := newImmediateRelayLab(t, 40*time.Millisecond, false)
+	l.configureClient(t, bytes.Repeat([]byte{0x11}, 32))
+	l.clientTun.read <- ipPacket(testClientIP, testGW1IP, 1)
+	select {
+	case pkt := <-l.gwTun.written:
+		if len(pkt) != 21 || pkt[20] != 1 {
+			t.Fatalf("unexpected initial packet: %x", pkt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial handshake/data packet did not complete within 2s")
+	}
+	// Drain any queued register notifications from the initial session.
+	for len(l.relay.regCh) > 0 {
+		<-l.relay.regCh
+	}
+	droppedBefore := l.relay.droppedUnbound.Load()
+
+	// Rotate the client's relay session key (clears server binding just like crates/server/src/relay.rs::credential).
+	newKey := bytes.Repeat([]byte{0x33}, 32)
+	l.relay.rotateKey(testClientIP, newKey)
+	start := time.Now()
+	l.configureClient(t, newKey)
+	l.clientTun.read <- ipPacket(testClientIP, testGW1IP, 99)
+
+	regWait, regOK := l.waitForRegister(500 * time.Millisecond)
+	var dataWait time.Duration
+	var dataOK bool
+	select {
+	case pkt := <-l.gwTun.written:
+		if len(pkt) != 21 || pkt[20] != 99 {
+			t.Fatalf("unexpected post-rotation packet: %x", pkt)
+		}
+		dataWait = time.Since(start)
+		dataOK = true
+	case <-time.After(2 * time.Second):
+	}
+	t.Logf("key rotation (no probeLAN): regOK=%t regWait=%v dataOK=%t dataWait=%v droppedUnboundDelta=%d forwarded=%d bound=%t",
+		regOK, regWait, dataOK, dataWait, l.relay.droppedUnbound.Load()-droppedBefore, l.relay.forwarded.Load(), l.relay.isBound(testClientIP))
+	if !regOK {
+		t.Fatal("register after key rotation did not arrive within 500ms of configurePeers")
+	}
+	if !dataOK {
+		t.Fatal("post-rotation encrypted packet did not reach gateway within 2s (likely stuck waiting on 5s REKEY_TIMEOUT)")
+	}
+}
+
+type failableCapturingBind struct {
+	conn.Bind
+	sent    []sentDatagram
+	failErr error
+}
+
+func (b *failableCapturingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	if b.failErr != nil {
+		return b.failErr
+	}
+	for _, buf := range bufs {
+		b.sent = append(b.sent, sentDatagram{
+			pkt: append([]byte(nil), buf...),
+			dst: ep.DstToString(),
+		})
+	}
+	return nil
+}
+
+func (b *failableCapturingBind) drain() []sentDatagram {
+	out := b.sent
+	b.sent = nil
+	return out
+}
+
+func makeWGInit(tag byte) []byte {
+	pkt := make([]byte, wgInitiationLen)
+	binary.LittleEndian.PutUint32(pkt, 1)
+	pkt[4] = tag
+	return pkt
+}
+
+func makeWGResp(tag byte) []byte {
+	pkt := make([]byte, wgResponseLen)
+	binary.LittleEndian.PutUint32(pkt, 2)
+	pkt[4] = tag
+	return pkt
+}
+
+func makeWGData(tag byte) []byte {
+	pkt := make([]byte, 32)
+	binary.LittleEndian.PutUint32(pkt, 4)
+	pkt[16] = tag
+	return pkt
+}
+
+func TestRelayRegisterOrderingFailClosedAndInterval(t *testing.T) {
+	now := time.Second
+	e := &engine{
+		local:      testClientIP,
+		forwarding: false,
+		lease:      60 * time.Second,
+		elapsed:    func() time.Duration { return now },
+	}
+	writer := &failableCapturingBind{Bind: conn.NewStdNetBind()}
+	b := &relayBind{Bind: writer, mu: &e.mu, ip: testClientIP, elapsed: e.elapsed, authorized: e.authorized}
+	e.relay = b
+
+	localSK, _ := keys(t)
+	_, peerPK := keys(t)
+	relayKey := bytes.Repeat([]byte{0x44}, 32)
+	spec := fmt.Sprintf("198.51.100.1:51821 %x\n10.77.0.3 - %s", relayKey, peerPK)
+	cfg := fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK)
+
+	// Fail closed while forwarding is false.
+	_, err := b.configure(spec, cfg)
+	requireOK(t, err)
+	b.beginConfigure()
+	b.finishConfigure(now)
+	if got := writer.drain(); len(got) != 0 {
+		t.Fatalf("expected zero datagrams when unauthorized, got %d", len(got))
+	}
+
+	// setForwarding(true) with an already-installed valid lease sends register immediately.
+	e.setForwarding(true)
+	sent := writer.drain()
+	if len(sent) != 1 || len(sent[0].pkt) != relayHeader || binary.BigEndian.Uint32(sent[0].pkt[4:]) != 0 {
+		t.Fatalf("expected single register frame on setForwarding(true), got %+v", sent)
+	}
+
+	// Calling tick or registerIfDue within 5s does not duplicate register.
+	now += 4 * time.Second
+	b.mu.Lock()
+	b.tick(now)
+	b.registerIfDue(now)
+	b.mu.Unlock()
+	if got := writer.drain(); len(got) != 0 {
+		t.Fatalf("expected no duplicate register within 5s interval, got %d", len(got))
+	}
+
+	// At +5s, a transient Send failure must NOT suppress retry.
+	now += time.Second
+	writer.failErr = errors.New("transient send error")
+	b.mu.Lock()
+	b.registerIfDue(now)
+	b.mu.Unlock()
+	if b.nextRegister != now {
+		t.Fatalf("expected nextRegister to stay %v on send failure, got %v", now, b.nextRegister)
+	}
+	writer.failErr = nil
+	b.mu.Lock()
+	b.registerIfDue(now)
+	b.mu.Unlock()
+	sent = writer.drain()
+	if len(sent) != 1 || binary.BigEndian.Uint32(sent[0].pkt[4:]) != 0 {
+		t.Fatalf("expected register retry immediately after transient error, got %+v", sent)
+	}
+	if b.nextRegister != now+5*time.Second {
+		t.Fatalf("expected nextRegister=%v after successful send, got %v", now+5*time.Second, b.nextRegister)
+	}
+
+	// Expired lease during finishConfigure emits zero datagrams and clears pending state.
+	b.beginConfigure()
+	b.recordPendingInit(testGW1IP, makeWGInit(7), now)
+	e.lease = now
+	b.finishConfigure(now)
+	if got := writer.drain(); len(got) != 0 {
+		t.Fatalf("expected zero datagrams on expired finishConfigure, got %d", len(got))
+	}
+	if len(b.pendingInit) != 0 || b.nextRegister != 0 {
+		t.Fatal("expired finishConfigure did not clear pendingInit and nextRegister")
+	}
+}
+
+func TestRelayPendingInitReplayOrderingAndClearing(t *testing.T) {
+	now := time.Second
+	e := &engine{
+		local:      testClientIP,
+		forwarding: true,
+		lease:      120 * time.Second,
+		elapsed:    func() time.Duration { return now },
+	}
+	capBind := &capturingBind{Bind: conn.NewStdNetBind()}
+	b := &relayBind{Bind: capBind, mu: &e.mu, ip: testClientIP, elapsed: e.elapsed, authorized: e.authorized}
+	e.relay = b
+
+	ep := func(s string) conn.Endpoint {
+		t.Helper()
+		parsed, err := b.ParseEndpoint(s)
+		requireOK(t, err)
+		return parsed
+	}
+	serverEP := ep("198.51.100.1:51821")
+	directEP := ep("203.0.113.50:51820")
+	meshEP := ep("e2ee/10.77.0.3")
+	relayKey := bytes.Repeat([]byte{0x55}, 32)
+	localSK, _ := keys(t)
+	_, peerPK := keys(t)
+	spec := fmt.Sprintf("%s %x\n10.77.0.3 %s %s", serverEP.DstToString(), relayKey, directEP.DstToString(), peerPK)
+	cfg := fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK)
+	_, err := b.configure(spec, cfg)
+	requireOK(t, err)
+
+	// Non-initiation packet (type 4 transport data) must not be recorded for replay.
+	requireOK(t, b.Send([][]byte{makeWGData(1)}, meshEP))
+	capBind.drain()
+	if len(b.pendingInit) != 0 {
+		t.Fatal("type-4 data packet was recorded in pendingInit")
+	}
+
+	// Send initiation over relay -> recorded, then challenge replies confirm BEFORE replayed initiation with fresh seq.
+	initPkt := makeWGInit(0xab)
+	requireOK(t, b.Send([][]byte{initPkt}, meshEP))
+	sent := capBind.drain()
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 initial send, got %d", len(sent))
+	}
+	initSeq := binary.BigEndian.Uint64(sent[0].pkt[8:])
+	b.receive(sealRelay(relayKey, true, 0, testClientIP, 777, nil), serverEP)
+	sent = capBind.drain()
+	if len(sent) != 2 {
+		t.Fatalf("expected confirm + replayed initiation, got %d datagrams", len(sent))
+	}
+	if len(sent[0].pkt) != relayHeader || binary.BigEndian.Uint32(sent[0].pkt[4:]) != testClientIP || binary.BigEndian.Uint64(sent[0].pkt[8:]) != 777 {
+		t.Fatalf("first datagram must be challenge confirm seq=777, got dst=%d seq=%d len=%d",
+			binary.BigEndian.Uint32(sent[0].pkt[4:]), binary.BigEndian.Uint64(sent[0].pkt[8:]), len(sent[0].pkt))
+	}
+	replayed := sent[1].pkt
+	if binary.BigEndian.Uint32(replayed[4:]) != testGW1IP || !bytes.Equal(replayed[relayHeader:], initPkt) {
+		t.Fatal("second datagram was not the replayed MessageInitiation")
+	}
+	if replaySeq := binary.BigEndian.Uint64(replayed[8:]); replaySeq <= initSeq {
+		t.Fatalf("replayed initiation must use a fresh seq > %d, got %d", initSeq, replaySeq)
+	}
+
+	// Single replay per challenge: a second challenge does not replay again.
+	b.receive(sealRelay(relayKey, true, 0, testClientIP, 778, nil), serverEP)
+	sent = capBind.drain()
+	if len(sent) != 1 {
+		t.Fatalf("expected only confirm on second challenge, got %d datagrams", len(sent))
+	}
+
+	// MessageResponse over relay clears pendingInit.
+	requireOK(t, b.Send([][]byte{makeWGInit(0x01)}, meshEP))
+	capBind.drain()
+	b.receive(sealRelay(relayKey, true, testGW1IP, testClientIP, 1, makeWGResp(0x01)), serverEP)
+	if len(b.pendingInit) != 0 {
+		t.Fatal("relayed MessageResponse did not clear pendingInit")
+	}
+
+	// Unauthenticated direct 92-byte MessageResponse must NOT clear pendingInit.
+	requireOK(t, b.Send([][]byte{makeWGInit(0x02)}, meshEP))
+	capBind.drain()
+	b.receive(makeWGResp(0x02), directEP)
+	if _, ok := b.pendingInit[testGW1IP]; !ok {
+		t.Fatal("unauthenticated direct MessageResponse must not clear pendingInit")
+	}
+	delete(b.pendingInit, testGW1IP)
+
+	// Expiration after pendingInitTTL (5s) skips replay.
+	requireOK(t, b.Send([][]byte{makeWGInit(0x03)}, meshEP))
+	capBind.drain()
+	now += pendingInitTTL
+	b.receive(sealRelay(relayKey, true, 0, testClientIP, 779, nil), serverEP)
+	if got := capBind.drain(); len(got) != 1 {
+		t.Fatalf("expired pendingInit should not replay, got %d datagrams", len(got))
+	}
+
+	// Skipped when peer already has an active direct path.
+	requireOK(t, b.Send([][]byte{makeWGInit(0x04)}, meshEP))
+	capBind.drain()
+	b.peers[testGW1IP].configuredProbe.provedUntil = now + probeTTL
+	b.receive(sealRelay(relayKey, true, 0, testClientIP, 780, nil), serverEP)
+	if got := capBind.drain(); len(got) != 1 {
+		t.Fatalf("pendingInit should be skipped when peer has activeDirect, got %d datagrams", len(got))
+	}
+	b.peers[testGW1IP].configuredProbe.reset()
+
+	// Cleared by clearRoaming(), unauthorized receive/Send, and reconfigure.
+	requireOK(t, b.Send([][]byte{makeWGInit(0x05)}, meshEP))
+	capBind.drain()
+	b.clearRoaming()
+	if len(b.pendingInit) != 0 {
+		t.Fatal("clearRoaming did not clear pendingInit")
+	}
+	requireOK(t, b.Send([][]byte{makeWGInit(0x06)}, meshEP))
+	capBind.drain()
+	_, err = b.configure(spec, cfg)
+	requireOK(t, err)
+	if len(b.pendingInit) != 0 {
+		t.Fatal("configure did not clear pendingInit")
+	}
+	requireOK(t, b.Send([][]byte{makeWGInit(0x07)}, meshEP))
+	capBind.drain()
+	_, err = b.configure("", cfg)
+	requireOK(t, err)
+	if len(b.pendingInit) != 0 || b.nextRegister != 0 {
+		t.Fatal("configure(\"\") did not clear pendingInit and nextRegister")
+	}
+}
+
+func TestRelayKeepaliveStagingAuthorizedAndUnauthorized(t *testing.T) {
+	// Unauthorized/expired: IpcSet with persistent_keepalive_interval>0 must emit ZERO datagrams.
+	now := time.Second
+	e := &engine{
+		local:      testClientIP,
+		forwarding: false,
+		lease:      0,
+		elapsed:    func() time.Duration { return now },
+	}
+	capBind := &capturingBind{Bind: conn.NewStdNetBind()}
+	b := &relayBind{Bind: capBind, mu: &e.mu, ip: testClientIP, elapsed: e.elapsed, authorized: e.authorized}
+	e.relay = b
+
+	localSK, _ := keys(t)
+	_, peerPK := keys(t)
+	spec := fmt.Sprintf("198.51.100.1:51821 %x\n10.77.0.3 - %s", bytes.Repeat([]byte{0x66}, 32), peerPK)
+	cfg := fmt.Sprintf("private_key=%s\nreplace_peers=true\n", localSK)
+	_, err := b.configure(spec, cfg)
+	requireOK(t, err)
+
+	b.beginConfigure()
+	meshEP, err := b.ParseEndpoint("e2ee/10.77.0.3")
+	requireOK(t, err)
+	requireOK(t, b.Send([][]byte{makeWGInit(0x99)}, meshEP))
+	if got := capBind.drain(); len(got) != 0 {
+		t.Fatalf("staged Send during configure must not emit datagrams, got %d", len(got))
+	}
+	if len(b.stagedInit) != 1 {
+		t.Fatalf("expected 1 staged initiation, got %d", len(b.stagedInit))
+	}
+	b.finishConfigure(now)
+	if got := capBind.drain(); len(got) != 0 {
+		t.Fatalf("unauthorized finishConfigure must emit zero datagrams, got %d", len(got))
+	}
+	if len(b.stagedInit) != 0 {
+		t.Fatal("finishConfigure did not clear stagedInit")
+	}
+
+	// Authorized: real engine + wireguard-go with persistent_keepalive_interval=25 completes
+	// handshake via staged initiation well under the 5s REKEY_TIMEOUT without probeLAN running.
+	l := newImmediateRelayLab(t, 40*time.Millisecond, false)
+	start := time.Now()
+	cfgKA := uapi(l.clientSecret, l.gwPub, "e2ee/10.77.0.3", "10.77.0.3/32") + "persistent_keepalive_interval=25\n"
+	specKA := fmt.Sprintf("%s %x\n10.77.0.3 - %s", l.relay.addr, bytes.Repeat([]byte{0x11}, 32), l.gwPub)
+	requireOK(t, l.client.configurePeers(cfgKA, "10.77.0.3", specKA, l.now()+60*time.Second))
+
+	regWait, regOK := l.waitForRegister(500 * time.Millisecond)
+	if !regOK {
+		t.Fatal("keepalive configurePeers did not send register within 500ms")
+	}
+	// Verify handshake + packet delivery completes quickly without waiting 5s.
+	l.clientTun.read <- ipPacket(testClientIP, testGW1IP, 55)
+	select {
+	case pkt := <-l.gwTun.written:
+		if len(pkt) != 21 || pkt[20] != 55 {
+			t.Fatalf("unexpected payload: %x", pkt)
+		}
+		t.Logf("keepalive authorized (no probeLAN): regWait=%v dataWait=%v droppedUnbound=%d forwarded=%d",
+			regWait, time.Since(start), l.relay.droppedUnbound.Load(), l.relay.forwarded.Load())
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepalive handshake/data packet stalled past 2s")
 	}
 }
