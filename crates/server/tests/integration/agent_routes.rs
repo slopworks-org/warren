@@ -459,3 +459,50 @@ async fn lan_report_accepts_direct_port_without_mesh_or_legacy_port() {
     let relay_a = poll_config(&control, 2, E2EE_POLL).await.relay.unwrap();
     assert_eq!((relay_a.peers.len(), relay_a.peers[0].endpoint.as_str()), (1, "192.168.1.11:41002"));
 }
+
+#[tokio::test]
+async fn lan_paired_peer_wakes_immediately_from_23s_long_poll() {
+    let state = make_state("[wireguard]\nlan_peers = true\n");
+    let user = add_user(&state, "owner", "user", None);
+    let (a, b) = (add_device(&state, user, "a", 2, ""), add_device(&state, user, "b", 3, ""));
+    state.rebuild().unwrap();
+    state.record_peer_stats(HashMap::from([
+        (a, PeerStats { endpoint: Some("203.0.113.5:51820".parse().unwrap()), ..PeerStats::default() }),
+        (b, PeerStats { endpoint: Some("203.0.113.5:51821".parse().unwrap()), ..PeerStats::default() }),
+    ]));
+    let control = control_router(Arc::clone(&state));
+    let query_a = format!("{E2EE_POLL}&agent=0.4.0&lan=192.168.1.10/24&direct_port=41001");
+    poll(&control, 2, &query_a, StatusCode::OK).await;
+    poll(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0&lan=192.168.1.11/24&direct_port=41002"), StatusCode::OK).await;
+    let initial = poll(&control, 2, &query_a, StatusCode::OK).await;
+    let initial_cfg = AgentConfig::from_kv(&initial).unwrap();
+    let initial_relay = initial_cfg.relay.unwrap();
+    assert_eq!((initial_relay.peers.len(), initial_relay.peers[0].endpoint.as_str()), (1, "192.168.1.11:41002"));
+
+    let wait_endpoint = format!("{query_a}&v={}&wait=23", initial.req("version").unwrap());
+    let waiting = poll(&control, 2, &wait_endpoint, StatusCode::OK);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("unchanged 23s long-poll returned before peer endpoint changed"),
+        () = tokio::task::yield_now() => {}
+    }
+    poll(&control, 3, &format!("{E2EE_POLL}&agent=0.4.0&lan=192.168.1.11/24&direct_port=41003"), StatusCode::OK).await;
+    let updated = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap();
+    let updated_cfg = AgentConfig::from_kv(&updated).unwrap();
+    let updated_relay = updated_cfg.relay.unwrap();
+    assert_eq!((updated_relay.peers.len(), updated_relay.peers[0].endpoint.as_str()), (1, "192.168.1.11:41003"));
+
+    let wait_revoke = format!("{query_a}&v={}&wait=23", updated.req("version").unwrap());
+    let waiting = poll(&control, 2, &wait_revoke, StatusCode::FORBIDDEN);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("unchanged 23s long-poll returned before device was disabled"),
+        () = tokio::task::yield_now() => {}
+    }
+    edit_dev(&state, a, None, Some(false));
+    state.rebuild().unwrap();
+    let revoked = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap();
+    assert_eq!(revoked.get("error"), Some("device disabled or revoked"));
+}
