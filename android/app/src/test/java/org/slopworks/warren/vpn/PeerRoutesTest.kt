@@ -153,6 +153,62 @@ class PeerRoutesTest {
         assertTrue(extPaths.getValue("10.77.0.5").let { it.direct && !it.wifi })
     }
 
+    @Test
+    fun routePublicationDeduplicatesTicksAndResetsOnUpdateOrClear() {
+        val cfg = parseTestConfig(lanPeer + display + nas)
+        val eligible = cfg.eligibleLan(wifiSubnet)
+        val proven = mutableSetOf<String>()
+        val published = mutableListOf<VpnStatus>()
+        val publication = RoutePublication(
+            wifi = true,
+            proven = { proven },
+            publish = published::add,
+            underlayLan = wifiSubnet,
+        )
+
+        // Tick before update does nothing.
+        publication.tick()
+        assertTrue(published.isEmpty())
+
+        // update() publishes once; repeated ticks with unchanged proven do not republish.
+        publication.update(cfg, eligible, cfg.routePeers)
+        assertEquals(1, published.size)
+        assertFalse(published.last().peers!!.single().direct)
+
+        repeat(3) { publication.tick() }
+        assertEquals(1, published.size)
+
+        // Mutating a caller-owned MutableSet in place is detected because lastPublishedProven is copied.
+        proven.add("10.77.0.4")
+        publication.tick()
+        assertEquals(2, published.size)
+        assertTrue(published.last().peers!!.single().direct)
+
+        repeat(2) { publication.tick() }
+        assertEquals(2, published.size)
+
+        proven.remove("10.77.0.4")
+        publication.tick()
+        assertEquals(3, published.size)
+        assertFalse(published.last().peers!!.single().direct)
+
+        // Calling update() again resets dedupe even when proven is unchanged.
+        publication.update(cfg, eligible, cfg.routePeers)
+        assertEquals(4, published.size)
+        publication.tick()
+        assertEquals(4, published.size)
+
+        // clear() drops the snapshot and resets dedupe; subsequent update() publishes immediately.
+        publication.clear()
+        publication.tick()
+        assertEquals(4, published.size)
+
+        publication.update(cfg, eligible, cfg.routePeers)
+        assertEquals(5, published.size)
+        publication.tick()
+        assertEquals(5, published.size)
+    }
+
     private companion object {
         val wifiSubnet = listOf(Prefix.parse("192.168.0.2/24"))
         const val lanPeer = "lan_peer_v2=CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg= 192.168.0.3:9999 10.77.0.4/32 15\n"

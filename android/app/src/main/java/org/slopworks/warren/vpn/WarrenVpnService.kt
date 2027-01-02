@@ -75,6 +75,9 @@ internal class TunnelControlState(
         private set
 
     val status: StateFlow<VpnStatus> = mutableStatus.asStateFlow()
+    val hasObservers: Flow<Boolean> = mutableStatus.subscriptionCount
+        .map { it > 0 }
+        .distinctUntilChanged()
 
     fun beginConnect(): Int = mutate {
         desired = true
@@ -353,6 +356,7 @@ internal class WarrenVpnService : VpnService() {
                         underlayDns,
                         ConnectionPrefs.selectedExitNode.flow(this@WarrenVpnService),
                         ConnectionPrefs.exitAllowLan.flow(this@WarrenVpnService),
+                        observePaths = control.hasObservers,
                         publish = publishStatus,
                     )
                     runUnderlayTunnel(

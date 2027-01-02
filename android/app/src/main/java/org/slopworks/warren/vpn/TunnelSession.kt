@@ -16,10 +16,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -408,6 +410,7 @@ internal class TunnelSession(
     private val selectedExitNode: StateFlow<String> = MutableStateFlow(""),
     private val exitAllowLan: StateFlow<Boolean> = MutableStateFlow(false),
     private val warmCache: WarmInterfaceCache = TunnelSession.warmCache,
+    private val observePaths: Flow<Boolean> = flowOf(true),
     private val publish: (VpnStatus) -> Unit,
 ) {
     suspend fun run(underlay: Underlay, endpoints: HubEndpoints): Boolean = lifetime.run {
@@ -661,6 +664,7 @@ internal class TunnelSession(
                     publish,
                     disableForwarding = { WireGuard.setForwarding(false) },
                     underlayLan = underlay.lan,
+                    observePaths = observePaths,
                 ) {
                     var latestConfig: AgentConfig? = null
                     var latestPeers: List<Peer> = emptyList()

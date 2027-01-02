@@ -1,14 +1,17 @@
 package org.slopworks.warren.vpn
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -268,6 +271,165 @@ class LiveRoutesTest {
             assertEquals(dnsOff, finalStatus.dns)
             assertEquals(listOf(ExternalRouteStatus.OPTED_OUT), finalStatus.externalRoutes.map(ExternalRoutePath::status))
             assertEquals(listOf("cached", "fresh"), finalStatus.peers!!.map(PeerPath::name))
+        }
+    }
+
+    @Test
+    fun unobservedLiveRoutesSkipsTickerPollingWhileStillPublishingUpdates() = runBlocking {
+        loopbackServer().use { server ->
+            val current = config(server, revision, next = null)
+            val observePaths = MutableStateFlow(false)
+            var provenCalls = 0
+            var waitCalls = 0
+            val statuses = mutableListOf<VpnStatus>()
+
+            withLiveRoutes(
+                wifi = true,
+                proven = {
+                    provenCalls++
+                    setOf("127.0.0.3")
+                },
+                publish = statuses::add,
+                disableForwarding = { throw AssertionError("unexpected revoke") },
+                observePaths = observePaths,
+                wait = { waitCalls++ },
+            ) {
+                repeat(3) { yield() }
+                assertEquals(0, waitCalls)
+                assertEquals(0, provenCalls)
+                assertTrue(statuses.isEmpty())
+
+                update(current, listOf(lanPeer))
+                assertEquals(1, statuses.size)
+                assertTrue(statuses.single().peers!!.single().direct)
+                assertEquals(1, provenCalls)
+                assertEquals(0, waitCalls)
+
+                repeat(5) { yield() }
+                assertEquals(1, statuses.size)
+                assertEquals(1, provenCalls)
+                assertEquals(0, waitCalls)
+            }
+        }
+    }
+
+    @Test
+    fun observerResumeTicksImmediatelyAndPauseCancelsPendingWait() = runBlocking {
+        loopbackServer().use { server ->
+            val current = config(server, revision, next = null)
+            val observePaths = MutableStateFlow(false)
+            var currentProven = emptySet<String>()
+            var provenCalls = 0
+            val statuses = mutableListOf<VpnStatus>()
+            val events = mutableListOf<String>()
+            val waitStarted = Channel<Long>(Channel.UNLIMITED)
+            val releaseWait = Channel<Unit>(Channel.UNLIMITED)
+            val waitCancelled = CompletableDeferred<Unit>()
+
+            withLiveRoutes(
+                wifi = true,
+                proven = {
+                    provenCalls++
+                    events.add("proven")
+                    currentProven
+                },
+                publish = { status ->
+                    statuses.add(status)
+                    events.add("publish:${status.peers?.singleOrNull()?.direct}")
+                },
+                disableForwarding = { throw AssertionError("unexpected revoke") },
+                observePaths = observePaths,
+                wait = { ms ->
+                    events.add("wait:$ms")
+                    waitStarted.send(ms)
+                    try {
+                        releaseWait.receive()
+                    } catch (e: CancellationException) {
+                        waitCancelled.complete(Unit)
+                        throw e
+                    }
+                },
+            ) {
+                update(current, listOf(lanPeer))
+                assertEquals(1, statuses.size)
+                assertFalse(statuses.single().peers!!.single().direct)
+
+                // Proven changes while paused must not be observed until an observer attaches.
+                currentProven = setOf("127.0.0.3")
+                repeat(3) { yield() }
+                assertEquals(1, provenCalls)
+                assertEquals(1, statuses.size)
+                assertTrue(waitStarted.tryReceive().isFailure)
+
+                // Resuming triggers an immediate tick reflecting the change before the first wait(1_000L).
+                events.clear()
+                observePaths.value = true
+                val firstWait = withTimeout(2_000) { waitStarted.receive() }
+                assertEquals(1_000L, firstWait)
+                assertEquals(listOf("proven", "publish:true", "wait:1000"), events)
+                assertTrue(statuses.last().peers!!.single().direct)
+
+                // Releasing the wait triggers another tick; unchanged proven does not republish.
+                events.clear()
+                releaseWait.send(Unit)
+                val secondWait = withTimeout(2_000) { waitStarted.receive() }
+                assertEquals(1_000L, secondWait)
+                assertEquals(listOf("proven", "wait:1000"), events)
+                assertEquals(2, statuses.size)
+
+                // Pausing cancels the pending wait and stops all further polling.
+                val provenBeforePause = provenCalls
+                val statusesBeforePause = statuses.size
+                observePaths.value = false
+                withTimeout(2_000) { waitCancelled.await() }
+                repeat(5) { yield() }
+                assertEquals(provenBeforePause, provenCalls)
+                assertEquals(statusesBeforePause, statuses.size)
+                assertTrue(waitStarted.tryReceive().isFailure)
+            }
+        }
+    }
+
+    @Test
+    fun observedLiveRoutesWithUnchangedProvenSkipsDuplicatePublishesAcrossTicks() = runBlocking {
+        loopbackServer().use { server ->
+            val current = config(server, revision, next = null)
+            val observePaths = MutableStateFlow(false)
+            val ticksDone = CompletableDeferred<Unit>()
+            val waitDurations = mutableListOf<Long>()
+            var provenCalls = 0
+            val statuses = mutableListOf<VpnStatus>()
+            val targetTicks = 300
+
+            withLiveRoutes(
+                wifi = true,
+                proven = {
+                    provenCalls++
+                    setOf("127.0.0.3")
+                },
+                publish = statuses::add,
+                disableForwarding = { throw AssertionError("unexpected revoke") },
+                observePaths = observePaths,
+                wait = { ms ->
+                    waitDurations.add(ms)
+                    if (waitDurations.size >= targetTicks) {
+                        ticksDone.complete(Unit)
+                        awaitCancellation()
+                    }
+                },
+            ) {
+                update(current, listOf(lanPeer))
+                assertEquals(1, statuses.size)
+                assertEquals(1, provenCalls)
+
+                observePaths.value = true
+                withTimeout(5_000) { ticksDone.await() }
+
+                assertEquals(targetTicks, waitDurations.size)
+                assertTrue(waitDurations.all { it == 1_000L })
+                assertEquals(1, statuses.size)
+                assertEquals(1 + targetTicks, provenCalls)
+            }
         }
     }
 

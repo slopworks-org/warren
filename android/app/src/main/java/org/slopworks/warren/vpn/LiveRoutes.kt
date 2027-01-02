@@ -5,6 +5,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.slopworks.warren.agent.AgentClient
 import org.slopworks.warren.agent.AgentConfig
@@ -17,6 +21,8 @@ import org.slopworks.warren.agent.RoutePeer
 import org.slopworks.warren.diag.DiagnosticsLog
 import java.io.IOException
 
+private const val LIVE_ROUTES_TICK_MS = 1_000L
+
 // Run on the session's serial dispatcher. A directory denial fails this scope
 // so even a config poll suspended in I/O is cancelled before the tunnel retries.
 internal suspend fun withLiveRoutes(
@@ -25,6 +31,8 @@ internal suspend fun withLiveRoutes(
     publish: (VpnStatus) -> Unit,
     disableForwarding: () -> Unit,
     underlayLan: List<Prefix>? = null,
+    observePaths: Flow<Boolean> = flowOf(true),
+    wait: suspend (Long) -> Unit = { delay(it) },
     poll: suspend LiveRoutes.() -> Unit,
 ) = coroutineScope {
     var lastProven: Set<String>? = null
@@ -43,9 +51,12 @@ internal suspend fun withLiveRoutes(
     val publication = RoutePublication(wifi, trackedProven, publish, underlayLan)
     val routes = LiveRoutes(this, publication, publish, disableForwarding)
     val ticker = launch {
-        while (true) {
-            publication.tick()
-            delay(500)
+        observePaths.distinctUntilChanged().collectLatest { observing ->
+            if (!observing) return@collectLatest
+            while (true) {
+                publication.tick()
+                wait(LIVE_ROUTES_TICK_MS)
+            }
         }
     }
     try {
