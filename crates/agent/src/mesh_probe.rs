@@ -67,6 +67,11 @@ impl Probe {
         self.heard.is_some_and(|heard| now.duration_since(heard) < ttl)
     }
 
+    /// Returns when the last heard response expires relative to `ttl`.
+    pub fn expiry(&self, ttl: Duration) -> Option<Instant> {
+        self.heard.map(|heard| heard + ttl)
+    }
+
     fn next_nonce(&self, now: Instant) -> Option<([u8; 16], Instant)> {
         // Keep the same outstanding challenge while the other watcher's
         // independently scheduled receive loop is handling it.
