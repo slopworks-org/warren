@@ -37,6 +37,7 @@ func newPowerTestEngine(t *testing.T) (*engine, *capturingBind, *atomic.Int64, *
 	e.hubPort.toPeer = e.transmitHub
 	e.lanPort.fromPeer = e.receiveLAN
 	e.lanPort.toPeer = e.transmitLAN
+	e.lanPort.toPeerPacket = e.transmitLANPacket
 	capBind := &capturingBind{Bind: conn.NewStdNetBind()}
 	e.relay = &relayBind{
 		Bind:       capBind,
@@ -69,10 +70,11 @@ func drainLANProbes(port *packetPort) int {
 	count := 0
 	for {
 		select {
-		case pkt := <-port.incoming:
-			if len(pkt) == probeSize {
+		case qp := <-port.incoming:
+			if len(qp.data) == probeSize {
 				count++
 			}
+			releasePacketBuf(qp.buf)
 		default:
 			return count
 		}
