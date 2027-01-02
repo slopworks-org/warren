@@ -47,9 +47,10 @@ class LiveRoutesTest {
                 repeat(4) {
                     server.accept().use { socket ->
                         val path = socket.readRequestPath(assertLoopback = true)
-                        assertTrue(path.contains("&wait=${poll.waitSeconds}&") && path.contains("&subnets=1&") &&
-                            path.contains("&dns=1&") && path.contains("&exit_nodes=1&") && path.contains("&wan=1&") &&
+                        assertTrue(path.contains("&wait=${poll.waitSeconds}&") &&
                             path.contains("&route_pages=true&") && path.contains("&session=$TEST_RELAY_SESSION&") &&
+                            !path.contains("e2ee=") && !path.contains("subnets=") && !path.contains("dns=") &&
+                            !path.contains("exit_nodes=") && !path.contains("wan=") &&
                             !path.contains("mesh=") && !path.contains("route_peers=1"))
                         socket.writeHttp("304 Not Modified")
                     }

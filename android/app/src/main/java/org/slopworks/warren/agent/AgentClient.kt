@@ -23,7 +23,7 @@ import java.net.URLEncoder
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal enum class AgentFailure { TOKEN, NETWORK, PROTOCOL, SERVER_UPGRADE, REVOKED }
+internal enum class AgentFailure { TOKEN, NETWORK, PROTOCOL, REVOKED }
 internal class AgentException(val failure: AgentFailure) : IOException()
 
 internal data class Reply(val status: Int, val body: String, val routePageHeader: String? = null) {
@@ -53,10 +53,10 @@ internal object AgentClient {
     suspend fun enroll(pending: PendingEnrollment): Profile = runInterruptible(Dispatchers.IO) {
         val startNanos = System.nanoTime()
         val host = URI(pending.server).host
-        DiagnosticsLog.i("AgentClient") { "enroll POST http://$host:80/agent/v1/register-resumable" }
+        DiagnosticsLog.i("AgentClient") { "enroll POST http://$host:80/agent/v1/register" }
         try {
             val request = pending.request
-            val conn = URL("http", host, 80, "/agent/v1/register-resumable")
+            val conn = URL("http", host, 80, "/agent/v1/register")
                 .openConnection(Proxy.NO_PROXY) as HttpURLConnection
             val reply = try {
                 conn.instanceFollowRedirects = false
@@ -75,11 +75,10 @@ internal object AgentClient {
             }
             val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
             DiagnosticsLog.i("AgentClient") { "enroll reply status=${reply.status} bodyBytes=${reply.body.length} elapsedMs=$elapsedMs" }
-            if (reply.status in setOf(404, 308)) throw AgentException(AgentFailure.SERVER_UPGRADE)
             if (reply.status in setOf(403, 409, 410)) throw AgentException(AgentFailure.TOKEN)
             if (reply.status != 200) throw AgentException(AgentFailure.PROTOCOL)
             val fields = Pairs.parse(reply.body)
-            if (!Registration.verifyReceipt(pending.token, request, fields)) throw AgentException(AgentFailure.PROTOCOL)
+            if (!Registration.verify(pending.token, request.nonce, fields)) throw AgentException(AgentFailure.PROTOCOL)
             Profile(pending.server, pending.privateKey, AgentConfig.parse(fields))
         } catch (e: AgentException) {
             DiagnosticsLog.w("AgentClient") { "enroll failed: ${e.failure}" }
@@ -104,7 +103,7 @@ internal object AgentClient {
     ): AgentConfig? {
         val lanReport = if (lan.isNotEmpty() && port > 0) "&lan=${encode(lan.joinToString(","))}" else ""
         val path = "/agent/v1/config?v=${config.version}&wait=$wait&agent=${BuildConfig.VERSION_NAME}" +
-            "&hostname=${encode(name)}&os=${encode(os)}&route_pages=true&e2ee=1&subnets=1&dns=1&exit_nodes=1&wan=1&session=$session&direct_port=$port$lanReport"
+            "&hostname=${encode(name)}&os=${encode(os)}&route_pages=true&session=$session&direct_port=$port$lanReport"
         val reply = exchange(config, path, wait, readMarginSecs)
         return when (reply.status) {
             200 -> reply.config().also {

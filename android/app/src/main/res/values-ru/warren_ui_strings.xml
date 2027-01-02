@@ -80,7 +80,6 @@
     <string name="warren_ui_replace_confirm">Продолжить</string>
     <string name="warren_ui_retry_enrollment">Повторить регистрацию</string>
     <string name="warren_ui_cancel">Отмена</string>
-    <string name="warren_ui_error_server_upgrade">Для регистрации нужно обновить сервер. Повторите попытку после обновления.</string>
     <string name="warren_ui_updates">Обновления</string>
     <string name="warren_ui_updates_consent_title">Проверять обновления?</string>
     <string name="warren_ui_updates_consent_body">Раз в день проверять новые версии на GitHub.</string>

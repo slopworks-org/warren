@@ -71,9 +71,6 @@ fn enrollment_config(token: &RegToken, nonce: &str, reply: &Kv) -> Result<AgentC
     if !register::verify_reply(&token.secret, nonce, reply) {
         return Err(Error::BadReply("registration reply failed authentication"));
     }
-    if !reply.get_all("e2ee").eq(["1"]) {
-        return Err(Error::BadReply("registration reply did not acknowledge peer encryption"));
-    }
     AgentConfig::from_kv(reply).map_err(|source| Error::Format { what: "registration reply", source })
 }
 
@@ -128,7 +125,6 @@ pub fn run(args: &Args, opts: UpOptions) -> Result<()> {
     req.push("os", os_tag());
     req.push("version", warren_proto::VERSION);
     req.push("nonce", &nonce);
-    req.push("e2ee", "1");
     register::sign_request(&token.secret, &mut req);
 
     if args.force {
@@ -210,16 +206,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signed_enrollment_requires_a_single_encryption_acknowledgment() {
+    fn enrollment_config_verifies_reply_signature() {
         let token = RegToken { id: [1; 6], secret: [2; 18] };
-        for acks in [&[][..], &["0"], &["1", "1"], &["1", "0"], &["1"]] {
-            let mut receipt = AgentConfig::default().to_kv();
-            for ack in acks {
-                receipt.push("e2ee", *ack);
-            }
-            register::sign_reply(&token.secret, "nonce", &mut receipt);
-            assert_eq!(enrollment_config(&token, "nonce", &receipt).is_ok(), acks == ["1"]);
-        }
+        let mut receipt = AgentConfig::default().to_kv();
+        register::sign_reply(&token.secret, "nonce", &mut receipt);
+        assert!(enrollment_config(&token, "nonce", &receipt).is_ok());
+        assert!(enrollment_config(&token, "wrong-nonce", &receipt).is_err());
+        assert!(enrollment_config(&token, "nonce", &AgentConfig::default().to_kv()).is_err());
     }
 
     #[test]

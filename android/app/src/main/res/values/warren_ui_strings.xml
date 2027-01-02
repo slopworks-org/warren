@@ -82,7 +82,6 @@
     <string name="warren_ui_replace_confirm">Continue</string>
     <string name="warren_ui_retry_enrollment">Retry enrollment</string>
     <string name="warren_ui_cancel">Cancel</string>
-    <string name="warren_ui_error_server_upgrade">This server needs an update to support enrollment. Retry after updating the server.</string>
     <string name="warren_ui_updates">Updates</string>
     <string name="warren_ui_updates_consent_title">Check for updates?</string>
     <string name="warren_ui_updates_consent_body">Check GitHub daily for new versions.</string>

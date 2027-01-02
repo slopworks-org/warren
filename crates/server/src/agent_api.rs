@@ -46,8 +46,8 @@ pub fn clean_name(name: &str) -> Option<String> {
     (!n.is_empty()).then_some(n)
 }
 
-/// Handles one-time and resumable registration on their respective paths.
-pub async fn register(state: Arc<AppState>, ip: IpAddr, req: Request<Incoming>, resumable: bool) -> Response<Body> {
+/// Handles idempotent, resumable device registration.
+pub async fn register(state: Arc<AppState>, ip: IpAddr, req: Request<Incoming>) -> Response<Body> {
     if !state.limits.register_ip.check(&crate::auth::rate_key(ip)) {
         return error(StatusCode::TOO_MANY_REQUESTS, "too many attempts; wait a minute");
     }
@@ -57,10 +57,7 @@ pub async fn register(state: Arc<AppState>, ip: IpAddr, req: Request<Incoming>, 
     let Some(kv) = std::str::from_utf8(&body.to_bytes()).ok().and_then(|t| Kv::parse(t).ok()) else {
         return error(StatusCode::BAD_REQUEST, "malformed request");
     };
-    if resumable && !kv.get_all("resume").eq(["1"]) {
-        return error(StatusCode::BAD_REQUEST, "invalid registration mode");
-    }
-    register_request(&state, ip, &kv, resumable)
+    register_request(&state, ip, &kv)
 }
 
 fn denied() -> Response<Body> {
@@ -86,15 +83,14 @@ fn receipt_response(
     Ok(Some(response))
 }
 
-fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> Response<Body> {
+fn register_request(state: &AppState, ip: IpAddr, kv: &Kv) -> Response<Body> {
     let Some(token_id) = kv.get("token_id") else { return denied() };
     let Some(pubkey) = kv.get("pubkey").filter(|k| kv.get_all("pubkey").eq([*k])) else {
         return error(StatusCode::BAD_REQUEST, "invalid device public key");
     };
-    let request_hash = resumable.then(|| sha256_hex(kv.encode().as_bytes()));
+    let request_hash = sha256_hex(kv.encode().as_bytes());
     let recover = || {
-        let hash = request_hash.as_ref()?;
-        receipt_response(state, token_id, hash, pubkey).unwrap_or_else(|e| {
+        receipt_response(state, token_id, &request_hash, pubkey).unwrap_or_else(|e| {
             tracing::error!(error = %e, "recovering registration receipt");
             Some(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
         })
@@ -107,8 +103,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
             return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
     };
-    let verify = if resumable { register::verify_resumable_request } else { register::verify_request };
-    if !verify(&token.secret, kv) {
+    if !register::verify_request(&token.secret, kv) {
         tracing::warn!(%ip, token = token_id, "registration with a bad MAC");
         return denied();
     }
@@ -121,15 +116,11 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
 
     let sign = |device: &crate::db::Device| {
         let mut receipt = state.enrollment_config(device).to_kv();
-        if resumable {
-            receipt.push("resume", "1");
-        }
-        receipt.push("e2ee", "1");
         register::sign_reply(&token.secret, nonce, &mut receipt);
         receipt.encode()
     };
     let created = state.allocate(|addr| {
-        let receipt = request_hash.as_deref().map(|request_hash| ReceiptSigner { request_hash, sign: &sign });
+        let receipt = ReceiptSigner { request_hash: &request_hash, sign: &sign };
         state.db.register_device(token_id, &name, pubkey, addr, receipt)
     });
     let id = match created {
@@ -170,10 +161,7 @@ fn register_request(state: &AppState, ip: IpAddr, kv: &Kv, resumable: bool) -> R
     let owner = snap.users.get(&device.user_id);
     state.audit(owner, &ip.to_string(), "device.register", &format!("device:{id} {name}"), &os);
 
-    if resumable {
-        return recover().unwrap_or_else(denied);
-    }
-    text(StatusCode::OK, sign(&device))
+    recover().unwrap_or_else(denied)
 }
 
 // Includes room for four u64 numbers and a full commit hash in a main version.

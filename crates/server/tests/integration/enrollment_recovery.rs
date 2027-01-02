@@ -4,13 +4,12 @@ use http::{Request, StatusCode, header::CACHE_CONTROL};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
-use warren_proto::register::{RegToken, sign_request, sign_resumable_request, verify_reply};
+use warren_proto::register::{RegToken, sign_request, verify_reply};
 use warren_proto::{AgentConfig, Kv, REGISTER_PATH, codec};
 use warren_server::db::RegTokenRow;
 use warren_server::state::AppState;
 use warren_server::util::now;
 
-const RESUMABLE: &str = "/agent/v1/register-resumable";
 const NONCE: &str = "00112233445566778899aabbccddeeff";
 
 async fn request(addr: SocketAddr, path: &str, body: &str) -> (StatusCode, String) {
@@ -19,7 +18,7 @@ async fn request(addr: SocketAddr, path: &str, body: &str) -> (StatusCode, Strin
         .request(Request::post(format!("http://{addr}{path}")).body(Body::from(body.to_owned())).unwrap())
         .await
         .unwrap();
-    if path == RESUMABLE && response.status() == StatusCode::OK {
+    if path == REGISTER_PATH && response.status() == StatusCode::OK {
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
     }
     let status = response.status();
@@ -27,23 +26,17 @@ async fn request(addr: SocketAddr, path: &str, body: &str) -> (StatusCode, Strin
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-fn signed(token: &RegToken, key: u8, resumable: bool) -> String {
-    signed_key(token, &codec::encode_key(&[key; 32]), resumable)
+fn signed(token: &RegToken, key: u8) -> String {
+    signed_key(token, &codec::encode_key(&[key; 32]))
 }
 
-fn signed_key(token: &RegToken, key: &str, resumable: bool) -> String {
+fn signed_key(token: &RegToken, key: &str) -> String {
     let mut kv = Kv::new();
     kv.push("token_id", token.id_hex());
     kv.push("pubkey", key);
     kv.push("nonce", NONCE);
     kv.push("os", "android");
-    kv.push("e2ee", "1");
-    if resumable {
-        kv.push("resume", "1");
-        sign_resumable_request(&token.secret, &mut kv);
-    } else {
-        sign_request(&token.secret, &mut kv);
-    }
+    sign_request(&token.secret, &mut kv);
     kv.encode()
 }
 
@@ -72,37 +65,33 @@ async fn listener(tokens: &[&RegToken]) -> (Arc<AppState>, SocketAddr, tokio::ta
 }
 
 #[tokio::test]
-async fn invalid_keys_leave_both_registration_modes_and_the_token_unused() {
+async fn invalid_keys_leave_registration_token_unused() {
     let token = RegToken { id: [1; 6], secret: [2; 18] };
     let (state, addr, server) = listener(&[&token]).await;
     let mut one = [0; 32];
     one[0] = 1;
     for key in [&state.server_public_key, &codec::encode_key(&[0; 32]), &codec::encode_key(&one)] {
-        for (path, resumable) in [(REGISTER_PATH, false), (RESUMABLE, true)] {
-            assert_eq!(request(addr, path, &signed_key(&token, key, resumable)).await.0, StatusCode::BAD_REQUEST);
-        }
+        assert_eq!(request(addr, REGISTER_PATH, &signed_key(&token, key)).await.0, StatusCode::BAD_REQUEST);
     }
     assert!(state.db.devices().unwrap().is_empty());
     assert!(state.db.reg_token(&token.id_hex()).unwrap().unwrap().used_at.is_none());
-    assert_eq!(request(addr, RESUMABLE, &signed(&token, 42, true)).await.0, StatusCode::OK);
+    assert_eq!(request(addr, REGISTER_PATH, &signed(&token, 42)).await.0, StatusCode::OK);
     server.abort();
 }
 
 #[tokio::test]
 async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
     let token = RegToken { id: [1; 6], secret: [2; 18] };
-    let legacy = RegToken { id: [3; 6], secret: [4; 18] };
-    let (state, addr, server) = listener(&[&token, &legacy]).await;
+    let second_token = RegToken { id: [3; 6], secret: [4; 18] };
+    let (state, addr, server) = listener(&[&token, &second_token]).await;
 
-    let enrollment = signed(&token, 42, true);
-    let stripped = Kv::parse(&enrollment.replace("e2ee=1\n", "")).unwrap();
-    assert!(!warren_proto::register::verify_resumable_request(&token.secret, &stripped));
-    assert_eq!(request(addr, REGISTER_PATH, &enrollment).await.0, StatusCode::FORBIDDEN);
+    let enrollment = signed(&token, 42);
+    assert_eq!(request(addr, "/agent/v1/register-resumable", &enrollment).await.0, StatusCode::NOT_FOUND);
     let mut abandoned = TcpStream::connect(addr).await.unwrap();
     abandoned
         .write_all(
             format!(
-                "POST {RESUMABLE} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{enrollment}",
+                "POST {REGISTER_PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{enrollment}",
                 enrollment.len()
             )
             .as_bytes(),
@@ -120,39 +109,39 @@ async fn lost_receipt_can_only_be_recovered_for_the_original_enrollment() {
 
     let device = state.db.devices().unwrap().pop().unwrap();
     edit_dev(&state, device.id, Some("Renamed"), None);
-    assert_eq!(request(addr, RESUMABLE, &signed(&token, 43, true)).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(request(addr, RESUMABLE, enrollment.split("mac=").next().unwrap()).await.0, StatusCode::FORBIDDEN);
-    let (status, receipt) = request(addr, RESUMABLE, &enrollment).await;
+    assert_eq!(request(addr, REGISTER_PATH, &signed(&token, 43)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(request(addr, REGISTER_PATH, enrollment.split("mac=").next().unwrap()).await.0, StatusCode::FORBIDDEN);
+    let (status, receipt) = request(addr, REGISTER_PATH, &enrollment).await;
     assert_eq!(status, StatusCode::OK);
     let reply = Kv::parse(&receipt).unwrap();
     assert!(verify_reply(&token.secret, NONCE, &reply));
-    assert_eq!((reply.get("e2ee"), reply.get("relay_secret")), (Some("1"), None));
-    assert!(!verify_reply(&token.secret, NONCE, &Kv::parse(&receipt.replace("e2ee=1\n", "")).unwrap()));
+    assert_eq!(reply.get("relay_secret"), None);
     let config = AgentConfig::from_kv(&reply).unwrap();
     assert_eq!((config.name.as_str(), i64::try_from(config.device_id).unwrap()), ("Lab phone", device.id));
     assert_eq!(state.db.devices().unwrap().len(), 1);
     assert_eq!(state.db.reg_token(&token.id_hex()).unwrap().unwrap().secret, Vec::<u8>::new());
 
-    let once = signed(&legacy, 44, false);
-    let (status, body) = request(addr, REGISTER_PATH, &once).await;
+    let peer_req = signed(&second_token, 44);
+    let (status, body) = request(addr, REGISTER_PATH, &peer_req).await;
     assert_eq!(status, StatusCode::OK);
     let second = Kv::parse(&body).unwrap();
-    assert!(verify_reply(&legacy.secret, NONCE, &second));
-    assert_eq!((second.get("e2ee"), second.get("relay_secret")), (Some("1"), None));
+    assert!(verify_reply(&second_token.secret, NONCE, &second));
+    assert_eq!(second.get("relay_secret"), None);
     let snapshot = state.snapshot();
     let peer = snapshot.devices.get(&second.parse_field("device_id").unwrap()).unwrap();
     assert!(
         snapshot.acl.e2ee.contains(&(peer.address, device.address))
             && snapshot.acl.e2ee.contains(&(device.address, peer.address))
     );
-    assert_eq!(request(addr, REGISTER_PATH, &once).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(request(addr, REGISTER_PATH, &peer_req).await, (StatusCode::OK, body));
+    assert_eq!(request(addr, REGISTER_PATH, &signed(&second_token, 45)).await.0, StatusCode::FORBIDDEN);
 
     edit_dev(&state, device.id, None, Some(false));
-    assert_eq!(request(addr, RESUMABLE, &enrollment).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(request(addr, REGISTER_PATH, &enrollment).await.0, StatusCode::FORBIDDEN);
     edit_dev(&state, device.id, None, Some(true));
-    assert_eq!(request(addr, RESUMABLE, &enrollment).await, (StatusCode::OK, receipt));
+    assert_eq!(request(addr, REGISTER_PATH, &enrollment).await, (StatusCode::OK, receipt));
     state.db.delete_device(device.id).unwrap();
-    assert_eq!(request(addr, RESUMABLE, &enrollment).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(request(addr, REGISTER_PATH, &enrollment).await.0, StatusCode::FORBIDDEN);
 
     server.abort();
 }

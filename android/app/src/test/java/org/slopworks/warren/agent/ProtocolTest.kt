@@ -43,32 +43,18 @@ class ProtocolTest {
     }
 
     @Test
-    fun enrollmentRequestsEncryptionAndBootstrapStripsLegacyFlags() {
+    fun enrollmentSignsCanonicalRequestAndBootstrapStripsLegacyFlags() {
         val request = Registration.request(ByteArray(24), ByteArray(32) { 7 }, "phone", "android", "1")
         val fields = Pairs.parse(request.body)
-        assertEquals("1", fields.one("e2ee"))
-        assertEquals(fields.one("mac"), hmacZero("warren-register-resumable-request-v1\n" + fields.encode("mac")))
-        val bootstrap = AgentConfig.bootstrapWire(BASE_CONFIG_WIRE + "e2ee=1\n")
+        assertTrue(fields.all("e2ee").isEmpty() && fields.all("resume").isEmpty())
+        assertEquals(fields.one("mac"), hmacZero("warren-register-request-v1\n" + fields.encode("mac")))
+        val bootstrap = AgentConfig.bootstrapWire(BASE_CONFIG_WIRE)
         assertFalse(bootstrap.contains("e2ee_required"))
         assertEquals(bootstrap, AgentConfig.bootstrapWire(bootstrap))
         // Existing persisted profiles containing a stale e2ee_required=1 line still parse and migrate cleanly.
         val persistedWithLegacyFlag = bootstrap + "e2ee_required=1\n"
         assertEquals(42uL, AgentConfig.parse(Pairs.parse(BASE_CONFIG_WIRE + "e2ee_required=1\n")).version)
         assertEquals(bootstrap, AgentConfig.bootstrapWire(persistedWithLegacyFlag))
-    }
-
-    @Test
-    fun verifyReceiptRequiresEncryptionAckUnconditionally() {
-        val token = ByteArray(24)
-        val current = Registration.request(token, ByteArray(32) { 7 }, "phone", "android", "1")
-        fun receipt(acks: String): Pairs {
-            val body = BASE_CONFIG_WIRE + "resume=1\n" + acks
-            return Pairs.parse(body + "mac=${hmacZero("warren-register-reply-v1\n${current.nonce}\n$body")}\n")
-        }
-        assertTrue(Registration.verifyReceipt(token, current, receipt("e2ee=1\n")))
-        for (fields in listOf("", "e2ee=0\n", "e2ee=1\ne2ee=1\n", "e2ee=0\ne2ee=1\n")) {
-            assertFalse(Registration.verifyReceipt(token, current, receipt(fields)))
-        }
     }
 
     @Test
