@@ -577,27 +577,13 @@ mod tests {
             }],
             hosts: vec![warren_proto::DnsHost { name: "r".into(), address: std::net::Ipv4Addr::new(10, 77, 0, 2) }],
         };
-        let raw = format!(
-            "server={}\ne2ee_required=1\n{}hub_ip=10.77.0.4\nlan_peer_v2={} - 10.77.0.3/32 0\n",
-            saved.server,
-            saved.tunnel.to_kv().encode(),
-            codec::encode_key(&[2; 32]),
-        );
+        let raw = format!("server={}\nunknown_key=1\n{}", saved.server, saved.tunnel.to_kv().encode());
         fs::write(paths.config(), raw).unwrap();
         Saved::load(&paths.config()).unwrap().store(&paths.config()).unwrap();
         let text = fs::read_to_string(paths.config()).unwrap();
-        for field in [
-            "e2ee_required",
-            "relay_secret",
-            "relay_port",
-            "e2ee_peer",
-            "hub_ip",
-            "lan_peer_v2",
-            "update=",
-            "dns_domain",
-            "dns_rule",
-            "dns_host",
-        ] {
+        for field in
+            ["unknown_key", "relay_secret", "relay_port", "e2ee_peer", "update=", "dns_domain", "dns_rule", "dns_host"]
+        {
             assert!(!text.contains(field), "persisted {field}");
         }
         let back = Saved::load(&paths.config()).unwrap();

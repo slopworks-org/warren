@@ -180,7 +180,6 @@ impl TunnelPolicy {
         kv.push("pid", std::process::id().to_string());
         kv.push("agent_version", warren_proto::VERSION);
         kv.push("boot_id", status.boot_id());
-        kv.push("reload_sighup", "1");
         for (k, on) in [
             ("gateway", self.routing.gateway),
             ("accept_routes", self.routing.accept_routes),
@@ -577,7 +576,6 @@ pub fn run(args: &Args, install: Option<&Installation>, trial: bool, cooldown: O
     let saved = &policy.desired;
     log!(Info, "starting", version = warren_proto::VERSION, iface = saved.interface, device = saved.tunnel.name);
 
-    tunnel::remove_owned(&lan::interface(&saved.interface), state::public_key(&key))?;
     let result = if trial {
         let generation = install.and_then(|_| selfupdate::remote_generation(&args.paths));
         policy

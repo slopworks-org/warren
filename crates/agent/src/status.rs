@@ -586,7 +586,7 @@ fn load_live_status(path: &Path) -> std::result::Result<Option<Kv>, String> {
         Err(e) => return Err(format!("status unavailable ({e})")),
     };
     let Ok(kv) = Kv::parse(&text) else { return Err("status unavailable".into()) };
-    if (cfg!(target_os = "macos") || kv.get("boot_id").is_some()) && !status_is_current(&kv) {
+    if !status_is_current(&kv) {
         return Ok(None);
     }
     Ok(Some(kv))
@@ -1041,6 +1041,8 @@ mod tests {
     #[test]
     #[ignore = "requires the privileged runtime lock directory"]
     fn forget_removes_credentials_from_a_custom_config_directory() {
+        const ON_POLICY: &str = "on 0123456789abcdef0123456789abcdef:1\n";
+        const OFF_POLICY: &str = "off 0123456789abcdef0123456789abcdef:2\n";
         let _guard = crate::daemon::kernel_tests::NETWORK.lock().unwrap();
         let dir = TempDir::new("forget");
         let suffix = warren_proto::codec::hex_encode(&crate::state::random_bytes::<4>().unwrap());
@@ -1052,17 +1054,19 @@ mod tests {
         .unwrap();
         std::fs::write(args.paths.config(), "test config").unwrap();
         std::fs::write(args.paths.key(), "test key").unwrap();
-        std::fs::write(args.paths.update_policy(), "on\n").unwrap();
+        std::fs::write(args.paths.update_policy(), ON_POLICY).unwrap();
 
-        let mesh = crate::lan::interface(&args.interface);
-        wg::create_wireguard_link(&mesh).unwrap();
+        let iface = &args.interface;
+        wg::create_wireguard_link(iface).unwrap();
         assert!(down(&args).is_err());
-        assert!(wg::link_index(&mesh).is_some());
+        assert!(wg::link_index(iface).is_some());
         assert!(args.paths.config().exists() && args.paths.key().exists() && args.paths.update_policy().exists());
-        wg::delete_link(&mesh).unwrap();
+        wg::delete_link(iface).unwrap();
 
         down(&args).unwrap();
-        assert!(!args.paths.config().exists() && !args.paths.key().exists() && !args.paths.update_policy().exists());
+        assert!(!args.paths.config().exists() && !args.paths.key().exists());
+        assert_eq!(std::fs::read_to_string(args.paths.update_policy()).unwrap(), OFF_POLICY);
+        assert!(!crate::selfupdate::remote_enabled(&args.paths));
     }
 
     #[cfg(target_os = "linux")]
@@ -1071,6 +1075,8 @@ mod tests {
     fn forget_uses_the_policy_lock_and_unlinks_entries_through_a_directory_alias() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
+        const ON_POLICY: &str = "on 0123456789abcdef0123456789abcdef:1\n";
+        const OFF_POLICY: &str = "off 0123456789abcdef0123456789abcdef:2\n";
         let _guard = crate::daemon::kernel_tests::NETWORK.lock().unwrap();
         let fixture = crate::update_service::tests::Fixture::new();
         let alias = fixture.dir.join("alias");
@@ -1087,7 +1093,7 @@ mod tests {
         let lock_path = crate::selfupdate::policy_lock_path(&dir).unwrap();
         let lock = crate::update_files::open_lock(&lock_path).unwrap();
         std::fs::write(paths.config(), "test config").unwrap();
-        std::fs::write(paths.update_policy(), "on\n").unwrap();
+        std::fs::write(paths.update_policy(), ON_POLICY).unwrap();
         let target_key = fixture.dir.join("untouched");
         std::fs::write(&target_key, "test key").unwrap();
         std::fs::remove_file(paths.key()).unwrap();
@@ -1105,7 +1111,7 @@ mod tests {
                     && source.kind() == std::io::ErrorKind::PermissionDenied
         ));
         assert!(paths.config().exists() && paths.key().exists());
-        assert_eq!(std::fs::read_to_string(paths.update_policy()).unwrap(), "on\n");
+        assert_eq!(std::fs::read_to_string(paths.update_policy()).unwrap(), ON_POLICY);
 
         // A revocation failure must also leave the credentials alone.
         std::fs::remove_file(paths.update_policy()).unwrap();
@@ -1113,10 +1119,12 @@ mod tests {
         assert!(down(&args).is_err());
         assert!(paths.config().exists() && paths.key().exists());
         std::fs::remove_dir(paths.update_policy()).unwrap();
-        std::fs::write(paths.update_policy(), "on\n").unwrap();
+        std::fs::write(paths.update_policy(), ON_POLICY).unwrap();
 
         down(&args).unwrap();
-        assert!(!paths.update_policy().exists() && !paths.config().exists());
+        assert!(!paths.config().exists());
+        assert_eq!(std::fs::read_to_string(paths.update_policy()).unwrap(), OFF_POLICY);
+        assert!(!crate::selfupdate::remote_enabled(&paths));
         assert!(std::fs::symlink_metadata(paths.key()).is_err());
         assert_eq!(std::fs::read_to_string(&target_key).unwrap(), "test key");
     }

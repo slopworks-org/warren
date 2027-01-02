@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "a failed kernel fixture operation must fail the test")]
 
-use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, RoutingPolicy, Saved, TunnelPolicy, lan, poll};
+use super::{AgentConfig, Duration, Instant, Lease, Paths, Proxy, RoutingPolicy, Saved, TunnelPolicy, poll};
 use crate::state::{public_key, random_bytes};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -457,9 +457,7 @@ fn trial_requires_applied_live_policy_and_keeps_the_rollback_config() {
     let mut legacy = f.live.clone();
     legacy.relay = None;
     let mut kv = legacy.to_kv();
-    for (k, v) in
-        [("server", "test"), ("interface", f.hub.as_str()), ("e2ee_required", "0"), ("legacy_setting", "preserve")]
-    {
+    for (k, v) in [("server", "test"), ("interface", f.hub.as_str()), ("unknown_setting", "preserve")] {
         kv.push(k, v);
     }
     let old = kv.encode();
@@ -500,23 +498,19 @@ fn trial_requires_applied_live_policy_and_keeps_the_rollback_config() {
     assert!(f.intact() && e2ee_peers(&f.mesh)[0].public_key == public_key(&[3; 32]));
     assert_eq!(fs::read_to_string(&config_file).unwrap(), old);
     let rollback = Saved::load(&config_file).unwrap();
-    assert!(rollback.tunnel == legacy && old.contains("legacy_setting=preserve"));
+    assert!(rollback.tunnel == legacy && old.contains("unknown_setting=preserve"));
     TunnelPolicy::new(&rollback).unwrap().persist(&f.paths);
     assert_eq!(Saved::load(&config_file).unwrap().tunnel, rollback.bootstrap().unwrap().tunnel);
 }
 
 #[test]
 #[ignore = "requires a privileged Linux network namespace and kernel WireGuard"]
-fn forced_enrollment_and_legacy_mesh_ownership_checks() {
+fn forced_enrollment_ownership_checks() {
     let _guard = NETWORK.lock().unwrap();
-    let mut f = Fixture::new();
-    f.mesh = lan::interface(&f.hub);
-    wg::create_wireguard_link(&f.mesh).unwrap();
-    let _scratch = Scratch(f.mesh.clone());
+    let f = Fixture::new();
     let (old_config, old_key, foreign) = (fs::read(f.paths.config()).unwrap(), [7; 32], [99; 32]);
     crate::state::store_key(&f.paths.key(), &old_key).unwrap();
-    wg::set_device(&f.mesh, &wg::DeviceSet { private_key: Some(foreign), ..Default::default() }).unwrap();
-    assert!(!crate::tunnel::remove_owned(&f.mesh, public_key(&old_key)).unwrap() && wg::link_index(&f.mesh).is_some());
+    wg::set_device(&f.hub, &wg::DeviceSet { private_key: Some(foreign), ..Default::default() }).unwrap();
 
     let args = crate::cli::Args::parse(
         [
@@ -536,20 +530,15 @@ fn forced_enrollment_and_legacy_mesh_ownership_checks() {
     )
     .unwrap();
     assert!(crate::up::prepare_replacement(&args).is_err());
-    assert_eq!(wg::get_device(&f.hub).unwrap().public_key, Some(public_key(&old_key)));
-    assert_eq!(wg::get_device(&f.mesh).unwrap().public_key, Some(public_key(&foreign)));
+    assert_eq!(wg::get_device(&f.hub).unwrap().public_key, Some(public_key(&foreign)));
     assert_eq!(
         (fs::read(f.paths.config()).unwrap(), crate::state::load_key(&f.paths.key()).unwrap()),
         (old_config.clone(), old_key)
     );
 
-    wg::set_device(&f.mesh, &wg::DeviceSet { private_key: Some(old_key), ..Default::default() }).unwrap();
-    assert!(crate::tunnel::remove_owned(&f.mesh, public_key(&old_key)).unwrap() && wg::link_index(&f.mesh).is_none());
-
-    wg::create_wireguard_link(&f.mesh).unwrap();
-    wg::set_device(&f.mesh, &wg::DeviceSet { private_key: Some(old_key), ..Default::default() }).unwrap();
+    wg::set_device(&f.hub, &wg::DeviceSet { private_key: Some(old_key), ..Default::default() }).unwrap();
     crate::up::prepare_replacement(&args).unwrap();
-    assert!(wg::link_index(&f.hub).is_none() && wg::link_index(&f.mesh).is_none());
+    assert!(wg::link_index(&f.hub).is_none());
     assert_eq!(
         (fs::read(f.paths.config()).unwrap(), crate::state::load_key(&f.paths.key()).unwrap()),
         (old_config, old_key)

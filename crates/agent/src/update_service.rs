@@ -57,7 +57,7 @@ impl FileId {
 #[derive(PartialEq, Eq)]
 pub struct Binary {
     id: FileId,
-    sha256: Option<String>,
+    sha256: String,
 }
 
 impl Binary {
@@ -67,7 +67,7 @@ impl Binary {
             Some(data) => warren_proto::asset_sha256(data),
             None => Self::digest(path)?,
         };
-        Ok(Self { id, sha256: Some(sha256) })
+        Ok(Self { id, sha256 })
     }
 
     fn digest(path: &Path) -> Result<String> {
@@ -78,27 +78,20 @@ impl Binary {
 
     fn matches(&self, path: &Path) -> Result<bool> {
         // OverlayFS device and inode numbers may change across mounts.
-        // Use the original identity only for handoffs written without digests.
-        if let Some(sha256) = &self.sha256 {
-            Ok(Self::digest(path)? == *sha256)
-        } else {
-            Ok(FileId::read(path).map_err(Error::io("identifying the agent binary"))? == self.id)
-        }
+        Ok(Self::digest(path)? == self.sha256)
     }
 
     fn store(&self, kv: &mut Kv, prefix: &str) {
         kv.push(&format!("{prefix}_dev"), self.id.0.to_string());
         kv.push(&format!("{prefix}_ino"), self.id.1.to_string());
-        if let Some(sha256) = &self.sha256 {
-            kv.push(&format!("{prefix}_sha256"), sha256);
-        }
+        kv.push(&format!("{prefix}_sha256"), &self.sha256);
     }
 
     fn load(kv: &Kv, prefix: &str) -> Option<Self> {
         let number = |suffix| kv.get(&format!("{prefix}_{suffix}"))?.parse().ok();
         Some(Self {
             id: FileId(number("dev")?, number("ino")?),
-            sha256: kv.get(&format!("{prefix}_sha256")).map(str::to_string),
+            sha256: kv.get(&format!("{prefix}_sha256"))?.to_string(),
         })
     }
 }
@@ -118,12 +111,9 @@ pub struct Installation {
     worker_lock: PathBuf,
     registration_lock: PathBuf,
     registration_worker_lock: PathBuf,
-    registration: String,
-    legacy_registration: String,
-    legacy_request: PathBuf,
+    pub registration: String,
     service_owner: String,
     activation: PathBuf,
-    backup: PathBuf,
 }
 
 fn config_id(dir: &Path) -> Result<String> {
@@ -174,11 +164,11 @@ impl Installation {
         let meta = fs::metadata(directory).map_err(failed())?;
         let name = warren_proto::asset_sha256(basename.as_encoded_bytes());
         let exe_id = format!("{}-{}-{name}", meta.dev(), meta.ino());
-        let legacy_registration = warren_proto::asset_sha256(config_dir.as_os_str().as_encoded_bytes());
+        let path_registration = || warren_proto::asset_sha256(config_dir.as_os_str().as_encoded_bytes());
         let registration = if config_protected {
-            registered_identity(config_dir)?.unwrap_or_else(|| legacy_registration.clone())
+            registered_identity(config_dir)?.unwrap_or_else(path_registration)
         } else {
-            legacy_registration.clone()
+            path_registration()
         };
         // The key survives reboots. The directory identity also distinguishes
         // separate copies of one registration while a service is running.
@@ -189,9 +179,7 @@ impl Installation {
             candidate: adj(&format!(".{registration}.update-candidate")),
             luci_candidate: adj(&format!(".{registration}.update-luci.ipk")),
             request: adj(&format!(".{registration}.update-request")),
-            legacy_request: adj(&format!(".{legacy_registration}.update-request")),
             activation: adj(".update-activation"),
-            backup: adj(".update-backup"),
             update_lock: lock_path("update"),
             update_result: lock_path("update-result"),
             trial_lock: lock_path("trial"),
@@ -200,7 +188,6 @@ impl Installation {
             registration_lock,
             registration_worker_lock,
             registration,
-            legacy_registration,
             service_owner,
             exe,
         })
@@ -215,14 +202,8 @@ impl Installation {
         install
     }
 
-    pub fn pending_handoff(&self) -> Option<Self> {
-        if self.request.exists() {
-            return Some(self.clone());
-        }
-        if self.registration != self.legacy_registration && self.legacy_request.exists() {
-            return Some(self.handoff_for(&self.legacy_registration));
-        }
-        None
+    pub fn has_pending_handoff(&self) -> bool {
+        self.request.exists()
     }
 
     pub fn require_registration(&self, config_dir: &Path) -> Result<()> {
@@ -339,11 +320,17 @@ pub struct Request {
     remote: bool,
     consent: Option<String>,
     confirmed: bool,
-    registration: Option<String>,
+    registration: String,
 }
 
 impl Request {
-    pub fn new(installed: Binary, candidate: Binary, version: &str, consent: Option<String>) -> Self {
+    pub fn new(
+        installed: Binary,
+        candidate: Binary,
+        version: &str,
+        consent: Option<String>,
+        registration: String,
+    ) -> Self {
         Self {
             installed,
             candidate,
@@ -353,7 +340,7 @@ impl Request {
             remote: consent.is_some(),
             consent,
             confirmed: false,
-            registration: None,
+            registration,
         }
     }
 
@@ -364,14 +351,14 @@ impl Request {
     }
 
     pub fn stage(&self, install: &Installation) -> Result<()> {
-        self.store(&install.request, &install.registration)
+        self.store(&install.request)
     }
 
     fn handoff(&self, install: &Installation) -> Installation {
-        install.handoff_for(self.registration.as_deref().unwrap_or(&install.legacy_registration))
+        install.handoff_for(&self.registration)
     }
 
-    fn encode_kv(&self, registration: &str) -> Kv {
+    fn encode_kv(&self) -> Kv {
         let mut kv = Kv::new();
         self.installed.store(&mut kv, "installed");
         self.candidate.store(&mut kv, "candidate");
@@ -380,7 +367,7 @@ impl Request {
         if let Some(consent) = &self.consent {
             kv.push("consent", consent);
         }
-        kv.push("registration", registration);
+        kv.push("registration", &self.registration);
         if self.confirmed {
             kv.push("confirmed", "on");
         }
@@ -391,13 +378,13 @@ impl Request {
         kv
     }
 
-    fn store(&self, path: &Path, registration: &str) -> Result<()> {
-        state::write_private(path, self.encode_kv(registration).encode().as_bytes())
+    fn store(&self, path: &Path) -> Result<()> {
+        state::write_private(path, self.encode_kv().encode().as_bytes())
     }
 
     fn from_kv(kv: &Kv) -> Option<Self> {
-        let registration = kv.get("registration");
-        if registration.is_some_and(|tag| !crate::openwrt_luci::is_valid_sha256(tag)) {
+        let registration = kv.get("registration")?;
+        if !crate::openwrt_luci::is_valid_sha256(registration) {
             return None;
         }
         if kv.get_all("luci_filename").nth(1).is_some() || kv.get_all("luci_sha256").nth(1).is_some() {
@@ -425,7 +412,7 @@ impl Request {
             },
             consent: kv.get("consent").map(str::to_owned),
             confirmed: kv.get("confirmed") == Some("on"),
-            registration: registration.map(str::to_string),
+            registration: registration.to_string(),
         })
     }
 
@@ -573,8 +560,8 @@ struct UpdateResult {
 
 fn format_update_result(candidate: Option<&Binary>, result: &UpdateResult) -> String {
     let mut kv = Kv::new();
-    if let Some(sha256) = candidate.and_then(|b| b.sha256.as_deref()) {
-        kv.push("candidate", sha256);
+    if let Some(candidate) = candidate {
+        kv.push("candidate", &candidate.sha256);
     }
     if let Some(error) = &result.error
         && !error.is_empty()
@@ -596,7 +583,7 @@ fn format_update_result(candidate: Option<&Binary>, result: &UpdateResult) -> St
 
 fn parse_update_result(text: &str, candidate: Option<&Binary>) -> Option<UpdateResult> {
     let kv = Kv::parse(text).ok()?;
-    if let Some(expected) = candidate.and_then(|b| b.sha256.as_deref())
+    if let Some(expected) = candidate.map(|b| b.sha256.as_str())
         && kv.get("candidate") != Some(expected)
     {
         return None;
@@ -633,9 +620,10 @@ fn activate(
     let _ = fs::remove_file(&install.update_result);
     let previous_broken = worker.as_ref().is_some_and(|w| status_is_error(&args.paths.status(), w.child.id()));
     request.validate(install)?;
-    // The marker must be durable before even the candidate's version command runs.
-    if request.registration.as_deref() != Some(&install.registration) {
-        request.stage(install)?;
+    if request.registration != install.registration {
+        return Err(Error::io("validating the update handoff")(io::Error::other(
+            "update request registration does not match",
+        )));
     }
     fs::rename(&install.request, &install.activation).map_err(Error::io("recording the trial in progress"))?;
     sync_executable_dir(install)?;
@@ -673,7 +661,7 @@ fn activate(
         }
         request.validate(install)?;
         request.confirmed = true;
-        request.store(&install.activation, &install.registration)?;
+        request.store(&install.activation)?;
         fs::rename(&install.candidate, &install.exe).map_err(Error::io("installing the ready agent"))?;
         if let Err(e) = sync_executable_dir(install) {
             log!(Warn, "cannot finish recording the confirmed agent update", error = e);
@@ -785,17 +773,10 @@ fn sync_executable_dir(install: &Installation) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct Recovery {
-    restored: bool,
-    interrupted: Option<String>,
-}
-
-/// Requires the update lock. Backups are only used by the old protocol.
-fn recover(install: &Installation) -> Result<Recovery> {
+/// Requires the update lock.
+fn recover(install: &Installation) -> Result<Option<String>> {
     let failed = || Error::io("recovering the previous agent");
-    let mut recovery = Recovery::default();
-    let backup = install.backup.try_exists().map_err(failed())?;
+    let mut interrupted = None;
     if install.replacement_pending()? {
         let request = read_request(&install.activation)?;
         let handoff = request.handoff(install);
@@ -805,35 +786,21 @@ fn recover(install: &Installation) -> Result<Recovery> {
         let committed = request.confirmed
             && (!installed || !handoff.candidate.try_exists().map_err(failed())?)
             && request.candidate.matches(&install.exe)?;
-        if backup && !installed {
-            if !request.installed.matches(&install.backup)? || !request.candidate.matches(&install.exe)? {
-                return Err(failed()(io::Error::other("the installed agent or backup changed")));
-            }
-            fs::rename(&install.backup, &install.exe).map_err(failed())?;
-            sync_executable_dir(install)?;
-            recovery.restored = true;
-        } else if !(installed || committed) {
-            return Err(failed()(io::Error::other("the previous agent backup is missing")));
+        if !(installed || committed) {
+            return Err(failed()(io::Error::other("the installed agent changed during recovery")));
         }
-        if (installed && !committed) || recovery.restored {
+        if installed && !committed {
             let cleared = discard_abandoned_candidate(&handoff, &request.candidate, request.luci_sha256.as_deref())?;
-            recovery.interrupted = Some(request.version);
+            interrupted = Some(request.version);
             if !cleared {
-                return Ok(recovery);
+                return Ok(interrupted);
             }
         } else if let Some(luci_sha256) = request.luci_sha256.as_deref() {
             let _ = discard_abandoned_luci(&handoff, luci_sha256);
         }
         clear_activation(install)?;
     }
-    if backup {
-        match fs::remove_file(&install.backup) {
-            Ok(()) => sync_executable_dir(install)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound || cleanup_denied(&e) => {}
-            Err(e) => return Err(failed()(e)),
-        }
-    }
-    Ok(recovery)
+    Ok(interrupted)
 }
 
 fn discard_abandoned_luci(install: &Installation, expected_sha256: &str) -> Result<bool> {
@@ -932,19 +899,18 @@ fn handle_request(
     worker: &mut Option<ServiceChild>,
     deferred: &mut Option<FileId>,
 ) -> Result<Option<String>> {
-    let Some(handoff) = install.pending_handoff() else {
+    if !install.has_pending_handoff() {
         *deferred = None;
         return Ok(None);
-    };
+    }
     let Some(update) = try_lock(&install.update_lock)? else { return Ok(None) };
-    let install = handoff;
     if !install.request.exists() || install.replacement_pending()? {
         return Ok(None);
     }
     let meta = fs::symlink_metadata(&install.request).map_err(Error::io("identifying the update request"))?;
     let id = FileId(meta.dev(), meta.ino());
     if *deferred == Some(id) {
-        clear_skipped_request(&install, deferred, id)?;
+        clear_skipped_request(install, deferred, id)?;
         return Ok(None);
     }
     let request = read_request(&install.request);
@@ -954,22 +920,22 @@ fn handle_request(
         if stopping() || policy.as_ref().is_some_and(|policy| !policy.authorizes(request.consent.as_deref())) {
             return Ok(false);
         }
-        activate(args, &install, request, worker)?;
+        activate(args, install, request, worker)?;
         Ok(true)
     });
     match result {
         Ok(true) if stopping() => Ok(None),
-        Ok(true) => Err(exec_installed(&install, &update, registration, Some(&cooldown))),
+        Ok(true) => Err(exec_installed(install, &update, registration, Some(&cooldown))),
         Ok(false) => {
-            clear_skipped_request(&install, deferred, id)?;
+            clear_skipped_request(install, deferred, id)?;
             Ok(None)
         }
         Err(e) => {
             if install.replacement_pending()? {
-                wait_for_trial_cleanup(&install)?;
-                recover(&install)?;
+                wait_for_trial_cleanup(install)?;
+                recover(install)?;
             } else {
-                clear_skipped_request(&install, deferred, id)?;
+                clear_skipped_request(install, deferred, id)?;
             }
             log!(Warn, "cannot activate the agent update", error = e);
             Ok(Some(cooldown))
@@ -1081,14 +1047,14 @@ fn startup_executable() -> Result<PathBuf> {
 
 // The shared startup path also handles Linux's fallible inode check.
 #[cfg_attr(target_os = "macos", allow(clippy::unnecessary_wraps))]
-fn needs_startup_exec(install: &Installation, restored: bool, inherited: bool) -> Result<bool> {
+fn needs_startup_exec(install: &Installation, inherited: bool) -> Result<bool> {
     #[cfg(target_os = "linux")]
     {
         let _ = inherited;
         let failed = |e| Error::io("checking the running agent image")(e);
         let image = fs::metadata("/proc/self/exe").map_err(failed)?;
         let installed = FileId::read(&install.exe).map_err(failed)?;
-        Ok(restored || FileId(image.dev(), image.ino()) != installed)
+        Ok(FileId(image.dev(), image.ino()) != installed)
     }
     #[cfg(target_os = "macos")]
     {
@@ -1096,7 +1062,7 @@ fn needs_startup_exec(install: &Installation, restored: bool, inherited: bool) -
         // current_exe only identifies a pathname on macOS. Load that pathname
         // under the lock before trusting it. An inherited descriptor proves
         // the exec took place with this same lock still held.
-        Ok(restored || !inherited)
+        Ok(!inherited)
     }
 }
 
@@ -1171,13 +1137,12 @@ pub fn run(args: &Args) -> Result<()> {
     if install.replacement_pending()? {
         wait_for_trial_cleanup(&install)?;
     }
-    let recovery = recover(&install)?;
-    if let Some(version) = &recovery.interrupted {
+    let interrupted = recover(&install)?;
+    if let Some(version) = &interrupted {
         log!(Warn, "kept the previous agent after an interrupted activation", version = version);
     }
-    let cooldown =
-        recovery.interrupted.or_else(|| if entered_under_lock { std::env::var(COOLDOWN).ok() } else { None });
-    if needs_startup_exec(&install, recovery.restored, entered_under_lock)? {
+    let cooldown = interrupted.or_else(|| if entered_under_lock { std::env::var(COOLDOWN).ok() } else { None });
+    if needs_startup_exec(&install, entered_under_lock)? {
         return Err(exec_installed(&install, &update, &claims.registration, cooldown.as_deref()));
     }
     drop(update);
@@ -1377,8 +1342,8 @@ mod unit_tests {
         fs::remove_file(&path).unwrap();
         assert!(!status_is_error(&path, 4242));
 
-        let c1 = Binary { id: FileId(1, 2), sha256: Some("abc123".into()) };
-        let c2 = Binary { id: FileId(1, 3), sha256: Some("def456".into()) };
+        let c1 = Binary { id: FileId(1, 2), sha256: "abc123".into() };
+        let c2 = Binary { id: FileId(1, 3), sha256: "def456".into() };
         let encoded = format_update_result(
             Some(&c1),
             &UpdateResult { error: Some("line 1\nline 2".into()), luci_updated: None, luci_warning: None },
@@ -1429,22 +1394,23 @@ mod unit_tests {
         let sha: String = std::iter::repeat_n('f', 64).collect();
         let make_req = || {
             Request::new(
-                Binary { id: FileId(1, 2), sha256: Some(reg.clone()) },
-                Binary { id: FileId(1, 3), sha256: Some(sha.clone()) },
+                Binary { id: FileId(1, 2), sha256: reg.clone() },
+                Binary { id: FileId(1, 3), sha256: sha.clone() },
                 "0.5.0",
                 None,
+                reg.clone(),
             )
         };
 
         // Absent LuCI metadata round-trips cleanly.
-        let plain_kv = make_req().encode_kv(&reg);
+        let plain_kv = make_req().encode_kv();
         let plain = Request::from_kv(&plain_kv).unwrap();
         assert_eq!(plain.luci_filename, None);
         assert_eq!(plain.luci_sha256, None);
 
         // Valid LuCI metadata round-trips cleanly.
         let with_luci = make_req().with_luci("luci-app-warren_0.5.0_all.ipk".into(), sha.clone());
-        let encoded = with_luci.encode_kv(&reg).encode();
+        let encoded = with_luci.encode_kv().encode();
         let parsed = Request::from_kv(&Kv::parse(&encoded).unwrap()).unwrap();
         assert_eq!(parsed.luci_filename.as_deref(), Some("luci-app-warren_0.5.0_all.ipk"));
         assert_eq!(parsed.luci_sha256.as_deref(), Some(sha.as_str()));
@@ -1471,9 +1437,32 @@ mod unit_tests {
         assert!(Request::from_kv(&bad_hash).is_none());
 
         // Duplicate keys are rejected.
-        let mut dup = with_luci.encode_kv(&reg);
+        let mut dup = with_luci.encode_kv();
         dup.push("luci_filename", "luci-app-warren_0.5.1_all.ipk");
         assert!(Request::from_kv(&dup).is_none());
+
+        // Missing sha256 digest or registration is rejected.
+        let mut no_sha = Kv::new();
+        no_sha.push("installed_dev", "1");
+        no_sha.push("installed_ino", "2");
+        no_sha.push("candidate_dev", "1");
+        no_sha.push("candidate_ino", "3");
+        no_sha.push("candidate_sha256", &sha);
+        no_sha.push("version", "0.5.0");
+        no_sha.push("remote", "off");
+        no_sha.push("registration", &reg);
+        assert!(Request::from_kv(&no_sha).is_none());
+
+        let mut no_reg = Kv::new();
+        no_reg.push("installed_dev", "1");
+        no_reg.push("installed_ino", "2");
+        no_reg.push("installed_sha256", &reg);
+        no_reg.push("candidate_dev", "1");
+        no_reg.push("candidate_ino", "3");
+        no_reg.push("candidate_sha256", &sha);
+        no_reg.push("version", "0.5.0");
+        no_reg.push("remote", "off");
+        assert!(Request::from_kv(&no_reg).is_none());
     }
 
     #[test]
@@ -1577,6 +1566,7 @@ pub(crate) mod tests {
             Binary::record(&install.candidate, Some(data)).unwrap(),
             "9.0.0",
             None,
+            install.registration.clone(),
         );
         request.stage(install).unwrap();
         request
@@ -1615,7 +1605,7 @@ pub(crate) mod tests {
             if changed {
                 fs::write(&install.candidate, b"unrelated").unwrap();
             }
-            assert_eq!(recover(&other).unwrap().interrupted.as_deref(), Some("9.0.0"));
+            assert_eq!(recover(&other).unwrap().as_deref(), Some("9.0.0"));
             assert_eq!((install.candidate.exists(), install.activation.exists()), (changed, false));
         }
 
@@ -1627,21 +1617,6 @@ pub(crate) mod tests {
         fs::set_permissions(&install.candidate, fs::Permissions::from_mode(0o600)).unwrap();
         recover(install).unwrap();
         assert!(!install.activation.exists() && !install.candidate.exists());
-
-        // Second registration recovers an interrupted backup-based replacement.
-        let req = stage(&fixture);
-        fs::rename(&install.request, &install.activation).unwrap();
-        fs::hard_link(&install.exe, &install.backup).unwrap();
-        fs::rename(&install.candidate, &install.exe).unwrap();
-        assert!(finish_wait(install, &req.candidate).is_err());
-        let _updated = lock(&other.update_lock).unwrap();
-        let _service = other.claim(true).unwrap();
-        recover(&other).unwrap();
-        assert!(
-            FileId::read(&install.exe).unwrap() == req.installed.id
-                && !install.backup.exists()
-                && !install.activation.exists()
-        );
     }
 
     #[test]
@@ -1665,10 +1640,11 @@ pub(crate) mod tests {
             Binary::record(&staging.candidate, None).unwrap(),
             "9.0.0",
             None,
+            staging.registration.clone(),
         );
         request.stage(&staging).unwrap();
-        let handoff = running.pending_handoff().unwrap();
-        read_request(&handoff.request).unwrap().validate(&handoff).unwrap();
+        assert!(running.has_pending_handoff());
+        read_request(&running.request).unwrap().validate(&running).unwrap();
 
         let restored = fixture.dir.join("restored");
         state::store_key(&restored.join("private.key"), &[7; 32]).unwrap();
